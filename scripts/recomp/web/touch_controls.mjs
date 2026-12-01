@@ -158,7 +158,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   let mode = 'off';                 // off | game | menu
   let run = null, menu = { screen: -1 }, options = null, hudBox = hudLayout(0);
   let mapLatched = false, lastViewY = NaN, viewSettled = false;
-  let fullscreenTried = false, backArmed = false;
+  let fullscreenPending = false, backArmed = false;
   let nav = null;                   // a menu cursor walk in progress
   let shownAt = 0, page = '';       // the frame the current menu or paper came up, and which
   const pointers = new Map();
@@ -857,10 +857,11 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     if (backArmed || !shouldTrapBack()) return;
     try { history.pushState({ isaacTouchBack: true }, ''); backArmed = true; } catch { /* sandboxed */ }
   }
-  function firstTouch() {
-    if (fullscreenTried || !coarse.matches) return;
-    fullscreenTried = true;
-    if (!document.fullscreenElement && main.requestFullscreen) main.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+  function requestTouchFullscreen() {
+    if (fullscreenPending || !coarse.matches || !main.requestFullscreen || document.fullscreenElement
+      || window.matchMedia('(display-mode: fullscreen)').matches) return;
+    fullscreenPending = true;
+    main.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}).finally(() => { fullscreenPending = false; });
   }
 
   function pointerDown(event) {
@@ -870,7 +871,6 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     event.preventDefault();
     event.stopPropagation();
     gesture();
-    firstTouch();
     armBack();
     const id = event.pointerId, cx = event.clientX, cy = event.clientY;
     const pointer = { id, owner: `touch:pointer:${id}`, sx: cx, sy: cy, x: cx, y: cy, at: performance.now(), moved: false };
@@ -953,6 +953,12 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   function pointerUp(event) {
     const pointer = pointers.get(event.pointerId);
     if (!pointer) return;
+    releasePointer(event, pointer);
+    // Touch grants user activation on release. Let the game handle the tap first,
+    // since a seed or mod search tap can need that activation for the keyboard.
+    if (available && document.activeElement !== keysInput) requestTouchFullscreen();
+  }
+  function releasePointer(event, pointer) {
     event.preventDefault();
     event.stopPropagation();
     pointers.delete(event.pointerId);
@@ -1037,7 +1043,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   listen(window, 'blur', () => { blurred = true; reset(); refresh(); });
   listen(window, 'focus', () => { blurred = false; refresh(); });
   listen(document, 'visibilitychange', () => { reset(); refresh(); });
-  const resized = () => { reset(); fullscreenTried = fullscreenTried && !!document.fullscreenElement; positionBar(); backKey = ''; padKey = ''; };
+  const resized = () => { reset(); positionBar(); backKey = ''; padKey = ''; };
   listen(window, 'resize', resized);
   listen(window, 'orientationchange', resized);
   listen(document, 'fullscreenchange', resized);
