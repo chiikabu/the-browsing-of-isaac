@@ -590,6 +590,10 @@ static __attribute__((noinline,cold)) void recomp_call_indirect_slow(CpuState *r
 }
 
 void recomp_call_indirect(CpuState *restrict s, uint32_t target) {
+    /* Shim tokens (0x1b000000+, e.g. epoxy_gl*) can never be in g_dcache;
+     * check them first to avoid a guaranteed cache miss on every GL call. */
+    if (target >= ISAAC_SHIM_BASE && isaac_indirect_call(target, s))
+        return;
     if (isaac_lifted_dispatch_cached(target, s))
         return;
     if (isaac_indirect_call(target, s))

@@ -20,18 +20,31 @@
 // frames (the drivers), ?autoplay=1 skips the Play button (headless runs),
 // ?persist=0 turns the save store off, ISAAC_*=... goes into the module's ENV.
 const $ = (id) => document.getElementById(id);
-import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState } from './menu_overlay.mjs';
+import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState, isRunSaveKey } from './menu_overlay.mjs';
 import { zipStore, unzip } from './zip.mjs';
 import { createModsMenu, openModDb, listMods, setModEnabled, MODS_DB } from './mods.mjs';
 import { createPackStore, createPackDownloader, createModUpdater } from './mods.mjs';
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
-import { createTouchControls } from './touch_controls.mjs';
+import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
+import { normalizeCoopCode, resolveSignalUrl, createVirtualPadRegistry, createCoopHost, startCoopGuest } from './coop.mjs';
 // The page's own folder. Relative to document.baseURI, not location.href: inside the
 // .svg build the page is an iframe's srcdoc, whose location is about:srcdoc (not a
 // base any URL can be resolved against) and whose base URL is the .svg's.
 const ROOT = new URL('.', document.baseURI).pathname.replace(/\/$/, '');
 const params = new URLSearchParams(location.search);
+// Issue #28: Online Co-op guest fast-path. Joining via ?coop=XXXXXX connects directly to
+// the host's WebRTC stream and skips JSPI/WebGL2 checks and Wasm/archive downloads (<1s join).
+const coopGuestCode = typeof normalizeCoopCode === 'function' ? normalizeCoopCode(params.get('coop')) : null;
+if (coopGuestCode && typeof startCoopGuest === 'function') {
+  startCoopGuest({
+    code: coopGuestCode,
+    stage: $('stage'),
+    signalUrl: resolveSignalUrl(params),
+    touchPreferred: params.get('touch') === '1' || (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches),
+  });
+  await new Promise(() => {});
+}
 // The pipeline's defaults: ISAAC_YIELD=1 selects the live page and, with no
 // frames=, an unlimited budget. Applied through hooks.params (round 76) rather
 // than by rewriting the address bar, which used to leave ?ISAAC_YIELD=1 in a
@@ -57,12 +70,14 @@ const STATS = params.get('stats') === '1';
 if (STATS) { $('fps').hidden = false; $('stages').hidden = false; overlay.classList.add('stats'); }
 let moduleReady = false, bootReady = false, mainStarted = false, gameReady = false, audioOutput = null;
 let errorShown = false;
+let coopHost = null, coopTag = null, sticksTag = null, touchControls = null, lastStill = false;
+const coopOpen = () => !!(coopHost && coopHost.isOpen());
 overlay.setAttribute('aria-busy', 'true');
 $('bar').setAttribute('aria-label', 'Startup progress');
 if (params.get('saves') === '1') $('saves-btn').hidden = false;
 const pageInputTarget = (target) => target && (target.isContentEditable
   || (target.closest && target.closest('input, textarea, select, [data-touch-ui]')));
-document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !pageInputTarget(ev.target)) canvas.focus(); });
+document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !coopOpen() && !pageInputTarget(ev.target)) canvas.focus(); });
 // Fullscreen contains the game and touch controls, including letterbox controls.
 const toggleFullscreen = async () => {
   if (document.fullscreenElement) { await document.exitFullscreen(); return false; }
@@ -97,10 +112,10 @@ window.isaacConsoleOpen = consoleOpen;                    // the drivers look at
 window.addEventListener('keydown', (ev) => {
   if (pageInputTarget(ev.target)) return;
   if ((ev.code === 'KeyF' || ev.code === 'KeyN') && consoleOpen()) return;
-  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
+  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) toggleFullscreen().catch(() => {});
   // N flips the FPS readout (round 52c-e; unbound in the game's default keys); the key still reaches the game
-  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
+  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) window.isaacEditFileMenu.toggleFps();
 });
 const mb = (n) => (n / 1048576).toFixed(1);
@@ -312,6 +327,7 @@ hooks.onModPackWait = (waiting) => {
 hooks.onAudioReady = (A) => {
   audioOutput = A.outputGain;
   audioOutput.gain.value = gameReady && !document.hidden ? 1 : 0;
+  if (coopHost) coopHost.syncAudio();
 };
 // a single-file build answers with bytes, not URLs: the reader Worker would have
 // nothing to fetch, so it is not started
@@ -551,8 +567,8 @@ function showError(title, text, ended = false) {
   $('error-text').textContent = text || '';
   $('errlog').textContent = crashExcerpt(window.isaacLog || []).join('\n');
   panel.hidden = false;
-  // a stop with mods on: the way out is on the panel, not behind the game's own menu
-  if (!ended) offerNoMods();
+  // a stop with mods on or a corrupt suspended run: both ways out are on the panel
+  if (!ended) { offerNoMods(); offerClearRun(); }
 }
 
 // ---- starting without mods (round 101) -------------------------------------------
@@ -599,6 +615,47 @@ function offerNoMods() {
     btn.hidden = false;
   }, () => {});
 }
+// Issue #31 safeguard: a suspended run (gamestate*.dat / rerunstate*.dat) left over from
+// a removed mod can crash on load. Deleting only those keys recovers the game while
+// preserving persistentgamedata*.dat, save_backups/* and options.ini.
+async function runSavesInStore() {
+  if (typeof indexedDB === 'undefined' || typeof isRunSaveKey !== 'function') return [];
+  const dbs = (indexedDB.databases ? await indexedDB.databases().catch(() => null) : null);
+  if (dbs && !dbs.some((d) => d.name === SAVE_DB)) return [];
+  let db = null;
+  try { db = await openStore(); } catch { return []; }
+  if (!db) return [];
+  try {
+    return (await readAllSaves(db)).filter((it) => isRunSaveKey(it.key, it.src));
+  } catch { return []; } finally { try { db.close(); } catch { /* gone */ } }
+}
+async function clearSavedRuns() {
+  if (typeof isRunSaveKey !== 'function') return 0;
+  let db = null;
+  try { db = await openStore(); } catch { return 0; }
+  if (!db) return 0;
+  try {
+    const victims = (await readAllSaves(db)).filter((it) => isRunSaveKey(it.key, it.src));
+    if (!victims.length) return 0;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+      for (const it of victims) st.delete(it.key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    console.log(`[saves] cleared ${victims.length} suspended run file(s); persistent progress preserved`);
+    return victims.length;
+  } finally { try { db.close(); } catch { /* gone */ } }
+}
+window.isaacClearSavedRuns = clearSavedRuns;
+function offerClearRun() {
+  const btn = $('clearrun-btn');
+  if (!btn || !btn.hidden) return;
+  runSavesInStore().then((runs) => {
+    if (!runs.length) return;
+    btn.hidden = false;
+  }, () => {});
+}
 // The question before the boot. Resolves when the player has chosen to try again;
 // choosing to start without mods reloads and never comes back here.
 function askAboutLastBoot(on) {
@@ -642,7 +699,8 @@ window.isaacCrashExcerpt = crashExcerpt;
 // Portrait touch play: the black around the picture takes the room's colours.
 // A 48x27 copy of the picture, a few times a second, shown blurred and dimmed
 // behind the stage (the GL context keeps its drawing buffer, so a copy can be
-// taken whenever).
+// taken whenever). Stops its rAF completely on desktop and landscape.
+let syncAmbient = () => {};
 (function ambientLight() {
   try {
     if (typeof matchMedia !== 'function' || typeof requestAnimationFrame !== 'function') return;
@@ -652,14 +710,24 @@ window.isaacCrashExcerpt = crashExcerpt;
     el.setAttribute('aria-hidden', 'true');
     $('stage').parentNode.insertBefore(el, $('stage'));
     const g = el.getContext('2d');
-    let n = 0;
+    let n = 0, raf = 0;
+    const wanted = () => gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
     const step = () => {
-      requestAnimationFrame(step);
-      const on = gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
-      if (el.hidden === on) el.hidden = !on;
-      if (on && ++n % 8 === 0) { try { g.drawImage($('canvas'), 0, 0, el.width, el.height); } catch { /* not drawable yet */ } }
+      if (!wanted()) { raf = 0; el.hidden = true; return; }
+      raf = requestAnimationFrame(step);
+      if (el.hidden) el.hidden = false;
+      if (++n % 8 === 0) { try { g.drawImage($('canvas'), 0, 0, el.width, el.height); } catch { /* not drawable yet */ } }
     };
-    requestAnimationFrame(step);
+    syncAmbient = () => {
+      const on = wanted();
+      if (el.hidden === on) el.hidden = !on;
+      if (on && !raf) raf = requestAnimationFrame(step);
+    };
+    if (typeof upright.addEventListener === 'function') upright.addEventListener('change', syncAmbient);
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(syncAmbient).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    }
+    syncAmbient();
   } catch { /* decoration */ }
 })();
 $('copylog-btn').addEventListener('click', () => {
@@ -674,6 +742,11 @@ if (!$('nomods-btn')) {
   b.id = 'nomods-btn'; b.type = 'button'; b.hidden = true; b.textContent = 'Reload without mods';
   $('reload-btn').insertAdjacentElement('afterend', b);
 }
+if (!$('clearrun-btn')) {
+  const b = document.createElement('button');
+  b.id = 'clearrun-btn'; b.type = 'button'; b.hidden = true; b.textContent = 'Clear saved run & reload';
+  $('nomods-btn').insertAdjacentElement('afterend', b);
+}
 $('nomods-btn').addEventListener('click', async () => {
   $('nomods-btn').disabled = true;
   try { await turnModsOff(); } catch (e) { console.warn('[mods] could not turn the mods off:', e.message); }
@@ -682,6 +755,11 @@ $('nomods-btn').addEventListener('click', async () => {
   const u = new URL(location.href);
   u.searchParams.delete('mods');
   location.replace(u.href);
+});
+$('clearrun-btn').addEventListener('click', async () => {
+  $('clearrun-btn').disabled = true;
+  try { await clearSavedRuns(); } catch (e) { console.warn('[saves] could not clear saved run:', e.message); }
+  location.reload();
 });
 $('dismiss-btn').addEventListener('click', () => { $('error').hidden = true; });
 window.addEventListener('error', (ev) => showError('A script error', ev.message));
@@ -729,9 +807,11 @@ const watchScreen = () => setInterval(() => {
   const screen = readMenuId(), view = menuView();
   stillPolls = view === lastView ? stillPolls + 1 : 0;
   const still = stillPolls >= 2;
+  lastStill = still;
   lastView = view;
   editMenu.setScreen(screen);
-  modsTag.setShown(screen === MODS_SCREEN && still && !modsMenu.isOpen() && gameReady && modsBrowsable());
+  modsTag.setShown(screen === MODS_SCREEN && still && !modsMenu.isOpen() && !coopOpen() && gameReady && modsBrowsable());
+  refreshPageTags(screen, still);
   tendConsoleRow();
   if (screen === MODS_SCREEN && gameReady) syncGameMods();
 }, 200);
@@ -876,7 +956,7 @@ function readTouchState() {
   // a cutscene playing (readReadyState's shell+8 == 3 with one loaded): a tap skips it
   const cutscene = !!(native && !native.run && typeof native.key === 'string' && native.key.startsWith('cutscene:'));
   return { ready, running, transit, cinematic, cutscene, paused, menu: paper || readMenuId(), twins, better,
-    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open };
+    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open || coopOpen() };
 }
 let readyCandidate = null;
 function checkReady() {
@@ -894,6 +974,7 @@ function checkReady() {
   readyCandidate.gameFrame = state.gameFrame;
   if (f < readyCandidate.frame + 2) return;
   gameReady = true;
+  syncAmbient();
   try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
   readyCandidate = null;
   renderProgress();
@@ -985,6 +1066,11 @@ window.isaacKeyCapture = (ev, down) => {
     if (down && !ev.repeat) openModBrowser();
     return true;
   }
+  // O on the ONLINE screen or Pause opens WebRTC Online Co-op (issue #28)
+  if (ev.code === 'KeyO' && coopHost && coopTagShown() && !consoleOpen()) {
+    if (down && !ev.repeat) openCoopLobby();
+    return true;
+  }
   return editMenu.onKey(ev, down);
 };
 window.isaacEditFileMenu = editMenu;                      // the drivers look at it
@@ -1070,6 +1156,73 @@ const modsTag = createMenuTag({
 });
 const modsBrowsable = () => !!(params.get('catalogue') || (typeof window !== 'undefined' && window.isaacModCatalogue));
 const openModBrowser = () => { modsTag.setShown(false); modsMenu.open('browse'); };
+
+// ---- Online Co-op host + mobile locked-stick tag (issues #28, #29) -------------------
+const ONLINE_SCREEN = 19;
+const virtualPads = typeof createVirtualPadRegistry === 'function' ? createVirtualPadRegistry() : null;
+if (virtualPads) window.isaacVirtualPads = virtualPads;
+if (typeof createCoopHost === 'function') {
+  coopHost = createCoopHost({
+    canvas,
+    stage: $('stage'),
+    signalUrl: resolveSignalUrl(params),
+    getAudio: () => (moduleRef && moduleRef.isaacAudio) || null,
+    virtualPads,
+    onWakePads: () => { if (window.isaacPadReader) window.isaacPadReader.wake(); },
+    onJoinCode: (code) => {
+      const u = new URL(document.baseURI);
+      u.searchParams.set('coop', code);
+      location.href = u.href;
+    },
+  });
+  window.isaacCoopHost = coopHost;
+  window.isaacVirtualPadRumble = (peerId, left, right) => coopHost.forwardRumble(peerId, left, right);
+  coopHost.onChange(() => refreshPageTags());
+}
+coopTag = createMenuTag({
+  stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'coop-tag',
+  at: () => (readTouchState().running ? [4, 150] : [312, 150]),
+  audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
+  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  lines: () => ['ONLINE CO-OP', coopHost && coopHost.isHosting() ? coopHost.code() : (touchLayer() ? 'TAP HERE' : 'PRESS O')],
+});
+sticksTag = createMenuTag({
+  stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'sticks-tag', at: [334, 150],
+  audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
+  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  lines: () => (touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()
+    ? ['LOCK STICKS: ON', 'TAP TO UNLOCK'] : ['LOCK STICKS: OFF', 'TAP TO LOCK']),
+});
+function coopTagShown(screen = readMenuId(), still = lastStill, ts = null) {
+  if (!coopHost || !gameReady || errorShown || modsMenu.isOpen() || editMenu.isOpen() || coopOpen() || $('saves').open) return false;
+  const st = ts || readTouchState();
+  if (st.running) return !!st.paused;
+  return screen === ONLINE_SCREEN && !!still;
+}
+function openCoopLobby() {
+  if (!coopHost) return;
+  if (coopTag) coopTag.setShown(false);
+  coopHost.open();
+}
+function toggleTouchSticksLocked() {
+  if (!touchControls || typeof touchControls.toggleSticksLocked !== 'function') return false;
+  const next = touchControls.toggleSticksLocked();
+  if (sticksTag && typeof sticksTag.play === 'function') sticksTag.play('select');
+  refreshPageTags();
+  return next;
+}
+function refreshPageTags(screen = readMenuId(), still = lastStill) {
+  const ts = readTouchState();
+  const modalOpen = modsMenu.isOpen() || editMenu.isOpen() || coopOpen() || $('saves').open;
+  if (coopTag) coopTag.setShown(coopTagShown(screen, still, ts));
+  if (sticksTag && typeof sticksTagShown === 'function') {
+    const touchOn = !!(touchControls && typeof touchControls.isEnabled === 'function' && touchControls.isEnabled()) || touchLayer();
+    sticksTag.setShown(sticksTagShown({
+      enabled: touchOn, ready: ts.ready, modalOpen,
+      running: ts.running, paused: ts.paused, screen, still,
+    }));
+  }
+}
 
 // ---- the game's debug console: a row of its OPTIONS list (rounds 124, 125) ----------------
 // The console is the game's own (the key left of 1, in a run) and the game keeps it off:
@@ -1185,7 +1338,7 @@ window.isaacConsoleRow = { state: () => rowState, on: consoleOn, tend: tendConso
 // pad is theirs (the game is shown a resting pad), its d-pad or left stick, A and
 // B become the arrows, Enter and Escape. On the MODS screen, X opens the browser
 // (the game's own Y there turns a mod on or off).
-window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen();
+window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen() || coopOpen();
 const padKeys = typeof createPadKeys === 'function' ? createPadKeys() : null;
 let padSeen = false, padHadPaper = false;
 const PAD_CODES = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', a: 'Enter', b: 'Escape' };
@@ -1228,6 +1381,8 @@ function pageMenuTap(gx, gy, cx, cy) {
     return true;
   }
   if (readMenuId() === MODS_SCREEN && modsTag.hit(gx, gy)) { openModBrowser(); return true; }
+  if (sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); return true; }
+  if (coopTag && coopTag.hit(gx, gy)) { openCoopLobby(); return true; }
   return false;
 }
 window.isaacModsMenu = modsMenu;                          // the drivers look at it too
@@ -1246,7 +1401,9 @@ window.addEventListener('pointerdown', (ev) => {
     if (typeof at === 'number' && at >= 0) { editMenu.tapRow(at); ev.preventDefault(); }
     return;
   }
-  if (modsMenu.isOpen() || readMenuId() !== MODS_SCREEN || !modsBrowsable()) return;
+  if (!modsMenu.isOpen() && !coopOpen() && sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); ev.preventDefault(); return; }
+  if (!modsMenu.isOpen() && !coopOpen() && coopTag && coopTag.hit(gx, gy)) { openCoopLobby(); ev.preventDefault(); return; }
+  if (modsMenu.isOpen() || coopOpen() || readMenuId() !== MODS_SCREEN || !modsBrowsable()) return;
   if (modsTag.hit(gx, gy)) { openModBrowser(); ev.preventDefault(); }
 }, true);
 window.addEventListener('wheel', (ev) => { if (modsMenu.inBrowser()) { modsMenu.wheel(ev.deltaY, ev.clientX, ev.clientY); ev.preventDefault(); } }, { passive: false });
@@ -1494,7 +1651,7 @@ $('reset-saves').addEventListener('click', async () => {
 
 // Touch play reads the HUD, menus and rumble out of the engine (touch_game.mjs)
 // and draws the mobile item bar with the HUD's own art (page-assets/hud.json).
-const touchControls = createTouchControls({
+touchControls = createTouchControls({
   readState: readTouchState,
   emit: (name, down) => { if (window.isaacInjectKey) window.isaacInjectKey(name, down, 'touch'); },
   onGesture: () => { if (moduleRef) unlockAudio(moduleRef, false); },
@@ -1502,10 +1659,18 @@ const touchControls = createTouchControls({
   onMenuTap: pageMenuTap,
   onMenuSwipe: (cx, cy, key) => modsMenu.inBrowser() && modsMenu.swipeClient(cx, cy, key),
   textEntry: () => modsMenu.isOpen() && modsMenu.browsing(),
+  onLockChange: () => refreshPageTags(),
+  onEnableChange: () => refreshPageTags(),
   assetsUrl: `${ROOT}/instance/page-assets`,
   readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
 });
-window.addEventListener('pagehide', (ev) => { if (!ev.persisted) touchControls.destroy(); });
+window.isaacTouchSticks = {
+  locked: () => !!(touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()),
+  setLocked: (on) => (touchControls && typeof touchControls.setSticksLocked === 'function' ? touchControls.setSticksLocked(on) : false),
+  toggle: () => toggleTouchSticksLocked(),
+  state: () => (touchControls && typeof touchControls.stickState === 'function' ? touchControls.stickState() : null),
+};
+window.addEventListener('pagehide', (ev) => { if (!ev.persisted) { touchControls.destroy(); if (coopHost) coopHost.stop(); } });
 
 // ---- another tab in front: the run waits on its pause paper -----------------------------
 // A hidden tab keeps the game on a slow tick (the yield's timer), so a run left

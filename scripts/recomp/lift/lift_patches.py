@@ -483,6 +483,118 @@ L_00a2b5c8: ;
   { extern uint32_t isaac_snd_fill_target(void);
     if (isaac_snd_fill_target()) goto L_00a7b81c; }
 """),
+    # Issue #31: GameState::Load (0x009cc1a0) ignores the bool return of
+    # ItemPool::LoadState (0x009ce720) at 0x009cda14. When a mod that added
+    # custom collectibles or trinkets is later disabled, ItemPool::LoadState
+    # returns false early leaving the file cursor mid-stream inside ItemPool's
+    # 0x01 availability bytes; GameState::Load kept reading from the wrong
+    # offset (0x01010101 -> 33.7M freads to EOF), then ReadVectorU32
+    # (0x009d8580) passed an uninitialized stack pointer (0x19feabd8) to
+    # std::vector::resize -> operator new(1.62 GiB) -> NULL ->
+    # _invalid_parameter_noinfo_noreturn, permanently hard-locking the save.
+    # Propagate the false returns of ItemPool::LoadState, RoomSaveState::Load,
+    # and RerunState::Load's PlayerSaveState::Load, and validate vector counts
+    # + 4-byte read results so corrupt/modded run saves cleanly fail load
+    # (preserving persistentgamedata*.dat).
+    ("0x009cda19",
+     "L_009cda19: ;\n  RECOMP_VA(0x9cda19u);\n  uba00_4 = MEMR32(ESI);\n",
+     """L_009cda19: ;
+  RECOMP_VA(0x9cda19u);
+  /* LIFT-PATCH 0x009cda19 (issue #31): ItemPool::LoadState (0x009ce720)
+     returns false on collectible/trinket count mismatch (disabled content mod).
+     Propagate failure cleanly instead of reading from a misaligned stream. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009cda19u, "ItemPool::LoadState");
+    goto L_009cc342;
+  }
+  uba00_4 = MEMR32(ESI);
+"""),
+    ("0x009ce344",
+     "L_009ce344: ;\n  RECOMP_VA(0x9ce344u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));\n",
+     """L_009ce344: ;
+  RECOMP_VA(0x9ce344u);
+  /* LIFT-PATCH 0x009ce344 (issue #31): propagate RoomSaveState::Load failure. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009ce344u, "RoomSaveState::Load");
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));
+"""),
+    ("0x009ce3d3",
+     "L_009ce3d3: ;\n  RECOMP_VA(0x9ce3d3u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));\n",
+     """L_009ce3d3: ;
+  RECOMP_VA(0x9ce3d3u);
+  /* LIFT-PATCH 0x009ce3d3 (issue #31): propagate RoomSaveState::Load failure. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009ce3d3u, "RoomSaveState::Load");
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));
+"""),
+    ("0x009cdd58",
+     "L_009cdd58: ;\n  RECOMP_VA(0x9cdd58u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff980u));\n",
+     """L_009cdd58: ;
+  RECOMP_VA(0x9cdd58u);
+  /* LIFT-PATCH 0x009cdd58 (issue #31): guard GameState::Load vector<pair> count
+     against EOF or corrupt/misaligned counts before 0x009d88a0 resize + loop. */
+  if (!isaac_gamestate_count_ok(0x009cdd58u, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xfffff980u))), 8u)) {
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff980u));
+"""),
+    ("0x009ce781",
+     "L_009ce781: ;\n  RECOMP_VA(0x9ce781u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffe8u));\n",
+     """L_009ce781: ;
+  RECOMP_VA(0x9ce781u);
+  /* LIFT-PATCH 0x009ce781 (issue #31): guard ItemPool::LoadState pool-weights
+     vector count against EOF (uninitialized [ebp-0x18]) or corrupt count. */
+  if (!isaac_gamestate_count_ok(0x009ce781u, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xffffffe8u))), 4u)) {
+    goto L_009cec69;
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffe8u));
+"""),
+    ("0x009d8096",
+     "  RECOMP_VA(0x9d8096u);\n  CF = ((uint8_t)0x0u);\n",
+     """L_009d8096: ;
+  /* LIFT-PATCH 0x009d8096 (issue #31): clean false-return target for RerunState::Load. */
+  RECOMP_VA(0x9d8096u);
+  CF = ((uint8_t)0x0u);
+"""),
+    ("0x009d8070",
+     "L_009d8070: ;\n  RECOMP_VA(0x9d8070u);\n  goto L_009d810d;\n",
+     """L_009d8070: ;
+  RECOMP_VA(0x9d8070u);
+  /* LIFT-PATCH 0x009d8070 (issue #31): propagate PlayerSaveState::Load failure in RerunState::Load. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009d8070u, "PlayerSaveState::Load");
+    goto L_009d8096;
+  }
+  goto L_009d810d;
+"""),
+    ("0x009d80f8",
+     "L_009d80f8: ;\n  RECOMP_VA(0x9d80f8u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffc8u));\n",
+     """L_009d80f8: ;
+  RECOMP_VA(0x9d80f8u);
+  /* LIFT-PATCH 0x009d80f8 (issue #31): propagate PlayerSaveState::Load failure in RerunState::Load. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009d80f8u, "PlayerSaveState::Load");
+    goto L_009d8096;
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffc8u));
+"""),
+    ("0x009d859c",
+     "L_009d859c: ;\n  RECOMP_VA(0x9d859cu);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffffcu));\n",
+     """L_009d859c: ;
+  RECOMP_VA(0x9d859cu);
+  /* LIFT-PATCH 0x009d859c (issue #31): ReadVectorU32 leaves [ebp-4] uninitialized
+     on EOF (holding a stale guest stack pointer such as 0x19feabd8) and never
+     checks count before std::vector<u32>::resize. Clamp bogus/EOF counts to 0 so
+     resize succeeds cleanly and the final checksum/EOF check rejects the save. */
+  if (!isaac_gamestate_count_ok(0x009d859cu, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xfffffffcu))), 4u)) {
+    MEMW32((uint32_t)(EBP + ((uint32_t)0xfffffffcu)), 0u);
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffffcu));
+"""),
 ]
 
 
@@ -1294,6 +1406,73 @@ WRAP_PATCHES: dict[int, str] = {
   s->EAX = 0u;
   s->EIP = MEMR32(s->ESP);
   s->ESP += 4u;
+}
+""",
+    # std::map<uint32_t, ...>::find (27 insns): ECX = map*, [esp+4] = out_ptr,
+    # [esp+8] = key_ptr, ret 8. Pure read-only RB-tree walk; falls back to
+    # lifted on invalid address or cyclic tree.
+    0x00a12280: """void sub_00a12280(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a12280: host std::map<u32>::find (host_fastpath.c) */
+  RECOMP_VA(0xa12280u);
+  int mode = isaac_fastpath_mode();
+  uint32_t out_ptr = MEMR32(s->ESP + 4u), key_ptr = MEMR32(s->ESP + 8u);
+  uint32_t node = (mode && isaac_fast_guest_range(out_ptr, 4u))
+    ? isaac_fast_rbtree_find_u32(s->ECX, key_ptr) : 0u;
+  if (!node) { isaac_fastpath_count(0xa12280u, 1); sub_00a12280__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_00a12280__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0xa12280u, 2);
+    if (MEMR32(out_ptr) != node || s->EAX != out_ptr || s->ESP != esp0 + 12u)
+      isaac_fastpath_mismatch("rbtree_find_u32", node, MEMR32(out_ptr));
+    return;
+  }
+  MEMW32(out_ptr, node);
+  s->EAX = out_ptr;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 12u;
+}
+""",
+    # stb_vorbis codebook_decode_deinterleave_repeat (ch=2): ECX = vorb*,
+    # EDX = Codebook*, [esp+4..20] = (outputs, c_inter_p, p_inter_p, len, total_decode),
+    # plain ret. Runs the fast-Huffman + in-memory refill loop in C and falls
+    # back to lifted on slow codes, segment boundaries, or end-of-buffer clamp.
+    0x00aa2580: """void sub_00aa2580(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa2580: host stb_vorbis codebook decode (host_fastpath.c) */
+  RECOMP_VA(0xaa2580u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0xaa2580u, 1); sub_00aa2580__lifted(s); return; }
+  uint32_t outputs = MEMR32(s->ESP + 4u), c_ip = MEMR32(s->ESP + 8u), p_ip = MEMR32(s->ESP + 12u);
+  int32_t len = (int32_t)MEMR32(s->ESP + 16u), rem = (int32_t)MEMR32(s->ESP + 20u);
+  if (mode == 2) {
+    void *before = isaac_fast_aa2580_snap(s->ECX, outputs, c_ip, p_ip, len);
+    int done = before ? isaac_fast_aa2580_decode(s->ECX, s->EDX, outputs, c_ip, p_ip, len, &rem) : 0;
+    void *after = done ? isaac_fast_aa2580_snap(s->ECX, outputs, c_ip, p_ip, len) : NULL;
+    if (before) isaac_fast_aa2580_restore(before);
+    uint32_t esp0 = s->ESP;
+    sub_00aa2580__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa2580u, 2);
+      if (s->EAX != 1u || s->ESP != esp0 + 4u || !isaac_fast_aa2580_equal(after))
+        isaac_fastpath_mismatch("aa2580", s->EAX, 1u);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa2580u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_aa2580_decode(s->ECX, s->EDX, outputs, c_ip, p_ip, len, &rem)) {
+    s->EAX = 1u;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  MEMW32(s->ESP + 20u, (uint32_t)rem);
+  isaac_fastpath_count(0xaa2580u, 1);
+  sub_00aa2580__lifted(s);
 }
 """,
 }

@@ -69,6 +69,15 @@ int  isaac_fast_inverse_mdct_ok(uint32_t buf_va, uint32_t n, uint32_t f_va, uint
 /* Pure pair loop 0x00aa27b0..0x00aa27f6; zero rejects without guest/output writes. */
 uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source_offset,
                                 uint32_t index, uint32_t zero_bits, uint32_t *last_bits);
+/* Full fast-Huffman decode loop of 0x00aa2580 (ch=2) and std::map<u32>::find (0x00a12280). */
+uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va);
+int      isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
+                                  uint32_t c_inter_p, uint32_t p_inter_p,
+                                  int32_t len, int32_t *total_decode_io);
+void    *isaac_fast_aa2580_snap(uint32_t f_va, uint32_t outputs_va, uint32_t c_inter_p,
+                                uint32_t p_inter_p, int32_t len);
+void     isaac_fast_aa2580_restore(const void *vp);
+int      isaac_fast_aa2580_equal(const void *vp);
 /* libvorbis mdct_bitreverse's lookup, checked before the lifted body runs */
 int  isaac_fast_vorbis_bitrev_ok(uint32_t init_va, uint32_t x_va);
 int  isaac_fast_quad_copy_ok(uint32_t self_va, uint32_t src_va);
@@ -99,6 +108,12 @@ int  isaac_editfile_gate(uint32_t menu_va);   /* round 52: the page's EDIT FILE 
 /* round 93 (host_shims_win.c): skip the in-between render when the next tick is due */
 int  isaac_render_gate(void);
 void isaac_render_skipped(struct CpuState *s);
+/* Issue #31 (host_shims_crt.c; lift_patches.py BLOCK_PATCHES): guard
+ * GameState / ItemPool / RerunState deserialization against modded or corrupt
+ * save streams. */
+int  isaac_gamestate_count_ok(uint32_t site_va, uint32_t read_bytes,
+                              uint32_t count, uint32_t elem_bytes);
+void isaac_gamestate_load_reject(uint32_t site_va, const char *what);
 /* round 27 (host_fastpath.c): the archive keystream, ArchivedFile::read, the engine Mutex */
 int  isaac_fast_guest_range(uint32_t va, uint32_t len);
 int  isaac_fast_isaac(uint32_t ctx_va, uint32_t *edx_out);

@@ -450,14 +450,16 @@ export function createMenuTag(opts) {
   const { A, load, measure, drawText } = M;
   const { el, ctx } = M.surface(opts.stage, opts.id || 'menu-tag', GAME_W * SCALE, GAME_H * SCALE);
   const st = { shown: false, key: '' };
-  const rect = () => { const [w, h] = A.menu && A.menu.rects.widget ? A.menu.rects.widget.slice(2) : [144, 96]; return { x: opts.at[0], y: opts.at[1], w, h }; };
+  const atPos = () => (typeof opts.at === 'function' ? opts.at() : opts.at);
+  const rect = () => { const [w, h] = A.menu && A.menu.rects.widget ? A.menu.rects.widget.slice(2) : [144, 96]; const [x, y] = atPos(); return { x, y, w, h }; };
   const draw = () => {
     if (!st.shown || !M.isReady() || !A.widget) { el.hidden = true; return; }
-    const lines = opts.lines(), key = lines.join('|');
+    const [x, y] = atPos();
+    const lines = opts.lines(), key = `${x}:${y}|${lines.join('|')}`;
     el.hidden = false;
     if (key === st.key) return;
     st.key = key;
-    const [sx, sy, sw, sh] = A.menu.rects.widget, [x, y] = opts.at;
+    const [sx, sy, sw, sh] = A.menu.rects.widget;
     ctx.clearRect(0, 0, el.width, el.height);
     ctx.drawImage(A.widget, sx, sy, sw, sh, x * SCALE, y * SCALE, sw * SCALE, sh * SCALE);
     // The paper leans (its top edge climbs 20 px over 120) and its face is about
@@ -480,6 +482,7 @@ export function createMenuTag(opts) {
       draw();
     },
     hit: (gx, gy) => st.shown && !el.hidden && gx >= rect().x && gx < rect().x + rect().w && gy >= rect().y && gy < rect().y + rect().h,
+    play: (role) => M.play(role),
     element: el,
   };
 }
@@ -748,6 +751,15 @@ export function saveFileKind(bytes) {
   if (startsWith(bytes, 'ISAACNGSAVE0')) return 'persistentgamedata';
   if (startsWith(bytes, 'ISAACNG_GSR')) return 'gamestate';
   return null;
+}
+
+// Saved suspended-run files (gamestate*.dat / rep+rerunstate*.dat) vs persistent
+// save progress (persistentgamedata*.dat, save_backups/*, options.ini). Used by
+// the crash recovery button (issue #31) so a corrupt modded run can be cleared
+// without losing persistent save progress.
+export function isRunSaveKey(key, src = '') {
+  const name = String(src || key || '').replace(/\\/g, '/');
+  return /(^|\/)(rep_)?(gamestate|rep\+rerunstate|rerunstate)\d*\.dat$/i.test(name);
 }
 
 // options.ini, one option: its value as the file has it (the last line that sets

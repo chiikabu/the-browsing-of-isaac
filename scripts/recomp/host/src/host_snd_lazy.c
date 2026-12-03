@@ -45,9 +45,16 @@
 #define SND_LOADER_VA 0x00a7b6a0u          /* SampleSourceWav's loader, thiscall, ret 4 */
 
 /* real: a detached buffer's PCM, once read (0 before its first upload); detached: the
- * record's own bytes are the stub's SND_STUB, not size */
-typedef struct { uint32_t ptr, size; char *path; uint32_t real; uint8_t detached; } snd_pending;
+ * record's own bytes are the stub's SND_STUB, not size; unmarked: 1 if its
+ * containing heap block could not be tagged with FLAG_LAZY. */
+typedef struct { uint32_t ptr, size; char *path; uint32_t real; uint8_t detached, unmarked; } snd_pending;
 #define SND_STUB 16u
+
+/* Nonzero iff guest_free must scan g_snd/g_seen even on blocks without FLAG_LAZY
+ * (i.e. when any recorded entry could not be tagged, or ISAAC_SND_VERIFY=1 has
+ * live g_seen records). Zero in normal gameplay so 99.99%+ of frees skip the
+ * binary search in one bit test. */
+uint32_t g_isaac_snd_scan_all;
 
 static snd_pending *g_snd;                 /* sorted by ptr; the records' own bytes never overlap */
 static uint32_t g_snd_n, g_snd_cap;
@@ -90,6 +97,7 @@ static uint32_t snd_lower(uint32_t va) {
     return lo;
 }
 static void snd_remove(uint32_t i) {
+    if (g_snd[i].unmarked && g_isaac_snd_scan_all) --g_isaac_snd_scan_all;
     free(g_snd[i].path);
     memmove(g_snd + i, g_snd + i + 1, (size_t)(g_snd_n - i - 1u) * sizeof *g_snd);
     --g_snd_n;
@@ -123,7 +131,10 @@ int isaac_snd_lazy_record(uint32_t ptr, uint32_t size, const char *path) {
     char *copy = strdup(path);
     if (!copy) { ++g_snd_refused; return 0; }
     memmove(g_snd + i + 1, g_snd + i, (size_t)(g_snd_n - i) * sizeof *g_snd);
-    g_snd[i].ptr = ptr; g_snd[i].size = size; g_snd[i].path = copy; g_snd[i].real = 0u; g_snd[i].detached = 0u;
+    const int marked = isaac_guest_mark_lazy(ptr);
+    g_snd[i].ptr = ptr; g_snd[i].size = size; g_snd[i].path = copy; g_snd[i].real = 0u;
+    g_snd[i].detached = 0u; g_snd[i].unmarked = marked ? 0u : 1u;
+    if (!marked) ++g_isaac_snd_scan_all;
     ++g_snd_n;
     ++g_snd_deferred; g_snd_bytes_deferred += size;
     if (g_snd_deferred == 1u)
@@ -158,7 +169,7 @@ static void snd_seen_add(uint32_t ptr, uint32_t size, const char *path) {
         g_seen = grown; g_seen_cap = cap;
     }
     g_seen[g_seen_n].ptr = ptr; g_seen[g_seen_n].size = size; g_seen[g_seen_n].path = strdup(path);
-    if (g_seen[g_seen_n].path) ++g_seen_n;
+    if (g_seen[g_seen_n].path) { ++g_seen_n; ++g_isaac_snd_scan_all; }
 }
 
 uint32_t isaac_snd_lazy_begin(uint32_t this_va, uint32_t path_va, uint32_t size) {
@@ -217,6 +228,7 @@ void isaac_snd_lazy_freed(uint32_t p, uint32_t n) {
         if (g_seen[i].ptr >= p && g_seen[i].ptr < p + n) {
             free(g_seen[i].path);
             g_seen[i] = g_seen[--g_seen_n];
+            if (g_isaac_snd_scan_all) --g_isaac_snd_scan_all;
         } else ++i;
     }
 }

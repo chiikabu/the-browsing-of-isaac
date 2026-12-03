@@ -62,15 +62,33 @@ typedef struct { uint32_t esp, ecx, edx; int ref; } rgon_frame;
 void isaac_lua_guest_invoke(uint32_t fn, CpuState *cpu, const uint32_t *args, unsigned nargs);
 void isaac_lua_host_enter(uintptr_t here, uint32_t guest_esp);
 void isaac_lua_host_leave(uintptr_t here);
+int  isaac_lua_setmetatable(lua_State *L, int idx);
 const uint8_t *isaac_fs_peek(const char *path, uint32_t *len);
 uint32_t isaac_guest_alloc(uint32_t n);
 void     isaac_guest_free(uint32_t p);
 
 #define RGON_DIR "mods/repentogon/"
+#define RGON_REF_SKIP_POST (-3)
+#define RGON_FILTER_BITS   2048u
+#define RGON_FILTER_WORDS  (RGON_FILTER_BITS / 64u)
+#define RGON_FILTER_EXTRA  32u
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  match_all;
+    uint16_t n_extra;
+    uint32_t field_off;
+    uint32_t n_params;
+    uint64_t bits[RGON_FILTER_WORDS];
+    uint32_t extra[RGON_FILTER_EXTRA];
+} rgon_filter;
 
 static lua_State *g_L;                       /* the state the layer was booted in */
+static int g_hooks_inited;
 static int g_pre[RGON_HOOKS], g_post[RGON_HOOKS];
-static unsigned g_hook_calls, g_hook_errors, g_native_calls;
+static uint8_t g_post_if_kept[RGON_HOOKS];   /* 1 = skip post hook when before returned nil */
+static rgon_filter *g_filter[RGON_HOOKS];    /* optional C-side entity param pre-filter */
+static unsigned g_hook_calls, g_hook_errors, g_native_calls, g_hook_filtered, g_post_skipped;
 static char g_boot_key;
 
 /* ---- the bridge ---------------------------------------------------------- */
@@ -167,6 +185,18 @@ static int l_free(lua_State *L) { isaac_guest_free((uint32_t)luaL_checkinteger(L
  * frame of its own. Three results, of which the caller takes the one the
  * function really returns: EAX as an unsigned integer, ST0 as a number (a
  * float or double return), EDX. */
+static inline void rgon_cpu_init_fast(CpuState *cpu) {
+    memset(cpu, 0, offsetof(CpuState, EIP) + sizeof(cpu->EIP));
+    memset(cpu->ST0, 0, 8);
+#ifdef ISAAC_HAVE_LIFTER_STATE
+    memset(&cpu->C0, 0, offsetof(CpuState, xmmTmp1) - offsetof(CpuState, C0));
+#endif
+    memset(cpu->ZMM0, 0, 16);
+    memset(cpu->ZMM1, 0, 16);
+    memset(cpu->ZMM2, 0, 16);
+    memset(cpu->ZMM3, 0, 16);
+    cpu->FS_OFFSET = ISAAC_TEB_VA;
+}
 static uint32_t reg_field(lua_State *L, int t, const char *name) {
     lua_getfield(L, t, name);
     const uint32_t v = word_arg(L, -1);
@@ -177,17 +207,45 @@ static int l_call(lua_State *L) {
     const uint32_t va = (uint32_t)luaL_checkinteger(L, 1);
     if (!isaac_in_image(va)) return luaL_error(L, "rgon: call to 0x%08x, which is not in the image", (int)va);
     CpuState cpu;
-    memset(&cpu, 0, sizeof cpu);
+    rgon_cpu_init_fast(&cpu);
     if (lua_istable(L, 2)) {
-        cpu.EAX = reg_field(L, 2, "eax"); cpu.ECX = reg_field(L, 2, "ecx"); cpu.EDX = reg_field(L, 2, "edx");
-        cpu.EBX = reg_field(L, 2, "ebx"); cpu.ESI = reg_field(L, 2, "esi"); cpu.EDI = reg_field(L, 2, "edi");
-        /* round 103: a float argument the function takes in an SSE register (xmm0..xmm3) */
-        static const char *const XMM[4] = { "xmm0", "xmm1", "xmm2", "xmm3" };
-        uint8_t *const zmm[4] = { cpu.ZMM0, cpu.ZMM1, cpu.ZMM2, cpu.ZMM3 };
-        for (int i = 0; i < 4; ++i) {
-            lua_getfield(L, 2, XMM[i]);
-            if (lua_isnumber(L, -1)) { const float f = (float)lua_tonumber(L, -1); memcpy(zmm[i], &f, 4); }
+        if (!lua_getmetatable(L, 2)) {
+            /* Plain register table (the common case: 1-3 keys): walk keys once
+             * instead of doing 10 lua_getfield lookups. */
+            lua_pushnil(L);
+            while (lua_next(L, 2) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    size_t klen = 0;
+                    const char *k = lua_tolstring(L, -2, &klen);
+                    if (klen == 3 && k[0] == 'e') {
+                        if      (k[1] == 'c' && k[2] == 'x') cpu.ECX = word_arg(L, -1);
+                        else if (k[1] == 'a' && k[2] == 'x') cpu.EAX = word_arg(L, -1);
+                        else if (k[1] == 'd' && k[2] == 'x') cpu.EDX = word_arg(L, -1);
+                        else if (k[1] == 'b' && k[2] == 'x') cpu.EBX = word_arg(L, -1);
+                        else if (k[1] == 's' && k[2] == 'i') cpu.ESI = word_arg(L, -1);
+                        else if (k[1] == 'd' && k[2] == 'i') cpu.EDI = word_arg(L, -1);
+                    } else if (klen == 4 && k[0] == 'x' && k[1] == 'm' && k[2] == 'm' && k[3] >= '0' && k[3] <= '3') {
+                        if (lua_isnumber(L, -1)) {
+                            const float f = (float)lua_tonumber(L, -1);
+                            uint8_t *const zmm[4] = { cpu.ZMM0, cpu.ZMM1, cpu.ZMM2, cpu.ZMM3 };
+                            memcpy(zmm[k[3] - '0'], &f, 4);
+                        }
+                    }
+                }
+                lua_pop(L, 1);
+            }
+        } else {
             lua_pop(L, 1);
+            cpu.EAX = reg_field(L, 2, "eax"); cpu.ECX = reg_field(L, 2, "ecx"); cpu.EDX = reg_field(L, 2, "edx");
+            cpu.EBX = reg_field(L, 2, "ebx"); cpu.ESI = reg_field(L, 2, "esi"); cpu.EDI = reg_field(L, 2, "edi");
+            /* round 103: a float argument the function takes in an SSE register (xmm0..xmm3) */
+            static const char *const XMM[4] = { "xmm0", "xmm1", "xmm2", "xmm3" };
+            uint8_t *const zmm[4] = { cpu.ZMM0, cpu.ZMM1, cpu.ZMM2, cpu.ZMM3 };
+            for (int i = 0; i < 4; ++i) {
+                lua_getfield(L, 2, XMM[i]);
+                if (lua_isnumber(L, -1)) { const float f = (float)lua_tonumber(L, -1); memcpy(zmm[i], &f, 4); }
+                lua_pop(L, 1);
+            }
         }
     } else if (!lua_isnoneornil(L, 2)) {
         cpu.ECX = word_arg(L, 2);              /* the common case: just `this` */
@@ -304,7 +362,23 @@ static int l_obj(lua_State *L) {
     uint32_t *ud = (uint32_t *)lua_newuserdata(L, 8);
     ud[0] = vt; ud[1] = p;
     lua_pushvalue(L, 1);
-    lua_setmetatable(L, -2);
+    isaac_lua_setmetatable(L, -2);
+    return 1;
+}
+
+/* vec_at(vector_metatable, address, vtable) -> a luabridge UserdataValue<Vector>
+ * copying two floats directly from guest `address` in one C call. */
+static int l_vec_at(lua_State *L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    const uint32_t a = addr_arg(L, 2, 8);
+    const uint32_t vt = (uint32_t)luaL_checkinteger(L, 3);
+    if (!isaac_in_image(vt)) return luaL_error(L, "rgon: vec_at with a vtable outside the image");
+    uint32_t *ud = (uint32_t *)lua_newuserdata(L, 16);
+    ud[0] = vt;
+    ud[1] = isaac_va(ud) + 8u;
+    memcpy(ud + 2, isaac_g(a), 8);
+    lua_pushvalue(L, 1);
+    isaac_lua_setmetatable(L, -2);
     return 1;
 }
 
@@ -324,6 +398,69 @@ static int l_hook(lua_State *L) {
         if (lua_isfunction(L, 2 + k)) { lua_pushvalue(L, 2 + k); *ref = luaL_ref(L, LUA_REGISTRYINDEX); }
     }
     g_rgon_hook_on[slot] = (uint8_t)(g_pre[slot] != LUA_NOREF || g_post[slot] != LUA_NOREF);
+    return 0;
+}
+
+/* hook_post_if_kept(slot, on): when on is true, isaac_rgon_hook_post skips
+ * entering Lua whenever `before` returned nil (f->ref == LUA_NOREF). */
+static int l_hook_post_if_kept(lua_State *L) {
+    const lua_Integer slot = luaL_checkinteger(L, 1);
+    if (slot < 0 || slot >= RGON_HOOKS) return luaL_error(L, "rgon: no hook slot %d", (int)slot);
+    g_post_if_kept[slot] = (uint8_t)(lua_toboolean(L, 2) ? 1 : 0);
+    return 0;
+}
+
+/* hook_filter(slot [, field_off, match_all, params_set]): C-side entity
+ * parameter pre-filter checked in isaac_rgon_hook_pre before entering Lua.
+ * Passing nil for field_off disables the filter. */
+static int l_hook_filter(lua_State *L) {
+    const lua_Integer slot = luaL_checkinteger(L, 1);
+    if (slot < 0 || slot >= RGON_HOOKS) return luaL_error(L, "rgon: no hook slot %d", (int)slot);
+    if (lua_isnoneornil(L, 2)) {
+        if (g_filter[slot]) g_filter[slot]->active = 0;
+        return 0;
+    }
+    const lua_Integer off = luaL_checkinteger(L, 2);
+    if (off < 0 || off > 0x10000) return luaL_error(L, "rgon: bad hook_filter offset %d", (int)off);
+    rgon_filter *flt = g_filter[slot];
+    if (!flt) {
+        flt = (rgon_filter *)calloc(1, sizeof *flt);
+        if (!flt) return luaL_error(L, "rgon: out of memory for hook_filter");
+        g_filter[slot] = flt;
+    }
+    memset(flt, 0, sizeof *flt);
+    flt->active = 1;
+    flt->field_off = (uint32_t)off;
+    if (lua_toboolean(L, 3)) {
+        flt->match_all = 1;
+        return 0;
+    }
+    if (lua_istable(L, 4)) {
+        lua_pushnil(L);
+        while (lua_next(L, 4) != 0) {
+            if (lua_toboolean(L, -1)) {
+                int isint = 0;
+                const lua_Integer v = lua_tointegerx(L, -2, &isint);
+                if (!isint) {
+                    flt->match_all = 1;
+                    lua_pop(L, 2);
+                    break;
+                }
+                if (v >= 0 && v < (lua_Integer)RGON_FILTER_BITS) {
+                    flt->bits[(uint32_t)v >> 6] |= 1ULL << ((uint32_t)v & 63u);
+                    ++flt->n_params;
+                } else if (flt->n_extra < RGON_FILTER_EXTRA) {
+                    flt->extra[flt->n_extra++] = (uint32_t)v;
+                    ++flt->n_params;
+                } else {
+                    flt->match_all = 1;
+                    lua_pop(L, 2);
+                    break;
+                }
+            }
+            lua_pop(L, 1);
+        }
+    }
     return 0;
 }
 
@@ -427,14 +564,19 @@ static const luaL_Reg BRIDGE[] = {
     {"r8", l_r8}, {"r16", l_r16}, {"r32", l_r32}, {"ri32", l_ri32}, {"rf32", l_rf32}, {"rf64", l_rf64},
     {"w8", l_w8}, {"w16", l_w16}, {"w32", l_w32}, {"wf32", l_wf32}, {"wf64", l_wf64},
     {"f2i", l_f2i}, {"i2f", l_i2f}, {"str", l_str}, {"stdstr", l_stdstr},
-    {"alloc", l_alloc}, {"free", l_free}, {"call", l_call}, {"cfn", l_cfn}, {"obj", l_obj},
-    {"hook", l_hook}, {"gate", l_gate}, {"log", l_log}, {"load", l_load}, {"env", l_env}, {"xmm", l_xmm}, {"registry", l_registry},
+    {"alloc", l_alloc}, {"free", l_free}, {"call", l_call}, {"cfn", l_cfn}, {"obj", l_obj}, {"vec_at", l_vec_at},
+    {"hook", l_hook}, {"hook_filter", l_hook_filter}, {"hook_post_if_kept", l_hook_post_if_kept},
+    {"gate", l_gate}, {"log", l_log}, {"load", l_load}, {"env", l_env}, {"xmm", l_xmm}, {"registry", l_registry},
     {"reg", l_reg},
     {NULL, NULL},
 };
 
+static void hooks_reset(lua_State *L);
+
 /* the selftest's way in: the bridge table on top of the stack */
 void isaac_rgon_push_bridge(lua_State *L) {
+    if (!g_hooks_inited) { g_hooks_inited = 1; hooks_reset(NULL); }
+    if (!g_L) g_L = L;
     lua_newtable(L);
     luaL_setfuncs(L, BRIDGE, 0);
     lua_pushinteger(L, RGON_HOOKS); lua_setfield(L, -2, "HOOKS");
@@ -459,6 +601,8 @@ static void hooks_reset(lua_State *L) {
         if (L && g_post[i] != LUA_NOREF) luaL_unref(L, LUA_REGISTRYINDEX, g_post[i]);
         g_pre[i] = g_post[i] = LUA_NOREF;
         g_rgon_hook_on[i] = 0;
+        g_post_if_kept[i] = 0;
+        if (g_filter[i]) g_filter[i]->active = 0;
     }
 }
 
@@ -479,8 +623,7 @@ static int rgon_panic(lua_State *L) {
 }
 
 void isaac_rgon_before_chunk(lua_State *L, const char *chunkname) {
-    static int inited;
-    if (!inited) { inited = 1; hooks_reset(NULL); }
+    if (!g_hooks_inited) { g_hooks_inited = 1; hooks_reset(NULL); }
     if (!L || !chunkname || !strstr(chunkname, "mods/")) return;
     lua_pushlightuserdata(L, &g_boot_key);
     lua_rawget(L, LUA_REGISTRYINDEX);
@@ -528,12 +671,33 @@ static void hook_error(lua_State *L, int slot, const char *when) {
         isaac_log("[isaac][rgon] hook %d (%s): %s", slot, when, lua_tostring(L, -1));
 }
 
+static inline int rgon_filter_matches(const rgon_filter *flt, uint32_t ecx) {
+    if (flt->match_all) return 1;
+    if (!flt->n_params) return 0;
+    const uint32_t addr = ecx + flt->field_off;
+    if (ecx < 0x1000u || addr < ecx || !isaac_is_guest_va(addr) || !isaac_is_guest_va(addr + 3u))
+        return 1; /* let Lua handle any unexpected ECX */
+    const uint32_t param = isaac_r32(addr);
+    if (param < RGON_FILTER_BITS)
+        return (int)((flt->bits[param >> 6] >> (param & 63u)) & 1ULL);
+    for (uint32_t i = 0; i < flt->n_extra; ++i)
+        if (flt->extra[i] == param) return 1;
+    return 0;
+}
+
 /* Before the wrapped function. Returns 1 when the handler answered for it
  * (the return is already emulated), 0 to let it run. */
 int isaac_rgon_hook_pre(int slot, CpuState *restrict s, rgon_frame *f) {
     lua_State *L = g_L;
     f->esp = s->ESP; f->ecx = s->ECX; f->edx = s->EDX; f->ref = LUA_NOREF;
-    if (!L || g_pre[slot] == LUA_NOREF) return 0;
+    if (!L) return 0;
+    const rgon_filter *flt = g_filter[slot];
+    if (flt && flt->active && !rgon_filter_matches(flt, f->ecx)) {
+        f->ref = RGON_REF_SKIP_POST;
+        ++g_hook_filtered;
+        return 0;
+    }
+    if (g_pre[slot] == LUA_NOREF) return 0;
     volatile char anchor = 0;
     const uintptr_t here = (uintptr_t)&anchor;
     int skip = 0;
@@ -572,7 +736,8 @@ int isaac_rgon_hook_pre(int slot, CpuState *restrict s, rgon_frame *f) {
 /* After it (the wrapper has run any parked tail jump first). */
 void isaac_rgon_hook_post(int slot, CpuState *restrict s, rgon_frame *f) {
     lua_State *L = g_L;
-    if (!L) return;
+    if (!L || f->ref == RGON_REF_SKIP_POST) return;
+    if (g_post_if_kept[slot] && f->ref == LUA_NOREF) { ++g_post_skipped; return; }
     if (g_post[slot] != LUA_NOREF) {
         volatile char anchor = 0;
         const uintptr_t here = (uintptr_t)&anchor;
@@ -634,8 +799,8 @@ uint32_t isaac_rgon_insn_hook(int slot, CpuState *restrict s, uint32_t va, const
 
 void isaac_rgon_report(void) {
     if (!g_L && !g_hook_calls && !g_native_calls) return;
-    isaac_log("[isaac][rgon] %u hook call(s), %u hook error(s), %u guest call(s) from the layer",
-              g_hook_calls, g_hook_errors, g_native_calls);
+    isaac_log("[isaac][rgon] %u hook call(s) (%u pre-filtered in C, %u empty post skipped), %u hook error(s), %u guest call(s) from the layer",
+              g_hook_calls, g_hook_filtered, g_post_skipped, g_hook_errors, g_native_calls);
 }
 
 #else   /* no Lua in this build: the wrappers still link, and never fire */

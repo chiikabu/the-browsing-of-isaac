@@ -405,33 +405,46 @@ uint32_t isaac_glc_fbo_shape_hits(void) { return g_shape_hit; }
 /* ---- program locations --------------------------------------------------- */
 #define GLC_LOC 4096
 #define GLC_NAME 48
-typedef struct { uint32_t prog; uint8_t kind, live; char name[GLC_NAME]; int32_t loc; } glc_loc;
+typedef struct { uint32_t prog; uint8_t kind, live, len; char name[GLC_NAME]; int32_t loc; } glc_loc;
 static glc_loc g_loc[GLC_LOC];
 static glc_loc g_loc_scratch[GLC_LOC];    /* the rebuild buffer for a flush (not the wasm stack) */
-static uint32_t loc_hash(uint32_t prog, uint8_t kind, const char *name) {
+/* Single-pass FNV-1a hash + length (< GLC_NAME); returns -1 if NULL or too long. */
+static inline int loc_hash_len(uint32_t prog, uint8_t kind, const char *name, uint32_t *h_out) {
+    if (!name) return -1;
     uint32_t h = 2166136261u ^ prog ^ ((uint32_t)kind << 24);
-    for (; *name; ++name) { h ^= (uint8_t)*name; h *= 16777619u; }
-    return h & (GLC_LOC - 1u);
+    for (unsigned i = 0; i < GLC_NAME; ++i) {
+        const uint8_t c = (uint8_t)name[i];
+        if (!c) { *h_out = h & (GLC_LOC - 1u); return (int)i; }
+        h ^= c;
+        h *= 16777619u;
+    }
+    return -1;
 }
 int isaac_glc_loc_get(uint32_t prog, uint8_t kind, const char *name, int32_t *loc) {
-    if (!name || strlen(name) >= GLC_NAME) { ++g_loc_miss; return 0; }
-    uint32_t h = loc_hash(prog, kind, name);
+    uint32_t h;
+    const int len = loc_hash_len(prog, kind, name, &h);
+    if (len < 0) { ++g_loc_miss; return 0; }
     for (uint32_t n = 0; n < GLC_LOC; ++n, h = (h + 1u) & (GLC_LOC - 1u)) {
-        if (!g_loc[h].live) break;
-        if (g_loc[h].prog == prog && g_loc[h].kind == kind && strcmp(g_loc[h].name, name) == 0) {
-            *loc = g_loc[h].loc; ++g_loc_hit; return 1;
+        const glc_loc *e = &g_loc[h];
+        if (!e->live) break;
+        if (e->prog == prog && e->kind == kind && e->len == (uint8_t)len &&
+            memcmp(e->name, name, (size_t)len) == 0) {
+            *loc = e->loc; ++g_loc_hit; return 1;
         }
     }
     ++g_loc_miss;
     return 0;
 }
 void isaac_glc_loc_put(uint32_t prog, uint8_t kind, const char *name, int32_t loc) {
-    if (!name || strlen(name) >= GLC_NAME) return;
-    uint32_t h = loc_hash(prog, kind, name);
+    uint32_t h;
+    const int len = loc_hash_len(prog, kind, name, &h);
+    if (len < 0) return;
     for (uint32_t n = 0; n < GLC_LOC; ++n, h = (h + 1u) & (GLC_LOC - 1u)) {
-        if (!g_loc[h].live || (g_loc[h].prog == prog && g_loc[h].kind == kind && strcmp(g_loc[h].name, name) == 0)) {
-            g_loc[h].live = 1; g_loc[h].prog = prog; g_loc[h].kind = kind; g_loc[h].loc = loc;
-            strcpy(g_loc[h].name, name);
+        glc_loc *e = &g_loc[h];
+        if (!e->live || (e->prog == prog && e->kind == kind && e->len == (uint8_t)len &&
+                         memcmp(e->name, name, (size_t)len) == 0)) {
+            e->live = 1; e->prog = prog; e->kind = kind; e->len = (uint8_t)len; e->loc = loc;
+            memcpy(e->name, name, (size_t)len + 1u);
             return;
         }
     }

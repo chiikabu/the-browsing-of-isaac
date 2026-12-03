@@ -490,6 +490,19 @@ uint32_t isaac_snd_lazy_source(isaac_cpu *cpu, uint32_t va, uint32_t n);
 void     isaac_snd_lazy_release(void);
 void     isaac_snd_lazy_set_detach(int on);
 uint32_t isaac_snd_lazy_detached(void);
+int      isaac_guest_mark_lazy(uint32_t p);
+extern uint32_t g_isaac_snd_scan_all;
+
+/* Issue #31 (host_shims_crt.c; lift_patches.py BLOCK_PATCHES): guard
+ * GameState / ItemPool / RerunState deserialization against modded or corrupt
+ * save streams so a bad gamestate*.dat can never hard-lock a save. */
+#define ISAAC_GAMESTATE_MAX_ELEMS  (1u << 20)
+#define ISAAC_GAMESTATE_MAX_BYTES  (16u << 20)
+int      isaac_gamestate_count_ok(uint32_t site_va, uint32_t read_bytes,
+                                  uint32_t count, uint32_t elem_bytes);
+void     isaac_gamestate_load_reject(uint32_t site_va, const char *what);
+uint32_t isaac_gamestate_rejects(void);
+void     isaac_gamestate_reset_rejects(void);
 
 #ifdef __cplusplus
 }

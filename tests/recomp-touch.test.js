@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTouchInput, stickKeys, twinAction } from '../scripts/recomp/web/touch_input.mjs';
-import { touchMode, overlayShown, barDrawKey, backShown, nearestRow, rowTapConfirms } from '../scripts/recomp/web/touch_controls.mjs';
+import {
+  touchMode, overlayShown, barDrawKey, backShown, nearestRow, rowTapConfirms,
+  LOCK_STICKS_KEY, readLockedPref, computeStickHome, pickStick, stepStick, sticksTagShown,
+} from '../scripts/recomp/web/touch_controls.mjs';
 import { tagLayout, TAG_ROOM } from '../scripts/recomp/web/menu_overlay.mjs';
 
 // The native poll drains every queued edge before sampling key state. A down/up
@@ -479,4 +482,74 @@ test('the MOD BROWSER note fits its words inside the leaning paper', () => {
   // a long line shrinks the zoom to fit rather than spilling off the paper
   const long = tagLayout(['A MUCH LONGER LINE OF WORDS'], measure, font);
   assert.ok(long.wide * long.zoom <= TAG_ROOM[0] + 1e-9 && long.zoom < 0.8);
+});
+
+test('issue #29: locked joystick preference reads URL override then localStorage safely', () => {
+  const store = (val) => ({ getItem: (k) => (k === LOCK_STICKS_KEY ? val : null) });
+  assert.equal(readLockedPref('', store(null)), false);
+  assert.equal(readLockedPref('', store('1')), true);
+  assert.equal(readLockedPref('', store('0')), false);
+  assert.equal(readLockedPref('?locksticks=1', store('0')), true, 'query ?locksticks=1 overrides stored off');
+  assert.equal(readLockedPref('?locksticks=0', store('1')), false, 'query ?locksticks=0 overrides stored on');
+  const throwing = { getItem() { throw new Error('blocked'); } };
+  assert.equal(readLockedPref('', throwing), false, 'storage errors degrade safely');
+});
+
+test('issue #29: stepStick pins the base in locked mode (zero thumb drift) and follows in floating mode', () => {
+  const bounds = { x0: 60, x1: 780, y0: 60, y1: 330 };
+  // Locked: dragging far past the rim keeps bx/by fixed and clamps knob at full radius
+  const locked = stepStick({ bx: 120, by: 260, cx: 400, cy: 260, radius: 52, locked: true, bounds });
+  assert.equal(locked.bx, 120);
+  assert.equal(locked.by, 260);
+  assert.equal(Math.round(locked.dx), 52);
+  assert.equal(Math.round(locked.dy), 0);
+  assert.equal(locked.nx, 1);
+  assert.equal(locked.ny, 0);
+
+  // Locked: reversing back left of the fixed base immediately aims left without drift
+  const reversed = stepStick({ bx: 120, by: 260, cx: 40, cy: 260, radius: 52, locked: true, bounds });
+  assert.equal(reversed.bx, 120);
+  assert.equal(reversed.by, 260);
+  assert.equal(reversed.nx, -1);
+
+  // Floating: dragging past the rim pulls the base behind the thumb within bounds
+  const floating = stepStick({ bx: 120, by: 260, cx: 400, cy: 260, radius: 52, locked: false, bounds });
+  assert.equal(Math.round(floating.bx), 348, 'base followed to one radius behind cx');
+  assert.equal(floating.by, 260);
+  assert.equal(Math.round(floating.dx), 52);
+});
+
+test('issue #29: computeStickHome places sticks inside safe viewport bounds in landscape and portrait', () => {
+  // Landscape phone (844x390) with notch safe-area insets
+  const lm = computeStickHome('move', { width: 844, height: 390, stageBottom: 390, radius: 52, insetLeft: 44, insetRight: 44, insetBottom: 21 });
+  const lf = computeStickHome('fire', { width: 844, height: 390, stageBottom: 390, radius: 52, insetLeft: 44, insetRight: 44, insetBottom: 21 });
+  assert.ok(lm.x >= 44 + 52 + 16, `move stick clears left safe area (${lm.x})`);
+  assert.ok(lf.x <= 844 - 44 - 52 - 16, `fire stick clears right safe area (${lf.x})`);
+  assert.ok(lm.y + 52 <= 390 - 21, `sticks clear bottom safe area (${lm.y})`);
+  assert.equal(lm.y, lf.y);
+
+  // Portrait phone (390x844) with stage at top 250px
+  const pm = computeStickHome('move', { width: 390, height: 844, stageBottom: 250, barBottom: 320, radius: 52 });
+  const pf = computeStickHome('fire', { width: 390, height: 844, stageBottom: 250, barBottom: 320, radius: 52 });
+  assert.ok(pm.x < 195 && pf.x > 195);
+  assert.ok(pm.y > 320 + 52, 'portrait sticks sit below item bar');
+  assert.ok(pm.y + 52 < 844);
+});
+
+test('issue #29: pickStick never steals the opposite stick in locked mode', () => {
+  assert.equal(pickStick({ cx: 100, width: 800, locked: true, moveBusy: false, fireBusy: false }), 'move');
+  assert.equal(pickStick({ cx: 120, width: 800, locked: true, moveBusy: true, fireBusy: false }), null, 'second left touch does not steal fire stick');
+  assert.equal(pickStick({ cx: 700, width: 800, locked: true, moveBusy: false, fireBusy: true }), null, 'second right touch does not steal move stick');
+  assert.equal(pickStick({ cx: 120, width: 800, locked: false, moveBusy: true, fireBusy: false }), 'fire', 'floating mode keeps fallback behavior');
+});
+
+test('issue #29: sticksTagShown displays LOCK STICKS only on touch Pause or settled Main Options', () => {
+  const base = { enabled: true, ready: true, modalOpen: false, running: false, paused: false, screen: 10, still: true };
+  assert.equal(sticksTagShown(base), true, 'settled Main Menu Options');
+  assert.equal(sticksTagShown({ ...base, still: false }), false, 'wait for Options camera to settle');
+  assert.equal(sticksTagShown({ ...base, screen: 3 }), false, 'not on Main Menu paper');
+  assert.equal(sticksTagShown({ ...base, running: true, paused: true, screen: 3, still: false }), true, 'shown on in-run Pause');
+  assert.equal(sticksTagShown({ ...base, running: true, paused: false }), false, 'hidden during active gameplay');
+  assert.equal(sticksTagShown({ ...base, enabled: false }), false, 'never shown on desktop');
+  assert.equal(sticksTagShown({ ...base, modalOpen: true }), false, 'hidden behind modals');
 });

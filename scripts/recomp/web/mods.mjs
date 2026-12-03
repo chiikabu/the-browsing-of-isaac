@@ -495,8 +495,32 @@ export async function namedRight(name, bytes) {
   const want = String(name).replace(/\.[a-z]+$/i, '').toLowerCase();
   return /^[0-9a-f]{16,64}$/.test(want) && (await sha256Hex(bytes)).startsWith(want);
 }
-const streamed = async (bytes, format) => new Uint8Array(await new Response(
-  new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format))).arrayBuffer());
+// Drain a ReadableStream chunk-by-chunk without Response.arrayBuffer(), which in
+// Chromium retains a native renderer copy outside V8 GC (cf. boot_web.mjs drain()).
+async function drainReadable(readable) {
+  const rd = readable.getReader(), parts = [];
+  let n = 0;
+  for (;;) {
+    const c = await rd.read();
+    if (c.done) break;
+    parts.push(c.value); n += c.value.length;
+  }
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+async function responseBytes(r) {
+  return r.body && typeof r.body.getReader === 'function' ? drainReadable(r.body) : new Uint8Array(await r.arrayBuffer());
+}
+async function streamed(bytes, format) {
+  const ds = new DecompressionStream(format), w = ds.writable.getWriter();
+  const outP = drainReadable(ds.readable);
+  w.write(bytes).catch(() => {});
+  w.close().catch(() => {});
+  return outP;
+}
 export const gunzipBytes = (bytes) => streamed(bytes, 'gzip');
 export const inflateRawBytes = (bytes) => streamed(bytes, 'deflate-raw');
 // where an entry's packs are: `packed.base` absolute, or relative to the catalogue
@@ -549,7 +573,7 @@ export function createPackStore(opts) {
   async function cached(name) {
     const c = await cache();
     if (!c) return null;
-    try { const r = await c.match(PACK_KEY + name); return r ? new Uint8Array(await r.arrayBuffer()) : null; } catch { return null; }
+    try { const r = await c.match(PACK_KEY + name); return r ? await responseBytes(r) : null; } catch { return null; }
   }
   async function keep(name, bytes) {
     const c = await cache();
@@ -579,7 +603,7 @@ export function createPackStore(opts) {
       try {
         const r = await fetchFn(`${base}/${name}`, signal ? { signal } : undefined);
         if (!r.ok) throw failure(`HTTP ${r.status}`, { status: r.status });
-        const b = new Uint8Array(await r.arrayBuffer());
+        const b = await responseBytes(r);
         if (size != null && b.length !== size) throw failure(`${b.length} bytes where ${size} were expected`, { refused: true });
         if (!magicOk(name, b) || !(await namedRight(name, b))) { stats.rejected += 1; throw failure('its bytes are not the ones its name stands for', { refused: true }); }
         stats.fetched += 1; stats.fetchedBytes += b.length;
@@ -689,12 +713,14 @@ export function createPackedMods(opts) {
     k.n += 1; k.ms += ms; if (ms > k.max) k.max = ms;
   }
   const lru = (map, k) => { const v = map.get(k); if (v !== undefined) { map.delete(k); map.set(k, v); } return v; };
-  const sizeOf = (map) => { let n = 0; for (const b of map.values()) n += b.length; return n; };
+  let packBytes = 0, decodedBytes = 0;
+  const putPack = (k, b) => { const prev = packs.get(k); if (prev) packBytes -= prev.length; packs.set(k, b); packBytes += b.length; };
+  const delPack = (k) => { const prev = packs.get(k); if (!prev) return; packs.delete(k); packBytes -= prev.length; };
+  const putDecoded = (k, b) => { const prev = decoded.get(k); if (prev) decodedBytes -= prev.length; decoded.set(k, b); decodedBytes += b.length; };
+  const delDecoded = (k) => { const prev = decoded.get(k); if (!prev) return; decoded.delete(k); decodedBytes -= prev.length; };
   function trim() {
-    let held = sizeOf(packs);
-    for (const [k, b] of packs) { if (held <= holdBytes) break; if (pinned.has(k)) continue; packs.delete(k); held -= b.length; }
-    let dec = sizeOf(decoded);
-    for (const [k, b] of decoded) { if (dec <= fileBytes) break; decoded.delete(k); dec -= b.length; }
+    for (const [k] of packs) { if (packBytes <= holdBytes) break; if (pinned.has(k)) continue; delPack(k); }
+    for (const [k] of decoded) { if (decodedBytes <= fileBytes) break; delDecoded(k); }
   }
   function pack(mod, p) {
     const [name, size] = mod.index.packs[p];
@@ -702,7 +728,7 @@ export function createPackedMods(opts) {
     if (have) return have;
     if (!loading.has(name)) {
       stats.packLoads += 1;
-      loading.set(name, store.getFrom(mod.base, name, size).then((r) => { cameFrom.set(name, r.from); packs.set(name, r.bytes); trim(); return r.bytes; })
+      loading.set(name, store.getFrom(mod.base, name, size).then((r) => { cameFrom.set(name, r.from); putPack(name, r.bytes); trim(); return r.bytes; })
         .finally(() => loading.delete(name)));
     }
     return loading.get(name);
@@ -712,8 +738,8 @@ export function createPackedMods(opts) {
     let at = 0;
     index.f.forEach((row, i) => { if (row[7]) { mod.headAt.set(i, at); at += row[7]; } });
     const eager = [];
-    index.packs.forEach((p, i) => { if (p[2] === 'eager') eager.push(i); });
-    for (const i of eager) { pinned.add(index.packs[i][0]); await pack(mod, i); }
+    index.packs.forEach((p, i) => { if (p[2] === 'eager') { pinned.add(p[0]); eager.push(i); } });
+    if (eager.length) await Promise.all(eager.map((i) => pack(mod, i)));
     if (index.heads) {
       const [p, off, len] = index.heads;
       mod.heads = (await pack(mod, p)).slice(off, off + len);
@@ -741,7 +767,7 @@ export function createPackedMods(opts) {
     return null;
   }
   // `why`, when given, is told what the read waited for: 'net' over 'cache' over 'decode'
-  async function body(e, why) {
+  async function body(e, why, cache = true) {
     const now = bodyNow(e);
     if (now) return now;
     const [path, size, p, off, ln, codec] = e.row;
@@ -757,7 +783,7 @@ export function createPackedMods(opts) {
     if (why && away.length) why.from = away.some((n) => cameFrom.get(n) === 'net') ? 'net' : 'cache';
     const out = codec === 1 ? await inflateRawBytes(stored) : stored;
     if (out.length !== size) throw new Error(`${path}: ${out.length} bytes out of its pack, ${size} in the index`);
-    if (codec === 1 || Array.isArray(p)) { decoded.set(key(e), out); trim(); }
+    if (cache && (codec === 1 || Array.isArray(p))) { putDecoded(key(e), out); trim(); }
     return out;
   }
   function pread(src, off, len) {
@@ -782,15 +808,27 @@ export function createPackedMods(opts) {
   }
   // a whole file, only if it is at hand (the engine's whole-file read cannot wait)
   function readNow(src) { const e = files.get(src); return e ? bodyNow(e) : null; }
-  // the mod's Lua, for MEMFS: [relative path, bytes]
+  // the mod's Lua, for MEMFS: [relative path, bytes]. Decoded concurrently without
+  // caching in `decoded` (MEMFS keeps its own copy, and caching 1,900+ Lua files
+  // would evict eager assets and churn the LRU).
   async function lua(id) {
-    const out = [];
-    for (const [k, e] of files) if (e.mod.id === id && /\.lua$/i.test(k)) out.push([k.slice(`mods/${id}/`.length), await body(e)]);
+    const prefix = `mods/${id}/`, jobs = [];
+    for (const [k, e] of files) if (e.mod.id === id && /\.lua$/i.test(k)) jobs.push([k.slice(prefix.length), e]);
+    if (!jobs.length) return [];
+    const out = new Array(jobs.length);
+    let next = 0;
+    const workers = Math.min(24, jobs.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        out[i] = [jobs[i][0], await body(jobs[i][1], null, false)];
+      }
+    }));
     return out;
   }
-  function release() { pinned.clear(); decoded.clear(); trim(); }
+  function release() { pinned.clear(); decoded.clear(); decodedBytes = 0; trim(); }
   return { add, remove, paths, pread, readNow, lua, release, owns: (src) => files.has(src), stats,
-           held: () => ({ packs: packs.size, packBytes: sizeOf(packs), files: decoded.size, fileBytes: sizeOf(decoded) }) };
+           held: () => ({ packs: packs.size, packBytes, files: decoded.size, fileBytes: decodedBytes }) };
 }
 
 // An installed packed mod's index, from the Cache API (or its base again)

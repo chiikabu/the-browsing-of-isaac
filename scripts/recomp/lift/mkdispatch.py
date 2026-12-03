@@ -426,6 +426,20 @@ void isaac_dispatch_report(void) {
   }
 }
 
+/* Resolve a function-entry VA to its lifted function pointer once the fast
+ * dispatch mode is active (0 when diagnostic modes are on or VA is not a
+ * function entry). Lets hot host->guest bridges (host_lua.c) skip the paged
+ * index walk on repeat calls to the same guest entry. */
+recomp_fn isaac_lifted_lookup(uint32_t va) {
+  if (!g_index) build_index();
+  if (!g_dfast) return NULL;
+  uint32_t off = va - G_TEXT_LO;
+  if (off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO)) return NULL;
+  uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
+  if (id == 0xFFFFu) return NULL;
+  return g_dfn[id];
+}
+
 /* Return addresses resume mid-function, so the longjmp replay loop
  * prefers the block table; a VA that is simultaneously a function entry
  * and a call continuation must resume as a continuation. */
@@ -445,17 +459,7 @@ void isaac_guest_longjmp(CpuState *restrict cpu) {
   longjmp(g_guest_jmp, 1);
 }
 
-/* Round 14d: the tail-jump trampoline. The dispatch path above only calls;
- * a parked jump is run here, in the host entry's frame, so a chain of guest
- * jumps of any length costs a bounded number of native frames. Lifted call
- * sites carry the same check after every call. */
-static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
-  if (setjmp(g_guest_jmp) == 0) {
-    if (isaac_lifted_dispatch(va, cpu)) { recomp_run_pending(cpu); return; }
-    fprintf(stderr, "recomp: guest call to 0x%08x has no lifted function "
-                    "(%u entries cover the lifted set)\\n", va, G_NDISPATCH);
-    abort();
-  }
+static void isaac_guest_replay(CpuState *restrict cpu) {
   /* Resumed after a guest longjmp: cpu->EIP/ESP already restored.  Replay
    * the abandoned guest frames until the guest stack unwinds out of the
    * lifted image (drivers push a fake return address of 0). */
@@ -471,6 +475,33 @@ static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
   fprintf(stderr, "recomp: longjmp replay did not unwind in 2^20 frames "
                   "(EIP 0x%08x)\\n", cpu->EIP);
   abort();
+}
+
+/* Round 14d: the tail-jump trampoline. The dispatch path above only calls;
+ * a parked jump is run here, in the host entry's frame, so a chain of guest
+ * jumps of any length costs a bounded number of native frames. Lifted call
+ * sites carry the same check after every call. */
+static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
+  if (setjmp(g_guest_jmp) == 0) {
+    if (isaac_lifted_dispatch(va, cpu)) {
+      if (recomp_jmp_pending) recomp_run_pending(cpu);
+      return;
+    }
+    fprintf(stderr, "recomp: guest call to 0x%08x has no lifted function "
+                    "(%u entries cover the lifted set)\\n", va, G_NDISPATCH);
+    abort();
+  }
+  isaac_guest_replay(cpu);
+}
+
+static void isaac_guest_call_fn_inner(recomp_fn fn, CpuState *restrict cpu) {
+  if (setjmp(g_guest_jmp) == 0) {
+    ++g_dcalls;
+    fn(cpu);
+    if (recomp_jmp_pending) recomp_run_pending(cpu);
+    return;
+  }
+  isaac_guest_replay(cpu);
 }
 
 /* Nesting (round 24): a frame pump or a thread slice calls the guest from
@@ -494,6 +525,19 @@ void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
   g_guest_call_esp = cpu->ESP;
   isaac_guest_call_inner(va, cpu);
   memcpy(g_guest_jmp, saved, sizeof(jmp_buf));
+  g_guest_call_esp = esp_saved;
+}
+/* Direct call to an already-resolved lifted function. When saved_jmp is
+ * non-NULL, the caller already saved g_guest_jmp there (e.g. host_lua.c's
+ * call record) so we restore from it on return without a duplicate save. */
+void isaac_guest_call_fn(recomp_fn fn, CpuState *restrict cpu, const void *saved_jmp) {
+  jmp_buf local_saved;
+  const void *src = saved_jmp;
+  uint32_t esp_saved = g_guest_call_esp;
+  if (!src) { memcpy(local_saved, g_guest_jmp, sizeof(jmp_buf)); src = local_saved; }
+  g_guest_call_esp = cpu->ESP;
+  isaac_guest_call_fn_inner(fn, cpu);
+  memcpy(g_guest_jmp, src, sizeof(jmp_buf));
   g_guest_call_esp = esp_saved;
 }
 ''')

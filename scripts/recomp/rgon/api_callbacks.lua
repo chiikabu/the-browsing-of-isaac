@@ -63,7 +63,11 @@ do
   end
   if DEFAULT_META and rawget(DEFAULT_META, "__newindex") == nil then
     local rawset = rawset
-    DEFAULT_META.__newindex = function(t, k, v) epoch = epoch + 1 rawset(t, k, v) end
+    DEFAULT_META.__newindex = function(t, k, v)
+      epoch = epoch + 1
+      rawset(t, k, v)
+      if T.on_list_mutated then T.on_list_mutated(t) end
+    end
   end
 end
 -- What a list's change cannot be seen from: an entry stored over another by
@@ -99,7 +103,7 @@ local function places(list, param)
   end
   local uses = ix.uses[param] + 1
   ix.uses[param] = uses
-  if uses % AUDIT == 0 then
+  if (uses & 255) == 0 then
     local ent = ix.ent[param]
     local pos2, ent2, k = find(list, n, param)
     local same = k == #pos
@@ -163,14 +167,17 @@ end
 
 -- One function of a list. An error is written to the game's log and the
 -- console with the callback's and the mod's names, and counts as no answer.
-local function call(id, cb, ...)
-  local ok, ret = pcall(cb.Function, cb.Mod, ...)
-  if ok then return ret end
+local function log_error(id, cb, err)
   local who = type(cb.Mod) == "table" and tostring(cb.Mod.Name) or "?"
-  local msg = '"' .. (names[id] or tostring(id)) .. '" from "' .. who .. '" failed: ' .. tostring(ret)
+  local msg = '"' .. (names[id] or tostring(id)) .. '" from "' .. who .. '" failed: ' .. tostring(err)
   Isaac.DebugString(msg)
   pcall(Isaac.ConsoleOutput, msg .. "\n")
   return nil
+end
+local function call(id, cb, ...)
+  local ok, ret = pcall(cb.Function, cb.Mod, ...)
+  if ok then return ret end
+  return log_error(id, cb, ret)
 end
 
 -- the rules
@@ -355,11 +362,205 @@ RULE[M.MC_POST_PICKUP_SELECTION] = function(id, it, pickup, variant, subtype, ..
   return last
 end
 
+-- Zero-closure inline runners for the hot callback rules. Identical order,
+-- stats, and mid-walk mutation fallback to iterator() + over(), without
+-- allocating a closure or calling an iterator function on every firing.
+local function run_first(id, param, ...)
+  local list = GetCallbacks(id)
+  local mt = getmetatable(list)
+  local match = mt and mt.__matchParams or matches
+  local tp = type(param)
+  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+     and (tp == "string" or (tp == "number" and param == param)) then
+    local pos, ent = places(list, param)
+    local at_epoch = epoch
+    stats.fast = stats.fast + 1
+    local i, j = 0, 0
+    while true do
+      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      j = j + 1
+      local at = pos[j]
+      if at == nil then return nil end
+      local cb = list[at]
+      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      i = at
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret ~= nil then return ret end
+    end
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return nil end
+      if match(param, cb.Param) then
+        local ok, ret = pcall(cb.Function, cb.Mod, ...)
+        if not ok then log_error(id, cb, ret) elseif ret ~= nil then return ret end
+      end
+    end
+  end
+  stats.plain = stats.plain + 1
+  local i = 0
+  while true do
+    i = i + 1
+    local cb = list[i]
+    if cb == nil then return nil end
+    if match(param, cb.Param) then
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret ~= nil then return ret end
+    end
+  end
+end
+
+local function run_no_return(id, param, ...)
+  local list = GetCallbacks(id)
+  local mt = getmetatable(list)
+  local match = mt and mt.__matchParams or matches
+  local tp = type(param)
+  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+     and (tp == "string" or (tp == "number" and param == param)) then
+    local pos, ent = places(list, param)
+    local at_epoch = epoch
+    stats.fast = stats.fast + 1
+    local i, j = 0, 0
+    while true do
+      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      j = j + 1
+      local at = pos[j]
+      if at == nil then return end
+      local cb = list[at]
+      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      i = at
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) end
+    end
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return end
+      if match(param, cb.Param) then
+        local ok, ret = pcall(cb.Function, cb.Mod, ...)
+        if not ok then log_error(id, cb, ret) end
+      end
+    end
+  end
+  stats.plain = stats.plain + 1
+  local i = 0
+  while true do
+    i = i + 1
+    local cb = list[i]
+    if cb == nil then return end
+    if match(param, cb.Param) then
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) end
+    end
+  end
+end
+
+local function run_false_break(id, param, ...)
+  local list = GetCallbacks(id)
+  local mt = getmetatable(list)
+  local match = mt and mt.__matchParams or matches
+  local tp = type(param)
+  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+     and (tp == "string" or (tp == "number" and param == param)) then
+    local pos, ent = places(list, param)
+    local at_epoch = epoch
+    stats.fast = stats.fast + 1
+    local i, j = 0, 0
+    while true do
+      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      j = j + 1
+      local at = pos[j]
+      if at == nil then return end
+      local cb = list[at]
+      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      i = at
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret == false then return false end
+    end
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return end
+      if match(param, cb.Param) then
+        local ok, ret = pcall(cb.Function, cb.Mod, ...)
+        if not ok then log_error(id, cb, ret) elseif ret == false then return false end
+      end
+    end
+  end
+  stats.plain = stats.plain + 1
+  local i = 0
+  while true do
+    i = i + 1
+    local cb = list[i]
+    if cb == nil then return end
+    if match(param, cb.Param) then
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret == false then return false end
+    end
+  end
+end
+
+local function run_pre_render(id, param, ent, offset, ...)
+  local list = GetCallbacks(id)
+  local mt = getmetatable(list)
+  local match = mt and mt.__matchParams or matches
+  local tp = type(param)
+  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+     and (tp == "string" or (tp == "number" and param == param)) then
+    local pos, ent_arr = places(list, param)
+    local at_epoch = epoch
+    stats.fast = stats.fast + 1
+    local i, j = 0, 0
+    while true do
+      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      j = j + 1
+      local at = pos[j]
+      if at == nil then return offset end
+      local cb = list[at]
+      if cb ~= ent_arr[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      i = at
+      local ok, ret = pcall(cb.Function, cb.Mod, ent, offset, ...)
+      if not ok then log_error(id, cb, ret)
+      elseif ret == false then return false
+      elseif type(ret) == "userdata" and ret.X and ret.Y then offset = offset + ret end
+    end
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return offset end
+      if match(param, cb.Param) then
+        local ok, ret = pcall(cb.Function, cb.Mod, ent, offset, ...)
+        if not ok then log_error(id, cb, ret)
+        elseif ret == false then return false
+        elseif type(ret) == "userdata" and ret.X and ret.Y then offset = offset + ret end
+      end
+    end
+  end
+  stats.plain = stats.plain + 1
+  local i = 0
+  while true do
+    i = i + 1
+    local cb = list[i]
+    if cb == nil then return offset end
+    if match(param, cb.Param) then
+      local ok, ret = pcall(cb.Function, cb.Mod, ent, offset, ...)
+      if not ok then log_error(id, cb, ret)
+      elseif ret == false then return false
+      elseif type(ret) == "userdata" and ret.X and ret.Y then offset = offset + ret end
+    end
+  end
+end
+
 local function over(id, it, ...)
   return (RULE[id] or first)(id, it, ...)
 end
 local function run(id, param, ...)
-  return over(id, iterator(id, param), ...)
+  local r = RULE[id]
+  if r == nil or r == first then return run_first(id, param, ...) end
+  if r == pre_render then return run_pre_render(id, param, ...) end
+  if r == no_return then return run_no_return(id, param, ...) end
+  if r == false_break then return run_false_break(id, param, ...) end
+  return r(id, iterator(id, param), ...)
 end
 T.run = run                                   -- the hooks' way to fire a callback
 T.run2 = function(id, p1, p2, ...) return over(id, iterator(id, p1, p2), ...) end

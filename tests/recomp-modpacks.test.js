@@ -692,3 +692,56 @@ test('round 108: the page shares one pack store and starts the background downlo
   assert.equal(packedWords(435 << 20, 435 << 20, 'complete').short, 'INSTALLED');
   assert.match(packedWords(1, 2, 'paused').long, /PAUSED$/);
 });
+
+test('mods.mjs perf: lua() bypasses decoded LRU, held() tracks O(1) bytes, and streamed avoids Blob/Response leak', async () => {
+  const m = src('mods.mjs');
+  assert.ok(!m.includes('new Response(\n  new Blob([bytes]).stream()'), 'streamed avoids Chromium Blob/Response native leak');
+  assert.ok(m.includes('drainReadable(ds.readable)'), 'streamed drains DecompressionStream directly');
+
+  // Build an index with 32 deflated Lua files + 1 deflated asset in a single pack
+  const chunks = [Buffer.from('IMPK\x01\x00\x00\x00')];
+  const entries = [];
+  let off = 8;
+  for (let i = 0; i < 32; i++) {
+    const raw = Buffer.from(`-- lua file ${i}\nreturn ${i}\n`.repeat(20));
+    const z = deflateRawSync(raw);
+    chunks.push(z);
+    entries.push([`scripts/f${i}.lua`, raw.length, 0, off, z.length, 1, '', 0]);
+    off += z.length;
+  }
+  const asset = Buffer.from('<AnimatedActor/>'.repeat(100));
+  const az = deflateRawSync(asset);
+  chunks.push(az);
+  entries.push(['resources/gfx/hero.anm2', asset.length, 0, off, az.length, 1, '', 0]);
+  const packBytes = new Uint8Array(Buffer.concat(chunks));
+  const packName = `${createHash('sha256').update(packBytes).digest('hex').slice(0, 24)}.bin`;
+  const ix = { v: 1, packs: [[packName, packBytes.length, 'eager']], f: entries };
+
+  const store = createPackStore({
+    fetch: async () => new Response(packBytes, { status: 200 }),
+    caches: null,
+    ...quick,
+  });
+  const pm = createPackedMods({ store, fileBytes: 1 << 20 });
+  await pm.add('big', 'https://cdn.example/pk', parseIndex(JSON.stringify(ix)));
+  assert.equal(pm.held().packBytes, packBytes.length);
+  assert.equal(pm.held().files, 0);
+
+  // lua() returns all 32 files in order without polluting decoded LRU
+  const luas = await pm.lua('big');
+  assert.equal(luas.length, 32);
+  assert.equal(luas[0][0], 'scripts/f0.lua');
+  assert.equal(luas[31][0], 'scripts/f31.lua');
+  assert.ok(Buffer.from(luas[17][1]).toString('utf8').includes('return 17'));
+  assert.equal(pm.held().files, 0, 'lua() does not pollute decoded LRU');
+  assert.equal(pm.held().fileBytes, 0);
+
+  // Regular pread caches deflated asset and tracks exact byte count
+  const got = await settle(pm.pread('mods/big/resources/gfx/hero.anm2', 0, asset.length));
+  assert.deepEqual(Buffer.from(got), asset);
+  assert.equal(pm.held().files, 1);
+  assert.equal(pm.held().fileBytes, asset.length);
+  pm.release();
+  assert.equal(pm.held().files, 0);
+  assert.equal(pm.held().fileBytes, 0);
+});

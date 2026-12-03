@@ -10,7 +10,7 @@
 local T = ...
 local B, R, wrap, listening, bool_at = T.B, T.R, T.wrap, T.listening, T.bool_at
 local r8, r32, ri32, rf32, w32, wf32, ptr, log = B.r8, B.r32, B.ri32, B.rf32, B.w32, B.wf32, B.ptr, B.log
-local type, ipairs, pairs, rawget, rawset, tostring = type, ipairs, pairs, rawget, rawset, tostring
+local type, ipairs, pairs, rawget, rawset, tostring, select, getmetatable = type, ipairs, pairs, rawget, rawset, tostring, select, getmetatable
 local mathtype = math.type
 local GetCallbacks = Isaac.GetCallbacks
 local M = ModCallbacks
@@ -36,8 +36,39 @@ local E_TYPE, E_VARIANT, E_SUBTYPE = 0x28, 0x2c, 0x30
 -- (returns true, eax) ends the chain; the `after` handlers of those that ran
 -- still do not run, as the function did not. What a `before` returns
 -- otherwise is handed to its own `after`.
-local chains = {}               -- slot -> { ids = {}, list = { {ids, before, after} }, pops }
-local function on(fname, ids, before, after)
+local chains = {}               -- slot -> { ids = {}, list = { {ids, before, after, opts} }, pops }
+local slot_filter = {}          -- slot -> { off = offset, ids = { ... } } (C-side pre-filter)
+local id_to_slots = {}          -- callback id -> { slot, ... }
+local cbfilter_on = B.hook_filter ~= nil and B.env("ISAAC_RGON_CBFILTER") ~= "0"
+
+local function sync_slot(slot)
+  local f = slot_filter[slot]
+  if not f then return end
+  local any, set = false, {}
+  for i = 1, #f.ids do
+    local id = f.ids[i]
+    if listening[id] then
+      local list = GetCallbacks(id)
+      for j = 1, #list do
+        local p = list[j].Param
+        if p == nil or p == -1 or p == false then any = true break end
+        set[p] = true
+      end
+      if any then break end
+    end
+  end
+  B.hook_filter(slot, f.off, any, set)
+end
+local function sync_id(id)
+  local slots = id_to_slots[id]
+  if not slots then return end
+  for i = 1, #slots do sync_slot(slots[i]) end
+end
+local function sync_all_filters()
+  for slot in pairs(slot_filter) do sync_slot(slot) end
+end
+
+local function on(fname, ids, before, after, opts)
   local s = SLOTS[fname]
   if type(s) == "string" then s = SLOTS[s] end
   if not s then log("api_hooks: no hook slot for " .. fname) return end
@@ -51,7 +82,7 @@ local function on(fname, ids, before, after)
     chains[slot] = c
   end
   for _, id in ipairs(ids) do c.ids[#c.ids + 1] = id end
-  c.list[#c.list + 1] = { ids = ids, before = before, after = after }
+  c.list[#c.list + 1] = { ids = ids, before = before, after = after, opts = opts }
   return pops
 end
 local function any_listening(ids)
@@ -102,6 +133,20 @@ local function install()
       end
     end
     T.define(slot, c.ids, b1, after)
+    if #list == 1 and list[1].opts then
+      local opts = list[1].opts
+      if opts.post_if_kept and B.hook_post_if_kept then
+        B.hook_post_if_kept(slot, true)
+      end
+      if opts.filter_off ~= nil and cbfilter_on then
+        slot_filter[slot] = { off = opts.filter_off, ids = c.ids }
+        for _, id in ipairs(c.ids) do
+          local sl = id_to_slots[id]
+          if not sl then sl = {} id_to_slots[id] = sl end
+          sl[#sl + 1] = slot
+        end
+      end
+    end
   end
 end
 
@@ -114,12 +159,35 @@ end
 -- callback is added or removed.
 local version = 0
 do
+  local function after_cb(id, ...) if cbfilter_on then sync_id(id) end return ... end
+  local function after_all(...) if cbfilter_on then sync_all_filters() end return ... end
   local add, remove = Isaac.AddPriorityCallback, Isaac.RemoveCallback
-  rawset(Isaac, "AddPriorityCallback", function(...) version = version + 1 return add(...) end)
-  rawset(Isaac, "RemoveCallback", function(...) version = version + 1 return remove(...) end)
+  rawset(Isaac, "AddPriorityCallback", function(...)
+    version = version + 1
+    return after_cb(select(2, ...), add(...))
+  end)
+  rawset(Isaac, "RemoveCallback", function(...)
+    version = version + 1
+    return after_cb(select(2, ...), remove(...))
+  end)
+  local set_state = Isaac.SetBuiltInCallbackState
+  if type(set_state) == "function" then
+    rawset(Isaac, "SetBuiltInCallbackState", function(id, on_flag)
+      local r = set_state(id, on_flag)
+      if cbfilter_on then sync_id(id) end
+      return r
+    end)
+  end
   local unload = rawget(_G, "_UnloadMod")
   if type(unload) == "function" then
-    rawset(_G, "_UnloadMod", function(...) version = version + 1 return unload(...) end)
+    rawset(_G, "_UnloadMod", function(...)
+      version = version + 1
+      return after_all(unload(...))
+    end)
+  end
+  T.on_list_mutated = function()
+    version = version + 1
+    if cbfilter_on then sync_all_filters() end
   end
 end
 local interest = {}
@@ -139,7 +207,18 @@ end
 T.wants = wants
 
 local function entity(a) return wrap("Entity", a) end
-local function vec_at(a) return Vector(rf32(a), rf32(a + 4)) end
+local vec_mt, vec_vt
+local function vec_at(a)
+  if B.vec_at then
+    if not vec_vt then
+      local v = Vector(0, 0)
+      vec_mt = getmetatable(v)
+      vec_vt = r32(B.ud(v))
+    end
+    return B.vec_at(vec_mt, a, vec_vt)
+  end
+  return Vector(rf32(a), rf32(a + 4))
+end
 
 ------------------------------------------------------------------------------
 -- MC_POST_MODS_LOADED (1210): every mod's main.lua has run
@@ -154,6 +233,7 @@ on("ModManager::LoadConfigs", { M.MC_POST_MODS_LOADED, T.ALWAYS }, nil, function
     local ok, err = pcall(T.achievements_ready)
     if not ok then log("api_hooks: a mod's named achievements: " .. tostring(err)) end
   end
+  if cbfilter_on then sync_all_filters() end
   if listening[M.MC_POST_MODS_LOADED] then run(M.MC_POST_MODS_LOADED, nil) end
 end)
 
@@ -192,7 +272,7 @@ for _, c in ipairs(CLASSES) do
     on(zhl .. "::Update", { up }, function(self)
       if not wants(up, r32(self + upat)) then return end
       if run(up, r32(self + upat), wrap(cls, self)) == true then return true, 0 end
-    end, nil)
+    end, nil, { filter_off = upat })
   end
   if rd then
     on(zhl .. "::Render", { rd }, function(self, esp)
@@ -210,7 +290,7 @@ for _, c in ipairs(CLASSES) do
       end
     end, function(self, esp, eax, keep)
       if keep then w32(keep[1], keep[2]) w32(keep[1] + 4, keep[3]) end
-    end)
+    end, { filter_off = pat, post_if_kept = true })
   end
   if col then
     on(zhl .. "::HandleCollision", { col }, function(self, esp)
@@ -221,7 +301,7 @@ for _, c in ipairs(CLASSES) do
       if not a or pre_collision_answered then return end
       local collider = entity(a[1])
       if collider then run(col, r32(self + pat), wrap(cls, self), collider, a[2]) end
-    end)
+    end, { filter_off = pat, post_if_kept = true })
   end
 end
 
@@ -273,7 +353,7 @@ for _, fname in ipairs({ "Entity::TakeDamage", "Entity_Player::TakeDamage", "Ent
     if not a[1] or (eax & 0xff) == 0 then return end
     local e = entity(self)
     if e then run(M.MC_POST_ENTITY_TAKE_DMG, r32(self + E_TYPE), e, a[2], a[3], a[4], a[5]) end
-  end)
+  end, { filter_off = E_TYPE, post_if_kept = true })
 end
 
 ------------------------------------------------------------------------------
@@ -434,7 +514,7 @@ on("Entity_Familiar::GetFollowerPriority", { M.MC_GET_FOLLOWER_PRIORITY }, funct
   if not wants(M.MC_GET_FOLLOWER_PRIORITY, v) then return end
   local res = run(M.MC_GET_FOLLOWER_PRIORITY, v, wrap("EntityFamiliar", self))
   if mathtype(res) == "integer" then return true, res & 0xffffffff end
-end, nil)
+end, nil, { filter_off = E_VARIANT })
 
 -- the slot machine callbacks need the EntitySlot class (api_objects.lua)
 local slot_obj = T.slot_obj
@@ -451,7 +531,7 @@ if slot_obj then
   end, function(self)
     local v = r32(self + E_VARIANT)
     if wants(M.MC_POST_SLOT_UPDATE, v) then run(M.MC_POST_SLOT_UPDATE, v, slot_obj(self)) end
-  end)
+  end, { filter_off = E_VARIANT })
   -- MC_PRE_SLOT_RENDER (1089) / MC_POST_SLOT_RENDER (1090): (slot, offset)
   on("Entity_Slot::Render", { M.MC_PRE_SLOT_RENDER, M.MC_POST_SLOT_RENDER }, function(self, esp)
     local v = r32(self + E_VARIANT)
@@ -464,7 +544,7 @@ if slot_obj then
   end, function(self, esp, eax, k)
     local v = r32(self + E_VARIANT)
     if k and wants(M.MC_POST_SLOT_RENDER, v) then run(M.MC_POST_SLOT_RENDER, v, slot_obj(self), k[1]) end
-  end)
+  end, { filter_off = E_VARIANT, post_if_kept = true })
   -- MC_PRE_SLOT_COLLISION (1240): (slot, collider, low) -> true: no collision; false: collide, the slot's own
   --   reaction is skipped (the function is answered for either way: true ignores, false collides)
   -- MC_POST_SLOT_COLLISION (1241): (slot, collider, low)
@@ -481,7 +561,7 @@ if slot_obj then
   end, function(self, esp, eax, k)
     local v = r32(self + E_VARIANT)
     if k and wants(M.MC_POST_SLOT_COLLISION, v) then run(M.MC_POST_SLOT_COLLISION, v, slot_obj(self), k[1], k[2]) end
-  end)
+  end, { filter_off = E_VARIANT, post_if_kept = true })
 end
 
 ------------------------------------------------------------------------------
@@ -1510,7 +1590,7 @@ do
       end
     end, function(self, esp, eax, keep)
       if keep then w32(keep[1], keep[2]) w32(keep[1] + 4, keep[3]) end
-    end)
+    end, { post_if_kept = true })
   end
 end
 
@@ -1721,6 +1801,7 @@ end
 
 install()
 T.rearm()
+if cbfilter_on then sync_all_filters() end
 
 ------------------------------------------------------------------------------
 -- what the game's own PRE_x_COLLISION callbacks answered

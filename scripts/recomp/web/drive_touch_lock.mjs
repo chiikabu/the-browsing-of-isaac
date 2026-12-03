@@ -1,0 +1,248 @@
+// drive_touch_lock.mjs -- headless Playwright verification for:
+//   - Issue #29: Locked vs floating touch joysticks (landscape + portrait + reload persistence)
+//   - Perf fix: Desktop touch_controls idle-rAF check (0 ticks when touch disabled)
+//   - Issue #31: Clear saved run IndexedDB recovery (deletes gamestate*/rerunstate*, keeps persistentgamedata*)
+//
+//   node scripts/recomp/web/drive_touch_lock.mjs
+import { createRequire } from 'node:module';
+import http from 'node:http';
+import { readFileSync, existsSync } from 'node:fs';
+import { join, dirname, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(join(HERE, '..', '..', '..', 'package.json'));
+const { chromium } = require('playwright');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+};
+
+const HARNESS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Touch Lock Harness</title>
+<style>
+  html, body { height: 100%; margin: 0; background: #000; overflow: hidden; }
+  [hidden] { display: none !important; }
+  main { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  #stage { position: relative; width: min(100vw, calc(100vh * 16 / 9)); aspect-ratio: 16 / 9; background: #111; }
+  #canvas { display: block; width: 100%; height: 100%; }
+  .touch-hud { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .touch-bar { position: fixed; pointer-events: none; }
+  #touch-controls { position: fixed; inset: 0; z-index: 5; touch-action: none; }
+  .touch-stick { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; }
+  .touch-stick.is-shown { opacity: .55; }
+  .touch-stick.is-held { opacity: 1; }
+  .touch-stick-base { position: absolute; left: -52px; top: -52px; width: 104px; height: 104px; border: 2px solid rgba(255,255,255,.22); border-radius: 50%; }
+  .touch-stick-knob { position: absolute; left: 0; top: 0; width: 44px; height: 44px; border-radius: 50%; background: rgba(255,255,255,.26); transform: translate(-50%,-50%); }
+  @media (orientation: portrait) {
+    html.isaac-touch-ready main { align-items: flex-start; padding-top: 4dvh; }
+  }
+</style>
+</head>
+<body>
+<main><div id="stage"><canvas id="canvas" width="960" height="540"></canvas></div></main>
+<script type="module">
+  import { createTouchControls, LOCK_STICKS_KEY } from './touch_controls.mjs';
+  import { isRunSaveKey } from './menu_overlay.mjs';
+
+  window.__rafCount = 0;
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (fn) => { window.__rafCount += 1; return origRaf(fn); };
+
+  const heldKeys = new Set();
+  // Headless Chromium enters OS fullscreen on firstTouch() and refuses setViewportSize afterwards.
+  document.querySelector('main').requestFullscreen = () => Promise.resolve();
+  const state = { ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: -1, twins: false, better: false, frame: 1, blocked: false };
+  const tc = createTouchControls({
+    readState: () => ({ ...state, frame: ++state.frame }),
+    emit: (key, down) => { if (down) heldKeys.add(key); else heldKeys.delete(key); },
+    assetsUrl: './nonexistent-for-harness',
+  });
+  window.__tc = tc;
+  window.__heldKeys = () => [...heldKeys].sort();
+  window.__LOCK_KEY = LOCK_STICKS_KEY;
+  window.__setRunning = (running, paused = false) => { state.running = running; state.paused = paused; };
+  window.__dispatchPtr = (type, pointerId, x, y, pointerType = 'touch') => {
+    const target = document.getElementById('touch-controls');
+    const ev = new PointerEvent(type, { pointerId, clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerType, bubbles: true, cancelable: true });
+    target.dispatchEvent(ev);
+  };
+  window.__testClearRunIdb = async () => {
+    const DB = 'isaac-saves', ST = 'files';
+    const open = () => new Promise((res, rej) => {
+      const r = indexedDB.open(DB, 1);
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(ST)) r.result.createObjectStore(ST); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    const db = await open();
+    const base = 'c:/isaac/documents/my games/binding of isaac repentance+/';
+    const sample = [
+      [base + 'persistentgamedata1.dat', new Uint8Array([1, 2, 3])],
+      [base + 'save_backups/20260101.rep+persistentgamedata1.dat', new Uint8Array([4, 5])],
+      [base + 'options.ini', new Uint8Array([6, 7])],
+      [base + 'gamestate1.dat', new Uint8Array([8, 9])],
+      [base + 'rep+rerunstate1.dat', new Uint8Array([10, 11])],
+    ];
+    await new Promise((res, rej) => {
+      const tx = db.transaction(ST, 'readwrite'), st = tx.objectStore(ST);
+      st.clear();
+      for (const [k, b] of sample) st.put({ src: '', bytes: b }, k);
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+    const all = await new Promise((res, rej) => {
+      const out = [], r = db.transaction(ST, 'readonly').objectStore(ST).openCursor();
+      r.onsuccess = () => { const c = r.result; if (!c) return res(out); out.push({ key: String(c.key), src: c.value.src || '' }); c.continue(); };
+      r.onerror = () => rej(r.error);
+    });
+    const victims = all.filter((it) => isRunSaveKey(it.key, it.src));
+    await new Promise((res, rej) => {
+      const tx = db.transaction(ST, 'readwrite'), st = tx.objectStore(ST);
+      for (const it of victims) st.delete(it.key);
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+    const kept = await new Promise((res, rej) => {
+      const out = [], r = db.transaction(ST, 'readonly').objectStore(ST).openCursor();
+      r.onsuccess = () => { const c = r.result; if (!c) return res(out); out.push(String(c.key).slice(base.length)); c.continue(); };
+      r.onerror = () => rej(r.error);
+    });
+    db.close();
+    return { deleted: victims.length, kept: kept.sort() };
+  };
+</script>
+</body>
+</html>`;
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/harness.html') {
+      res.writeHead(200, { 'Content-Type': MIME['.html'] });
+      res.end(HARNESS_HTML);
+      return;
+    }
+    const rel = u.pathname.replace(/^\/+/, '');
+    const full = join(HERE, rel);
+    if (rel.includes('..') || !existsSync(full)) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': MIME[extname(full)] || 'application/octet-stream' });
+    res.end(readFileSync(full));
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+
+let failed = 0;
+function check(ok, label, detail = '') {
+  console.log(`${ok ? '[PASS]' : '[FAIL]'} ${label}${detail ? ` (${detail})` : ''}`);
+  if (!ok) failed += 1;
+}
+
+const srv = await startServer();
+const baseUrl = `http://127.0.0.1:${srv.port}`;
+const browser = await chromium.launch({ headless: true });
+
+try {
+  // 1. Desktop idle-rAF verification
+  const deskCtx = await browser.newContext({ viewport: { width: 1280, height: 720 }, hasTouch: false });
+  const deskPage = await deskCtx.newPage();
+  await deskPage.goto(`${baseUrl}/harness.html`, { waitUntil: 'load' });
+  await deskPage.waitForTimeout(250);
+  const deskInfo = await deskPage.evaluate(() => ({ enabled: window.__tc.isEnabled(), rafs: window.__rafCount }));
+  check(deskInfo.enabled === false && deskInfo.rafs === 0, 'desktop touch_controls stays idle with 0 rAFs', JSON.stringify(deskInfo));
+
+  // Issue #31 IndexedDB safeguard verification
+  const idbRes = await deskPage.evaluate(() => window.__testClearRunIdb());
+  check(
+    idbRes.deleted === 2 && JSON.stringify(idbRes.kept) === JSON.stringify(['options.ini', 'persistentgamedata1.dat', 'save_backups/20260101.rep+persistentgamedata1.dat']),
+    'issue #31 clear-run removes only gamestate*/rerunstate* and preserves persistent saves',
+    JSON.stringify(idbRes),
+  );
+  await deskCtx.close();
+
+  // 2. Landscape phone (844x390): floating vs locked + reload persistence + dual stick + no cross-steal
+  const mobCtx = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
+  const page = await mobCtx.newPage();
+  await page.goto(`${baseUrl}/harness.html?touch=1`, { waitUntil: 'load' });
+  await page.waitForTimeout(100);
+
+  // Floating mode drag pulls base
+  await page.evaluate(() => {
+    window.__dispatchPtr('pointerdown', 1, 120, 260);
+    window.__dispatchPtr('pointermove', 1, 280, 260);
+  });
+  const floatMove = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(floatMove.st.locked === false && floatMove.st.move.bx > 200 && floatMove.keys.includes('d'),
+    'floating mode follows thumb past rim and moves right', `bx=${Math.round(floatMove.st.move.bx)} keys=${floatMove.keys}`);
+  await page.evaluate(() => window.__dispatchPtr('pointerup', 1, 280, 260));
+  const floatRest = await page.evaluate(() => window.__tc.stickState());
+  check(floatRest.move.shown === false, 'floating landscape stick fades on lift');
+
+  // Toggle locked ON, verify localStorage persistence across reload
+  await page.evaluate(() => window.__tc.setSticksLocked(true));
+  const stored = await page.evaluate(() => localStorage.getItem(window.__LOCK_KEY));
+  check(stored === '1', 'locked joystick preference persisted in localStorage', `value=${stored}`);
+
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForTimeout(100);
+  const afterReload = await page.evaluate(() => window.__tc.stickState());
+  check(afterReload.locked === true && afterReload.move.shown === true && afterReload.fire.shown === true,
+    'locked mode persists across reload and shows fixed sticks in landscape', JSON.stringify({ move: afterReload.move.home, fire: afterReload.fire.home }));
+
+  // Drag far past rim right, then left: base MUST stay pinned at home
+  const home = afterReload.move.home;
+  await page.evaluate(({ hx, hy }) => {
+    window.__dispatchPtr('pointerdown', 10, hx, hy);
+    window.__dispatchPtr('pointermove', 10, hx + 260, hy);
+  }, { hx: home.x, hy: home.y });
+  const lockRight = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  const driftRight = Math.hypot(lockRight.st.move.bx - home.x, lockRight.st.move.by - home.y);
+  check(driftRight < 0.5 && lockRight.keys.includes('d'), 'locked move stick has zero base drift dragging right', `drift=${driftRight.toFixed(2)} keys=${lockRight.keys}`);
+
+  // Second touch on left half must NOT steal right fire stick
+  await page.evaluate(({ hx, hy }) => window.__dispatchPtr('pointerdown', 11, hx + 20, hy - 30), { hx: home.x, hy: home.y });
+  const noSteal = await page.evaluate(() => window.__tc.stickState());
+  check(noSteal.fire.held === false, 'second left-half touch does not steal locked fire stick');
+
+  // Reverse thumb left of fixed base + simultaneously aim fire stick up
+  const fHome = afterReload.fire.home;
+  await page.evaluate(({ hx, hy, fx, fy }) => {
+    window.__dispatchPtr('pointermove', 10, 10, hy);
+    window.__dispatchPtr('pointerdown', 12, fx, fy);
+    window.__dispatchPtr('pointermove', 12, fx, fy - 180);
+  }, { hx: home.x, hy: home.y, fx: fHome.x, fy: fHome.y });
+  const dual = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  const driftLeft = Math.hypot(dual.st.move.bx - home.x, dual.st.move.by - home.y);
+  const driftFire = Math.hypot(dual.st.fire.bx - fHome.x, dual.st.fire.by - fHome.y);
+  check(driftLeft < 0.5 && driftFire < 0.5 && dual.keys.includes('a') && dual.keys.includes('up'),
+    'dual locked sticks reverse move left and fire up with zero base drift', `keys=${dual.keys}`);
+  await page.evaluate(({ hy, fx, fy }) => {
+    window.__dispatchPtr('pointerup', 10, 10, hy);
+    window.__dispatchPtr('pointerup', 12, fx, fy - 180);
+  }, { hy: home.y, fx: fHome.x, fy: fHome.y });
+
+  // 3. Portrait phone (390x844) locked mode
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const port = await page.evaluate(() => window.__tc.stickState());
+  await page.evaluate(({ hx, hy }) => {
+    window.__dispatchPtr('pointerdown', 20, hx, hy);
+    window.__dispatchPtr('pointermove', 20, 380, hy + 150);
+  }, { hx: port.move.home.x, hy: port.move.home.y });
+  const portDrag = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  const portDrift = Math.hypot(portDrag.st.move.bx - port.move.home.x, portDrag.st.move.by - port.move.home.y);
+  check(portDrift < 0.5 && portDrag.keys.includes('d') && portDrag.keys.includes('s'),
+    'portrait locked stick stays pinned with zero base drift on diagonal drag', `drift=${portDrift.toFixed(2)} keys=${portDrag.keys}`);
+
+  await mobCtx.close();
+} finally {
+  await browser.close();
+  await new Promise((r) => srv.server.close(r));
+}
+
+process.exit(failed ? 1 : 0);

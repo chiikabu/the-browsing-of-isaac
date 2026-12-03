@@ -1998,6 +1998,306 @@ uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source
     return pairs;
 }
 
+/* ---- std::map<uint32_t, ...>::find (0x00a12280) --------------------------
+ * 27-instruction MSVC red-black tree lower_bound + key check.
+ * Calling convention: ECX = map* (holds sentinel* at [ecx]), [esp+4] = out_ptr,
+ * [esp+8] = key_ptr, ret 8. Node layout: +0x00 left, +0x04 parent (root on
+ * sentinel), +0x08 right, +0x0d isnil byte, +0x10 uint32_t key (unsigned).
+ * Returns the matched node VA (or sentinel VA if absent), or 0 on bad/cyclic
+ * input so the lifted body handles any fault. */
+uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va) {
+    if (!isaac_fast_guest_range(self_va, 4u) || !isaac_fast_guest_range(key_ptr_va, 4u))
+        return 0u;
+    const uint32_t sentinel = isaac_r32(self_va);
+    if (!isaac_fast_guest_range(sentinel, 0x10u)) return 0u;
+    uint32_t cand = sentinel;
+    uint32_t cur = isaac_r32(sentinel + 4u);
+    if (!isaac_fast_guest_range(cur, 0x14u)) return 0u;
+    if (*(const uint8_t *)isaac_g(cur + 0xdu) == 0u) {
+        const uint32_t key = isaac_r32(key_ptr_va);
+        for (unsigned step = 0u; step < 256u; ++step) {
+            if (isaac_r32(cur + 0x10u) < key) {
+                cur = isaac_r32(cur + 8u);
+            } else {
+                cand = cur;
+                cur = isaac_r32(cur);
+            }
+            if (!isaac_fast_guest_range(cur, 0x14u)) return 0u;
+            if (*(const uint8_t *)isaac_g(cur + 0xdu) != 0u) break;
+            if (step == 255u) return 0u;
+        }
+    }
+    if (*(const uint8_t *)isaac_g(cand + 0xdu) == 0u &&
+        isaac_r32(key_ptr_va) >= isaac_r32(cand + 0x10u)) {
+        return cand;
+    }
+    return sentinel;
+}
+
+/* ---- stb_vorbis codebook_decode_deinterleave_repeat (0x00aa2580, ch=2) ---
+ * Fast-Huffman + bit-reader decode loop for both in-memory (f->stream != 0)
+ * and file-backed ArchivedFile (f->stream == 0, vtable[+0x14] == 0x00a69510)
+ * streams. Handles both sequence_p==0 and sequence_p!=0 with exact x86 SSE
+ * ADDSS semantics. Stops cleanly before any slow Huffman code (>10 bits),
+ * segment or ArchivedFile window refill boundary (< 4 bytes left), or
+ * end-of-buffer clamp so the lifted body finishes the boundary codeword.
+ * Returns 1 when all *total_decode_io values are decoded, 0 otherwise (with
+ * partial progress committed to f/ArchivedFile, *c_inter_p, *p_inter_p,
+ * *total_decode_io). */
+int isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
+                             uint32_t c_inter_p, uint32_t p_inter_p,
+                             int32_t len, int32_t *total_decode_io) {
+    int32_t total_decode = *total_decode_io;
+    if (!f_va || !c_va || !outputs_va || !c_inter_p || !p_inter_p || len <= 0)
+        return 0;
+    if (!isaac_fast_guest_range(f_va, 0x58cu)
+        || !isaac_fast_guest_range(c_va, 0x824u)
+        || !isaac_fast_guest_range(outputs_va, 8u)
+        || !isaac_fast_guest_range(c_inter_p, 4u)
+        || !isaac_fast_guest_range(p_inter_p, 4u))
+        return 0;
+    if (*(const uint8_t *)isaac_g(c_va + 0x15u) == 0u) return 0; /* lookup_type == 0 -> error path */
+    if (total_decode <= 0) return 1;
+    const int32_t dims = (int32_t)isaac_fast_pack_r32(c_va);
+    const uint32_t entries = isaac_fast_pack_r32(c_va + 4u);
+    const uint32_t cwlen_va = isaac_fast_pack_r32(c_va + 8u);
+    const uint8_t seq_p = *(const uint8_t *)isaac_g(c_va + 0x16u);
+    const uint32_t mult_va = isaac_fast_pack_r32(c_va + 0x1cu);
+    const uint32_t out0_va = isaac_fast_pack_r32(outputs_va);
+    const uint32_t out1_va = isaac_fast_pack_r32(outputs_va + 4u);
+    int32_t c_inter = (int32_t)isaac_fast_pack_r32(c_inter_p);
+    int32_t p_inter = (int32_t)isaac_fast_pack_r32(p_inter_p);
+    const uint32_t stream = isaac_fast_pack_r32(f_va + 0x20u);
+    int32_t valid_bits = (int32_t)isaac_fast_pack_r32(f_va + 0x584u);
+    if (dims <= 0 || dims > 1024 || entries == 0u || entries > 65536u
+        || !cwlen_va || !mult_va || !out0_va || !out1_va
+        || (c_inter != 0 && c_inter != 1) || p_inter < 0 || p_inter > len
+        || valid_bits < 0 || valid_bits > 32)
+        return 0;
+    const uint64_t mult_bytes64 = (uint64_t)entries * (uint64_t)dims * 4ull;
+    const uint64_t out_bytes64 = (uint64_t)(uint32_t)len * 4ull;
+    if (mult_bytes64 > 0x10000000ull || out_bytes64 > 0x10000000ull) return 0;
+    const uint32_t mult_bytes = (uint32_t)mult_bytes64;
+    const uint32_t out_bytes = (uint32_t)out_bytes64;
+    if (!isaac_fast_guest_range(cwlen_va, entries)
+        || !isaac_fast_guest_range(mult_va, mult_bytes)
+        || !isaac_fast_guest_range(out0_va, out_bytes)
+        || !isaac_fast_guest_range(out1_va, out_bytes))
+        return 0;
+
+    const uint8_t *sp = NULL;
+    uint32_t stream_rem = 0u, stream_avail0 = 0u;
+    uint32_t file_va = 0u, file_pos = 0u;
+    if (stream != 0u) {
+        const uint32_t stream_end = isaac_fast_pack_r32(f_va + 0x28u);
+        if (stream > stream_end || !isaac_fast_guest_range(stream, stream_end - stream))
+            return 0;
+        sp = (const uint8_t *)isaac_g(stream);
+        stream_rem = stream_avail0 = stream_end - stream;
+    } else {
+        file_va = isaac_fast_pack_r32(f_va + 0x14u);
+        if (!file_va || !isaac_fast_guest_range(file_va, 0xc29u)) return 0;
+        const uint32_t vt = isaac_fast_pack_r32(file_va);
+        if (!vt || !isaac_fast_guest_range(vt, 0x18u)
+            || isaac_fast_pack_r32(vt + 0x14u) != 0x00a69510u)
+            return 0;
+        file_pos = isaac_fast_pack_r32(file_va + 0xc1cu);
+        const uint32_t file_fill = isaac_fast_pack_r32(file_va + 0xc20u);
+        if (file_fill > 0x400u || file_pos > file_fill) return 0;
+        if (isaac_fast_pack_overlap(out0_va, out_bytes, file_va, 0xc29u)
+            || isaac_fast_pack_overlap(out1_va, out_bytes, file_va, 0xc29u))
+            return 0;
+        sp = (const uint8_t *)isaac_g(file_va + 0x81cu + file_pos);
+        stream_rem = stream_avail0 = file_fill - file_pos;
+    }
+
+    if (isaac_fast_pack_overlap(out0_va, out_bytes, out1_va, out_bytes)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, f_va, 0x58cu)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, f_va, 0x58cu)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, c_va, 0x824u)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, c_va, 0x824u)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, cwlen_va, entries)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, cwlen_va, entries)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, mult_va, mult_bytes)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, mult_va, mult_bytes)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, c_inter_p, 4u)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, c_inter_p, 4u)
+        || isaac_fast_pack_overlap(out0_va, out_bytes, p_inter_p, 4u)
+        || isaac_fast_pack_overlap(out1_va, out_bytes, p_inter_p, 4u))
+        return 0;
+
+    uint8_t bytes_in_seg = *(const uint8_t *)isaac_g(f_va + 0x570u);
+    uint32_t acc = isaac_fast_pack_r32(f_va + 0x580u);
+    uint32_t total_bytes = isaac_fast_pack_r32(f_va + 0x588u);
+    const int16_t *fast_huff = (const int16_t *)isaac_g(c_va + 0x24u);
+    const uint8_t *cwlen = (const uint8_t *)isaac_g(cwlen_va);
+    const uint32_t *mult = (const uint32_t *)isaac_g(mult_va);
+    uint32_t *out0 = (uint32_t *)isaac_g(out0_va);
+    uint32_t *out1 = (uint32_t *)isaac_g(out1_va);
+
+    while (total_decode > 0) {
+        if (p_inter * 2 + c_inter + dims > len * 2) break;
+        if (valid_bits < 10) {
+            /* Max 4 bytes needed to bring valid_bits from 0..9 to > 24. */
+            if (bytes_in_seg < 4u || stream_rem < 4u) break;
+            if (valid_bits == 0) acc = 0u;
+            do {
+                uint32_t b = *sp++;
+                --stream_rem;
+                --bytes_in_seg;
+                ++total_bytes;
+                acc += b << (unsigned)valid_bits;
+                valid_bits += 8;
+            } while (valid_bits <= 24);
+        }
+        const int16_t z = fast_huff[acc & 0x3ffu];
+        if (z < 0 || (uint32_t)z >= entries) break;
+        const uint32_t clen = cwlen[z];
+        if (clen == 0u || clen > 10u || valid_bits < (int32_t)clen) break;
+        acc >>= clen;
+        valid_bits -= (int32_t)clen;
+
+        const uint32_t *v = mult + (uint32_t)z * (uint32_t)dims;
+        if (seq_p) {
+            uint32_t last = 0u;
+            for (int32_t i = 0; i < dims; ++i) {
+                last = isaac_fast_pack_add32(last, v[i]);
+                uint32_t *dst = (c_inter == 0 ? out0 : out1) + p_inter;
+                *dst = isaac_fast_pack_add32(last, *dst);
+                if (c_inter == 1) { c_inter = 0; ++p_inter; }
+                else { c_inter = 1; }
+            }
+        } else {
+            int32_t i = 0;
+            if (c_inter == 1) {
+                uint32_t val = isaac_fast_pack_add32(v[0], 0u);
+                out1[p_inter] = isaac_fast_pack_add32(val, out1[p_inter]);
+                c_inter = 0;
+                ++p_inter;
+                i = 1;
+            }
+            for (; i + 1 < dims; i += 2) {
+                uint32_t v0 = isaac_fast_pack_add32(v[i], 0u);
+                out0[p_inter] = isaac_fast_pack_add32(v0, out0[p_inter]);
+                uint32_t v1 = isaac_fast_pack_add32(v[i + 1], 0u);
+                out1[p_inter] = isaac_fast_pack_add32(v1, out1[p_inter]);
+                ++p_inter;
+            }
+            if (i < dims) {
+                uint32_t val = isaac_fast_pack_add32(v[i], 0u);
+                uint32_t *dst = (c_inter == 0 ? out0 : out1) + p_inter;
+                *dst = isaac_fast_pack_add32(val, *dst);
+                if (++c_inter == 2) { c_inter = 0; ++p_inter; }
+            }
+        }
+        total_decode -= dims;
+    }
+
+    const uint32_t consumed = stream_avail0 - stream_rem;
+    if (stream != 0u) {
+        const uint32_t new_stream = stream + consumed;
+        memcpy(isaac_g(f_va + 0x20u), &new_stream, 4u);
+    } else if (consumed != 0u) {
+        const uint32_t new_pos = file_pos + consumed;
+        const uint32_t new_spos = isaac_fast_pack_r32(file_va + 0x18u) + consumed;
+        memcpy(isaac_g(file_va + 0xc1cu), &new_pos, 4u);
+        memcpy(isaac_g(file_va + 0x18u), &new_spos, 4u);
+    }
+    *(uint8_t *)isaac_g(f_va + 0x570u) = bytes_in_seg;
+    memcpy(isaac_g(f_va + 0x580u), &acc, 4u);
+    memcpy(isaac_g(f_va + 0x584u), &valid_bits, 4u);
+    memcpy(isaac_g(f_va + 0x588u), &total_bytes, 4u);
+    memcpy(isaac_g(c_inter_p), &c_inter, 4u);
+    memcpy(isaac_g(p_inter_p), &p_inter, 4u);
+    *total_decode_io = total_decode;
+    return total_decode <= 0 ? 1 : 0;
+}
+
+typedef struct {
+    uint32_t f_va, c_inter_p, p_inter_p, out0_va, out1_va;
+    uint32_t stream, acc, valid_bits, total_bytes;
+    uint32_t file_va, file_pos, file_spos;
+    uint32_t c_inter, p_inter;
+    uint32_t out_bytes;
+    uint8_t  bytes_in_seg;
+    uint8_t  out_copy[]; /* out0 + out1 bytes */
+} aa2580_snap;
+
+void *isaac_fast_aa2580_snap(uint32_t f_va, uint32_t outputs_va, uint32_t c_inter_p,
+                             uint32_t p_inter_p, int32_t len) {
+    if (!f_va || !outputs_va || !c_inter_p || !p_inter_p || len <= 0 || len > 16384)
+        return NULL;
+    if (!isaac_fast_guest_range(f_va, 0x58cu) || !isaac_fast_guest_range(outputs_va, 8u)
+        || !isaac_fast_guest_range(c_inter_p, 4u) || !isaac_fast_guest_range(p_inter_p, 4u))
+        return NULL;
+    const uint32_t out0 = isaac_fast_pack_r32(outputs_va);
+    const uint32_t out1 = isaac_fast_pack_r32(outputs_va + 4u);
+    const uint32_t ob = (uint32_t)len * 4u;
+    if (!out0 || !out1 || !isaac_fast_guest_range(out0, ob) || !isaac_fast_guest_range(out1, ob))
+        return NULL;
+    aa2580_snap *sn = (aa2580_snap *)malloc(sizeof *sn + (size_t)ob * 2u);
+    if (!sn) return NULL;
+    sn->f_va = f_va; sn->c_inter_p = c_inter_p; sn->p_inter_p = p_inter_p;
+    sn->out0_va = out0; sn->out1_va = out1; sn->out_bytes = ob;
+    sn->stream = isaac_fast_pack_r32(f_va + 0x20u);
+    sn->file_va = 0u; sn->file_pos = 0u; sn->file_spos = 0u;
+    if (sn->stream == 0u) {
+        const uint32_t fv = isaac_fast_pack_r32(f_va + 0x14u);
+        if (fv && isaac_fast_guest_range(fv, 0xc29u)) {
+            const uint32_t vt = isaac_fast_pack_r32(fv);
+            if (vt && isaac_fast_guest_range(vt, 0x18u)
+                && isaac_fast_pack_r32(vt + 0x14u) == 0x00a69510u) {
+                sn->file_va = fv;
+                sn->file_pos = isaac_fast_pack_r32(fv + 0xc1cu);
+                sn->file_spos = isaac_fast_pack_r32(fv + 0x18u);
+            }
+        }
+    }
+    sn->bytes_in_seg = *(const uint8_t *)isaac_g(f_va + 0x570u);
+    sn->acc = isaac_fast_pack_r32(f_va + 0x580u);
+    sn->valid_bits = isaac_fast_pack_r32(f_va + 0x584u);
+    sn->total_bytes = isaac_fast_pack_r32(f_va + 0x588u);
+    sn->c_inter = isaac_fast_pack_r32(c_inter_p);
+    sn->p_inter = isaac_fast_pack_r32(p_inter_p);
+    memcpy(sn->out_copy, isaac_g(out0), ob);
+    memcpy(sn->out_copy + ob, isaac_g(out1), ob);
+    return sn;
+}
+
+void isaac_fast_aa2580_restore(const void *vp) {
+    const aa2580_snap *sn = (const aa2580_snap *)vp;
+    if (!sn) return;
+    memcpy(isaac_g(sn->f_va + 0x20u), &sn->stream, 4u);
+    if (sn->file_va) {
+        memcpy(isaac_g(sn->file_va + 0xc1cu), &sn->file_pos, 4u);
+        memcpy(isaac_g(sn->file_va + 0x18u), &sn->file_spos, 4u);
+    }
+    *(uint8_t *)isaac_g(sn->f_va + 0x570u) = sn->bytes_in_seg;
+    memcpy(isaac_g(sn->f_va + 0x580u), &sn->acc, 4u);
+    memcpy(isaac_g(sn->f_va + 0x584u), &sn->valid_bits, 4u);
+    memcpy(isaac_g(sn->f_va + 0x588u), &sn->total_bytes, 4u);
+    memcpy(isaac_g(sn->c_inter_p), &sn->c_inter, 4u);
+    memcpy(isaac_g(sn->p_inter_p), &sn->p_inter, 4u);
+    memcpy(isaac_g(sn->out0_va), sn->out_copy, sn->out_bytes);
+    memcpy(isaac_g(sn->out1_va), sn->out_copy + sn->out_bytes, sn->out_bytes);
+}
+
+int isaac_fast_aa2580_equal(const void *vp) {
+    const aa2580_snap *sn = (const aa2580_snap *)vp;
+    if (!sn) return 0;
+    return isaac_fast_pack_r32(sn->f_va + 0x20u) == sn->stream
+        && (!sn->file_va || (isaac_fast_pack_r32(sn->file_va + 0xc1cu) == sn->file_pos
+                             && isaac_fast_pack_r32(sn->file_va + 0x18u) == sn->file_spos))
+        && *(const uint8_t *)isaac_g(sn->f_va + 0x570u) == sn->bytes_in_seg
+        && isaac_fast_pack_r32(sn->f_va + 0x580u) == sn->acc
+        && isaac_fast_pack_r32(sn->f_va + 0x584u) == sn->valid_bits
+        && isaac_fast_pack_r32(sn->f_va + 0x588u) == sn->total_bytes
+        && isaac_fast_pack_r32(sn->c_inter_p) == sn->c_inter
+        && isaac_fast_pack_r32(sn->p_inter_p) == sn->p_inter
+        && memcmp(isaac_g(sn->out0_va), sn->out_copy, sn->out_bytes) == 0
+        && memcmp(isaac_g(sn->out1_va), sn->out_copy + sn->out_bytes, sn->out_bytes) == 0;
+}
+
 /* ---- x87 ST0 -> int64, truncating (the fisttp in 0x00af0800) ------------
  *
  * Round 90e. 0x00af0800 is the CRT's float->int64 conversion (EDX:EAX from

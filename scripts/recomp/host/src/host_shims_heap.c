@@ -44,6 +44,7 @@
 #define FTR_BYTES   4u          /* size | used, the block's last dword */
 #define ALIGN       8u
 #define FLAG_USED   1u
+#define FLAG_LAZY   2u          /* block holds a recorded lazy sound buffer */
 #define MIN_BLOCK   24u         /* header + two free-list links + footer */
 #define NBINS       84u
 
@@ -70,6 +71,7 @@ static uint32_t g_arena_lo, g_arena_hi;
 static uint32_t g_heap_top;   /* round 51: the highest block end ever handed out -- the arena pages the game has touched */
 static int g_inited;
 static uint32_t g_bin[NBINS];
+static uint64_t g_bin_mask[2]; /* non-empty bin bitmask for O(1) larger-class lookup */
 
 static struct {
     uint64_t live, peak, total_alloced;
@@ -126,13 +128,35 @@ static void bin_insert(uint32_t b, uint32_t size) {
     isaac_w32(b + 12, head);
     if (head) isaac_w32(head + 8, b);
     g_bin[i] = b;
+    g_bin_mask[i >> 6] |= 1ULL << (i & 63u);
 }
 
 static void bin_unlink(uint32_t b, uint32_t size) {
     uint32_t prev = isaac_r32(b + 8), next = isaac_r32(b + 12);
     if (prev) isaac_w32(prev + 12, next);
-    else      g_bin[bin_index(size)] = next;
+    else {
+        unsigned i = bin_index(size);
+        g_bin[i] = next;
+        if (!next) g_bin_mask[i >> 6] &= ~(1ULL << (i & 63u));
+    }
     if (next) isaac_w32(next + 8, prev);
+}
+
+/* First non-empty bin strictly above i0, in O(1) via ctzll. */
+static inline uint32_t bin_find_larger(unsigned i0) {
+    unsigned start = i0 + 1u;
+    if (start < 64u) {
+        uint64_t m = g_bin_mask[0] & (~0ULL << start);
+        if (m) return g_bin[(unsigned)__builtin_ctzll(m)];
+        m = g_bin_mask[1];
+        if (m) return g_bin[64u + (unsigned)__builtin_ctzll(m)];
+        return 0u;
+    }
+    if (start < NBINS) {
+        uint64_t m = g_bin_mask[1] & (~0ULL << (start - 64u));
+        if (m) return g_bin[64u + (unsigned)__builtin_ctzll(m)];
+    }
+    return 0u;
 }
 
 /* The region a block lies in: the arena, or one overflow segment. */
@@ -179,6 +203,7 @@ static void heap_init(void) {
     g_arena_lo = ISAAC_HEAP_VA;
     g_arena_hi = ISAAC_HEAP_VA + ISAAC_HEAP_SIZE;
     memset(g_bin, 0, sizeof g_bin);
+    g_bin_mask[0] = g_bin_mask[1] = 0;
     /* One free block spanning the arena. */
     blk_set(g_arena_lo, ISAAC_HEAP_SIZE, 0);
     bin_insert(g_arena_lo, ISAAC_HEAP_SIZE);
@@ -196,7 +221,7 @@ static uint32_t guest_malloc(uint32_t n) {
     if (need64 < MIN_BLOCK) need64 = MIN_BLOCK;
     if (need64 > OVF_REQUEST_MAX) {
         ++g_stat.failures;
-        isaac_log("[isaac][heap] malloc(%u) is past anything this heap serves (%u MiB)",
+        isaac_log("[isaac][heap] OUT OF MEMORY: malloc(%u) is past anything this heap serves (%u MiB)",
                   n, OVF_REQUEST_MAX >> 20);
         return 0;
     }
@@ -205,11 +230,16 @@ static uint32_t guest_malloc(uint32_t n) {
     unsigned i0 = bin_index(need);
     uint32_t b = 0;
     for (int grown = 0; ; grown = 1) {
-        /* the request's own class may hold smaller blocks: first fit inside it */
-        for (uint32_t c = g_bin[i0]; c; c = isaac_r32(c + 12))
-            if (blk_size(c) >= need) { b = c; break; }
-        /* every block of a larger class fits: take the first non-empty one */
-        for (unsigned i = i0 + 1; !b && i < NBINS; ++i) b = g_bin[i];
+        if (i0 < 61u) {
+            /* exact 8-byte classes (24..504 B): every block in g_bin[i0] matches exactly */
+            b = g_bin[i0];
+        } else {
+            /* power-of-two class may hold smaller blocks: first fit inside it */
+            for (uint32_t c = g_bin[i0]; c; c = isaac_r32(c + 12))
+                if (blk_size(c) >= need) { b = c; break; }
+        }
+        /* every block of a larger class fits: O(1) bitmask scan */
+        if (!b) b = bin_find_larger(i0);
         /* nothing fits: one more segment, once, and look again */
         if (b || grown || !heap_grow(need)) break;
     }
@@ -255,7 +285,8 @@ static void guest_free(uint32_t p) {
         return;
     }
     uint32_t b = p - HDR_BYTES;
-    if (!blk_used(b)) {
+    const uint32_t bflags = isaac_r32(b + 4);
+    if (!(bflags & FLAG_USED)) {
         isaac_log("[isaac][heap] double free at 0x%08x", p);
         return;
     }
@@ -269,8 +300,12 @@ static void guest_free(uint32_t p) {
     }
     g_stat.live -= sz;
     ++g_stat.frees;
-    /* round 98: a sample buffer freed before it was ever played was never written */
-    isaac_snd_lazy_freed(p, sz - HDR_BYTES - FTR_BYTES);
+    /* round 98 + perf: only scan g_snd when this block holds a recorded lazy
+     * sample (FLAG_LAZY) or an unmarked/verify record exists; skips the binary
+     * search on >99.99% of Lua and engine frees. */
+    const int lazy_check = (int)((bflags & FLAG_LAZY) != 0u || g_isaac_snd_scan_all != 0u);
+    if (lazy_check)
+        isaac_snd_lazy_freed(p, sz - HDR_BYTES - FTR_BYTES);
 
     /* Coalesce forward, then backward (the footer names the block before). */
     uint32_t nxt = b + sz;
@@ -296,7 +331,8 @@ static void guest_free(uint32_t p) {
     blk_set(b, sz, 0);
     bin_insert(b, sz);
     /* round 127: a sample's buffer filled elsewhere goes with the stub the game freed */
-    isaac_snd_lazy_release();
+    if (lazy_check)
+        isaac_snd_lazy_release();
 }
 
 /* A used block at b of the region [lo, hi): its header, its footer, and the block
@@ -336,8 +372,10 @@ int isaac_guest_shrink(uint32_t p, uint32_t keep) {
     if (need64 < MIN_BLOCK) need64 = MIN_BLOCK;
     if ((uint64_t)sz < need64 + MIN_BLOCK) return 0;
     const uint32_t need = (uint32_t)need64;
+    const uint32_t old_flags = isaac_r32(b + 4);
     uint32_t tail = b + need, ts = sz - need;
     blk_set(b, need, 1);
+    if (old_flags & FLAG_LAZY) isaac_w32(b + 4, FLAG_USED | FLAG_LAZY);
     g_stat.live -= ts;
     const uint32_t nxt = b + sz;
     if (nxt < hi && !blk_used(nxt)) {          /* no two free blocks side by side */
@@ -348,6 +386,27 @@ int isaac_guest_shrink(uint32_t p, uint32_t keep) {
     blk_set(tail, ts, 0);
     bin_insert(tail, ts);
     return 1;
+}
+
+/* Mark the heap block containing guest pointer `p` (up to 4 KB into its
+ * payload, matching isaac_guest_shrink) with FLAG_LAZY so guest_free knows to
+ * notify host_snd_lazy.c. Returns 1 if marked, 0 if p is not in a heap block. */
+int isaac_guest_mark_lazy(uint32_t p) {
+    uint32_t lo = 0, hi = 0;
+    if (!g_inited || p < HDR_BYTES || !heap_region(p - HDR_BYTES, &lo, &hi)) return 0;
+    uint32_t b = lo + ((p - HDR_BYTES - lo) & ~(ALIGN - 1u));
+    for (uint32_t back = 0; back <= 4096u && b >= lo; back += ALIGN, b -= ALIGN) {
+        if (blk_is_used_block(b, lo, hi)) {
+            uint32_t sz = blk_size(b);
+            if (p >= b + HDR_BYTES && p - (b + HDR_BYTES) < sz - HDR_BYTES - FTR_BYTES) {
+                isaac_w32(b + 4, isaac_r32(b + 4) | FLAG_LAZY);
+                return 1;
+            }
+            return 0;
+        }
+        if (b - lo < ALIGN) break;
+    }
+    return 0;
 }
 
 static uint32_t guest_size(uint32_t p) {
@@ -385,6 +444,65 @@ void     isaac_guest_free(uint32_t p)  { guest_free(p); }
 uint32_t isaac_guest_realloc(uint32_t p, uint32_t n) {
     if (!p) return guest_malloc(n);
     if (!n) { guest_free(p); return 0; }
+    uint64_t need64 = (uint64_t)n + HDR_BYTES + FTR_BYTES;
+    need64 = (need64 + (ALIGN - 1)) & ~(uint64_t)(ALIGN - 1);
+    if (need64 < MIN_BLOCK) need64 = MIN_BLOCK;
+    uint32_t r_lo = 0, r_hi = 0;
+    if (need64 <= OVF_REQUEST_MAX && p >= HDR_BYTES && heap_region(p - HDR_BYTES, &r_lo, &r_hi)) {
+        const uint32_t b = p - HDR_BYTES;
+        const uint32_t bflags = isaac_r32(b + 4);
+        if ((bflags & FLAG_USED) && !(bflags & FLAG_LAZY)) {
+            const uint32_t sz = blk_size(b);
+            if (sz >= MIN_BLOCK && b + sz <= r_hi && b + sz > b &&
+                (isaac_r32(b + sz - FTR_BYTES) & ~(ALIGN - 1u)) == sz) {
+                const uint32_t need = (uint32_t)need64;
+                if (need <= sz) {
+                    /* In-place fit or shrink */
+                    if (sz - need >= MIN_BLOCK) {
+                        uint32_t tail = b + need, ts = sz - need;
+                        const uint32_t nxt = b + sz;
+                        if (nxt < r_hi && !blk_used(nxt)) {
+                            const uint32_t ns = blk_size(nxt);
+                            bin_unlink(nxt, ns);
+                            ts += ns;
+                        }
+                        blk_set(b, need, 1);
+                        blk_set(tail, ts, 0);
+                        bin_insert(tail, ts);
+                        g_stat.live -= (sz - need);
+                    }
+                    return p;
+                }
+                /* In-place forward-coalesce grow if next block is free */
+                const uint32_t nxt = b + sz;
+                if (nxt < r_hi && !blk_used(nxt)) {
+                    const uint32_t ns = blk_size(nxt);
+                    if (sz + ns >= need) {
+                        bin_unlink(nxt, ns);
+                        uint32_t total = sz + ns;
+                        if (total - need >= MIN_BLOCK) {
+                            blk_set(b + need, total - need, 0);
+                            bin_insert(b + need, total - need);
+                            blk_set(b, need, 1);
+                            total = need;
+                        } else {
+                            blk_set(b, total, 1);
+                        }
+                        const uint32_t grew = total - sz;
+                        g_stat.live += grew;
+                        g_stat.total_alloced += grew;
+                        if (b < g_arena_hi && b + total > g_heap_top) g_heap_top = b + total;
+                        if (n > g_stat.largest_single) g_stat.largest_single = n;
+                        if (g_stat.live > g_stat.peak) {
+                            g_stat.peak = g_stat.live;
+                            g_stat.peak_at_alloc = g_stat.allocs;
+                        }
+                        return p;
+                    }
+                }
+            }
+        }
+    }
     uint32_t old = guest_size(p);
     uint32_t q = guest_malloc(n);
     if (q) { memcpy(isaac_g(q), isaac_g(p), old < n ? old : n); guest_free(p); }
@@ -436,14 +554,7 @@ void imp_api_ms_win_crt_heap__calloc(CpuState *restrict cpu) {
 void imp_api_ms_win_crt_heap__realloc(CpuState *restrict cpu) {
     uint32_t p = isaac_arg(cpu, 0), n = isaac_arg(cpu, 1);
     ++g_stat.reallocs;
-    if (!p) { cpu->EAX = guest_malloc(n); return; }
-    if (!n) { guest_free(p); cpu->EAX = 0; return; }
-    uint32_t old = guest_size(p);
-    uint32_t q = guest_malloc(n);
-    if (q) {
-        memcpy(isaac_g(q), isaac_g(p), old < n ? old : n);
-        guest_free(p);
-    }
+    uint32_t q = isaac_guest_realloc(p, n);
     cpu->EAX = q;
     heap_trace("realloc", n, q, cpu);
 }

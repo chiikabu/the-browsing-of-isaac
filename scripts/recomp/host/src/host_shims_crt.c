@@ -155,8 +155,11 @@ void imp_api_ms_win_crt_runtime___initterm_e(CpuState *restrict cpu) {
 
 /* ------------------------------------------------------------ teardown ---- */
 
+extern void isaac_dump_trap_context(const CpuState *cpu, const char *tag);
+
 void imp_api_ms_win_crt_runtime__abort(CpuState *restrict cpu) {
     isaac_log("[isaac][crt] abort() from 0x%08x", isaac_retaddr(cpu));
+    isaac_dump_trap_context(cpu, "abort");
     isaac_stub_report();
     abort();
 }
@@ -164,6 +167,7 @@ void imp_api_ms_win_crt_runtime__abort(CpuState *restrict cpu) {
 void imp_api_ms_win_crt_runtime__terminate(CpuState *restrict cpu) {
     isaac_log("[isaac][crt] std::terminate() from 0x%08x -- an exception "
               "escaped, or a noexcept function threw.", isaac_retaddr(cpu));
+    isaac_dump_trap_context(cpu, "std::terminate");
     isaac_stub_report();
     abort();
 }
@@ -171,6 +175,7 @@ void imp_api_ms_win_crt_runtime__terminate(CpuState *restrict cpu) {
 void imp_api_ms_win_crt_runtime__exit(CpuState *restrict cpu) {
     int code = (int)isaac_arg(cpu, 0);
     isaac_log("[isaac][crt] exit(%d) from 0x%08x", code, isaac_retaddr(cpu));
+    if (code != 0) isaac_dump_trap_context(cpu, "exit");
     isaac_stub_report();
     exit(code);
 }
@@ -178,6 +183,7 @@ void imp_api_ms_win_crt_runtime__exit(CpuState *restrict cpu) {
 void imp_api_ms_win_crt_runtime___exit(CpuState *restrict cpu) {
     int code = (int)isaac_arg(cpu, 0);
     isaac_log("[isaac][crt] _exit(%d) from 0x%08x", code, isaac_retaddr(cpu));
+    if (code != 0) isaac_dump_trap_context(cpu, "_exit");
     isaac_stub_report();
     _Exit(code);
 }
@@ -357,8 +363,6 @@ void imp_api_ms_win_crt_stdio____stdio_common_vsscanf(CpuState *restrict cpu) {
 }
 
 void imp_vcruntime140___CxxThrowException(CpuState *restrict cpu) {
-    static const isaac_import *self;
-    if (!self) self = self_by_symbol("vcruntime140.dll", "_CxxThrowException");
     /* Round 95: a throw the image catches itself (a Lua error's
      * luabridge::LuaException, caught by a LuaEngine dispatcher) is carried
      * out by host_shims_eh.c and never comes back here; anything it cannot
@@ -372,10 +376,46 @@ void imp_vcruntime140___CxxThrowException(CpuState *restrict cpu) {
      * at depth 4. So a throw during initialisation is plausible even though an
      * unwind is not, and it would arrive here rather than at the handler. */
     isaac_log("[isaac][c++] _CxxThrowException(obj=0x%08x, info=0x%08x) from "
-              "0x%08x -- a C++ throw. Note this is the THROW side: the earlier "
-              "result that __CxxFrameHandler3 is never on a normal path covers "
-              "unwinding only, and does not imply throws are unreachable.",
+              "0x%08x -- uncaught guest C++ throw (unwinding being absent "
+              "does not imply throws are unreachable).",
               isaac_arg(cpu, 0), isaac_arg(cpu, 1), isaac_retaddr(cpu));
-    if (self) isaac_trap(self, cpu);
+    isaac_dump_trap_context(cpu, "_CxxThrowException");
+    isaac_shutdown("uncaught C++ exception");
     abort();
 }
+
+/* ------------------------------------------- Issue #31 GameState guards --- */
+/* Guard GameState / ItemPool / RerunState deserialization against modded or
+ * truncated/corrupt run saves (lift_patches.py BLOCK_PATCHES). A valid 4-byte
+ * vector count read returns 4 bytes and stays well within sane run-save sizes;
+ * EOF returns < 4 leaving uninitialized stack garbage (e.g. 0x19feabd8), and a
+ * misaligned ItemPool bool array reads 0x01010101 (16.8M). */
+static uint32_t g_gs_rejects;
+static uint32_t g_gs_logged;
+
+int isaac_gamestate_count_ok(uint32_t site_va, uint32_t read_bytes,
+                             uint32_t count, uint32_t elem_bytes) {
+    if (read_bytes == 4u && elem_bytes > 0u &&
+        count <= ISAAC_GAMESTATE_MAX_ELEMS &&
+        (uint64_t)count * (uint64_t)elem_bytes <= ISAAC_GAMESTATE_MAX_BYTES)
+        return 1;
+    ++g_gs_rejects;
+    if (g_gs_logged++ < 16u) {
+        isaac_log("[isaac][gamestate] rejecting corrupt/modded gamestate read at "
+                  "0x%08x (read=%u, count=%u [0x%08x], elem=%u); discarding run save",
+                  site_va, read_bytes, count, count, elem_bytes);
+    }
+    return 0;
+}
+
+void isaac_gamestate_load_reject(uint32_t site_va, const char *what) {
+    ++g_gs_rejects;
+    if (g_gs_logged++ < 16u) {
+        isaac_log("[isaac][gamestate] %s failed at 0x%08x; discarding incompatible "
+                  "or corrupt gamestate (persistent save intact)",
+                  what ? what : "sub-reader", site_va);
+    }
+}
+
+uint32_t isaac_gamestate_rejects(void) { return g_gs_rejects; }
+void isaac_gamestate_reset_rejects(void) { g_gs_rejects = 0u; g_gs_logged = 0u; }

@@ -33,6 +33,7 @@ import {
   readOptions, readRun, readMenu, readPause, createHapticDetector, hapticPattern,
 } from './touch_game.mjs';
 
+export const LOCK_STICKS_KEY = 'isaac-touch-lock-sticks';
 const STICK_RADIUS = 52;        // css px from the base to a full push
 const TAP_SLOP = 14;            // css px a tap may wander before it is a drag
 const HOLD_MS = 450;            // a press this long is a hold (drop, map peek)
@@ -40,6 +41,80 @@ const SWIPE_STEP = 34;          // css px of swipe per menu step
 const FINGER = 40;              // css px: rows closer than this are chosen, then confirmed
 const RELAND_MS = 1200;         // a stick lifted this recently is picked back up near its base
 const PAD_REPEAT = [380, 130];  // ms before a held pad direction repeats, then between repeats
+
+// Persisted preference for fixed-position vs floating touch joysticks (issue #29).
+export function readLockedPref(search = '', storage = null) {
+  try {
+    const q = new URLSearchParams(search || '').get('locksticks');
+    if (q === '1') return true;
+    if (q === '0') return false;
+  } catch { /* bad query */ }
+  try { return !!(storage && storage.getItem(LOCK_STICKS_KEY) === '1'); } catch { return false; }
+}
+
+// Resting / locked centre of the move or fire stick in viewport css px.
+export function computeStickHome(side, {
+  width, height, stageBottom, barBottom = stageBottom, radius = STICK_RADIUS,
+  insetLeft = 0, insetRight = 0, insetBottom = 0,
+}) {
+  const portrait = height > width;
+  if (portrait) {
+    const deckTop = stageBottom, deckH = height - deckTop;
+    const below = Math.max(deckTop, barBottom);
+    const maxY = Math.max(radius + 8, height - insetBottom - radius - 36);
+    const y = Math.min(maxY, Math.max(below + radius + 40, deckTop + deckH * 0.64));
+    return {
+      x: width * (side === 'move' ? 0.27 : 0.73),
+      y: Math.max(radius + 8, Math.min(Math.max(radius + 8, height - insetBottom - radius - 8), y)),
+    };
+  }
+  const edgeX = Math.max(radius + 28, Math.min(width * 0.14, 150));
+  const x = side === 'move'
+    ? Math.max(insetLeft + radius + 16, edgeX)
+    : Math.min(width - insetRight - radius - 16, width - edgeX);
+  const maxY = Math.max(radius + 12, height - insetBottom - radius - 34);
+  const y = Math.min(maxY, Math.max(radius + 44, height * 0.68));
+  return {
+    x,
+    y: Math.max(radius + 12, Math.min(Math.max(radius + 12, height - insetBottom - radius - 12), y)),
+  };
+}
+
+// Which stick a new touch claims. Locked mode keeps each half strictly bound to its own
+// fixed stick so a second touch on the left never steals the right shooting stick.
+export function pickStick({ cx, width, locked, moveBusy, fireBusy }) {
+  const preferred = cx < width / 2 ? 'move' : 'fire';
+  if (locked) return preferred === 'move' ? (moveBusy ? null : 'move') : (fireBusy ? null : 'fire');
+  if (preferred === 'move') return !moveBusy ? 'move' : (!fireBusy ? 'fire' : null);
+  return !fireBusy ? 'fire' : (!moveBusy ? 'move' : null);
+}
+
+// Compute the updated base and knob vector for a thumb at (cx, cy). In locked mode
+// the base never moves (no thumb drift); in floating mode a thumb past the rim pulls
+// the base behind it within `bounds`.
+export function stepStick({ bx, by, cx, cy, radius = STICK_RADIUS, locked = false, bounds = null }) {
+  let nbx = bx, nby = by;
+  let dx = cx - nbx, dy = cy - nby;
+  let length = Math.hypot(dx, dy);
+  if (!locked && length > radius) {
+    const pull = (length - radius) / length;
+    nbx += dx * pull;
+    nby += dy * pull;
+    if (bounds) {
+      nbx = Math.max(bounds.x0, Math.min(bounds.x1, nbx));
+      nby = Math.max(bounds.y0, Math.min(bounds.y1, nby));
+    }
+    dx = cx - nbx;
+    dy = cy - nby;
+    length = Math.hypot(dx, dy);
+  }
+  if (length > radius) { dx *= radius / length; dy *= radius / length; }
+  return { bx: nbx, by: nby, dx, dy, nx: dx / radius, ny: dy / radius };
+}
+
+// When the mobile LOCK STICKS tag is shown: on Pause mid-run or on Main Menu Options.
+export const sticksTagShown = ({ enabled, ready, modalOpen, running, paused, screen, still }) =>
+  !!enabled && !!ready && !modalOpen && ((!!running && !!paused) || (!running && screen === MENU.OPTIONS && !!still));
 
 // ---- where the game draws its HUD (480x270 game px) ------------------------
 // Measured on this build at Options > HUD OFFSET 1 (the page's default): the
@@ -106,9 +181,18 @@ export function nearestRow(rows, gy, reach) {
 // the row already chosen.
 export const rowTapConfirms = (target, cursor, pitchCss) => target === cursor || pitchCss >= FINGER;
 
-export function createTouchControls({ readState, emit, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry }) {
+export function createTouchControls({ readState, emit, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
   const preference = new URLSearchParams(location.search).get('touch');
-  if (preference === '0') return { destroy() {} };
+  if (preference === '0') {
+    return {
+      destroy() {},
+      isEnabled: () => false,
+      isSticksLocked: () => false,
+      setSticksLocked() { return false; },
+      toggleSticksLocked() { return false; },
+      stickState: () => null,
+    };
+  }
   const coarse = window.matchMedia('(pointer: coarse)');
   const main = document.querySelector('main');
   const stage = document.getElementById('stage');
@@ -119,11 +203,13 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     listeners.push(() => target.removeEventListener(event, handler, options));
   };
 
+  let sticksLocked = readLockedPref(location.search, typeof localStorage !== 'undefined' ? localStorage : null);
   const root = document.createElement('section');
   root.id = 'touch-controls';
   root.dataset.touchUi = '';
   root.setAttribute('aria-label', 'Touch controls');
   root.hidden = true;
+  root.classList.toggle('is-locked', sticksLocked);
   root.innerHTML = `
     <div class="touch-stick" data-stick="move" aria-hidden="true"><span class="touch-stick-base"></span><span class="touch-stick-knob"></span></div>
     <div class="touch-stick" data-stick="fire" aria-hidden="true"><span class="touch-stick-base"></span><span class="touch-stick-knob"></span></div>
@@ -169,32 +255,37 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
 
   // ---- art ------------------------------------------------------------------
   const art = { ready: false, hud: null, img: {}, font: null };
-  (async () => {
-    const fetchBytes = async (name) => {
-      if (readAsset) { const bytes = await readAsset(name); if (!bytes) throw new Error(`${name}: not in the payload`); return bytes; }
-      const res = await fetch(`${assetsUrl}/${name}`);
-      if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
-      return new Uint8Array(await res.arrayBuffer());
-    };
-    const image = async (name) => {
-      const blob = new Blob([await fetchBytes(name)], { type: 'image/png' });
-      if (typeof createImageBitmap === 'function') return createImageBitmap(blob);
-      const img = new Image();
-      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = URL.createObjectURL(blob); });
-      return img;
-    };
-    try {
-      const spec = JSON.parse(new TextDecoder().decode(await fetchBytes('hud.json')));
-      const names = { actives: spec.actives.sheet, pocket: spec.pocket.sheet, bombs: spec.bombs.sheet, marks: spec.marks.sheet, chargebar: spec.chargebar.sheet, font: spec.font.png,
-        ...(spec.pocket.fronts ? { fronts: spec.pocket.fronts.sheet } : {}) };
-      for (const [key, name] of Object.entries(names)) art.img[key] = await image(name);
-      const fnt = await fetchBytes(spec.font.fnt);
-      art.font = parseBmfont(fnt.buffer.slice(fnt.byteOffset, fnt.byteOffset + fnt.byteLength));
-      art.hud = spec;
-      art.ready = true;
-      barKey = '';
-    } catch (error) { console.warn(`[touch] item bar art unavailable: ${error.message || error}`); }
-  })();
+  let artStarted = false;
+  function ensureArt() {
+    if (artStarted) return;
+    artStarted = true;
+    (async () => {
+      const fetchBytes = async (name) => {
+        if (readAsset) { const bytes = await readAsset(name); if (!bytes) throw new Error(`${name}: not in the payload`); return bytes; }
+        const res = await fetch(`${assetsUrl}/${name}`);
+        if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
+        return new Uint8Array(await res.arrayBuffer());
+      };
+      const image = async (name) => {
+        const blob = new Blob([await fetchBytes(name)], { type: 'image/png' });
+        if (typeof createImageBitmap === 'function') return createImageBitmap(blob);
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = URL.createObjectURL(blob); });
+        return img;
+      };
+      try {
+        const spec = JSON.parse(new TextDecoder().decode(await fetchBytes('hud.json')));
+        const names = { actives: spec.actives.sheet, pocket: spec.pocket.sheet, bombs: spec.bombs.sheet, marks: spec.marks.sheet, chargebar: spec.chargebar.sheet, font: spec.font.png,
+          ...(spec.pocket.fronts ? { fronts: spec.pocket.fronts.sheet } : {}) };
+        for (const [key, name] of Object.entries(names)) art.img[key] = await image(name);
+        const fnt = await fetchBytes(spec.font.fnt);
+        art.font = parseBmfont(fnt.buffer.slice(fnt.byteOffset, fnt.byteOffset + fnt.byteLength));
+        art.hud = spec;
+        art.ready = true;
+        barKey = '';
+      } catch (error) { console.warn(`[touch] item bar art unavailable: ${error.message || error}`); }
+    })();
+  }
 
   // ---- geometry ---------------------------------------------------------------
   const portrait = () => innerHeight > innerWidth;
@@ -463,16 +554,32 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   }
 
   // ---- sticks -------------------------------------------------------------------
-  // A stick's base goes under the thumb that lands on its half; the knob follows
-  // to the rim, and a thumb past the rim drags the base behind it. Landscape
-  // fades a stick on lift; portrait shows both resting under the picture, and a
-  // stick goes back to its rest when its thumb lifts.
-  const resting = () => mode === 'game' && portrait();
+  // In floating mode a stick's base goes under the thumb that lands on its half; the
+  // knob follows to the rim, and a thumb past the rim drags the base behind it. In
+  // locked mode (issue #29) both sticks stay fixed at their home positions in both
+  // landscape and portrait so thumb drift never hits the screen edge.
+  const resting = () => mode === 'game' && (portrait() || sticksLocked);
+  function safeInsets() {
+    try {
+      const cs = getComputedStyle(main);
+      return {
+        insetLeft: parseFloat(cs.paddingLeft) || 0,
+        insetRight: parseFloat(cs.paddingRight) || 0,
+        insetBottom: parseFloat(cs.paddingBottom) || 0,
+      };
+    } catch { return { insetLeft: 0, insetRight: 0, insetBottom: 0 }; }
+  }
   function stickHome(stick) {
-    const box = stageBox(), deckTop = box.y + box.h, deckH = innerHeight - deckTop;
-    const below = barRect && !bar.hidden ? barRect.y + barRect.h : deckTop;
-    const y = Math.min(innerHeight - STICK_RADIUS - 36, Math.max(below + STICK_RADIUS + 40, deckTop + deckH * 0.64));
-    return { x: innerWidth * (stick === sticks.move ? 0.27 : 0.73), y };
+    const box = stageBox();
+    const insets = safeInsets();
+    return computeStickHome(stick === sticks.move ? 'move' : 'fire', {
+      width: innerWidth,
+      height: innerHeight,
+      stageBottom: box.y + box.h,
+      barBottom: barRect && !bar.hidden ? barRect.y + barRect.h : box.y + box.h,
+      radius: STICK_RADIUS,
+      ...insets,
+    });
   }
   function showStick(stick, held) {
     stick.el.classList.toggle('is-held', held);
@@ -492,19 +599,14 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   }
   const clampBase = (x, y) => { const b = baseBounds(); return [Math.max(b.x0, Math.min(b.x1, x)), Math.max(b.y0, Math.min(b.y1, y))]; };
   function moveStick(stick, cx, cy) {
-    let dx = cx - stick.bx, dy = cy - stick.by;
-    let length = Math.hypot(dx, dy);
-    // A thumb that runs past the rim drags the base along behind it, so turning
-    // round is always one radius of travel away, wherever the thumb has wandered.
-    if (length > STICK_RADIUS) {
-      const pull = (length - STICK_RADIUS) / length;
-      const [bx, by] = clampBase(stick.bx + dx * pull, stick.by + dy * pull);
-      placeStick(stick, bx, by);
-      dx = cx - stick.bx; dy = cy - stick.by; length = Math.hypot(dx, dy);
-    }
-    if (length > STICK_RADIUS) { dx *= STICK_RADIUS / length; dy *= STICK_RADIUS / length; }
-    stick.x = dx / STICK_RADIUS; stick.y = dy / STICK_RADIUS;
-    setKnob(stick, dx, dy);
+    const res = stepStick({
+      bx: stick.bx, by: stick.by, cx, cy,
+      radius: STICK_RADIUS, locked: sticksLocked,
+      bounds: sticksLocked ? null : baseBounds(),
+    });
+    if (!sticksLocked && (res.bx !== stick.bx || res.by !== stick.by)) placeStick(stick, res.bx, res.by);
+    stick.x = res.nx; stick.y = res.ny;
+    setKnob(stick, res.dx, res.dy);
     input.setKeys(stick === sticks.fire ? 'touch:fire' : 'touch:move', stick.dir.keys(stick.x, stick.y));
   }
   function restStick(stick) {
@@ -526,6 +628,26 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     return Math.hypot(cx - last.x, cy - last.y) <= STICK_RADIUS * 1.25 ? last : null;
   }
   const restSticks = () => { for (const stick of Object.values(sticks)) if (stick.pointer === null) restStick(stick); };
+  function setSticksLocked(on) {
+    const next = !!on;
+    if (next === sticksLocked) return sticksLocked;
+    sticksLocked = next;
+    try { localStorage.setItem(LOCK_STICKS_KEY, sticksLocked ? '1' : '0'); } catch { /* no storage */ }
+    root.classList.toggle('is-locked', sticksLocked);
+    for (const stick of Object.values(sticks)) {
+      stick.last = null;
+      if (stick.pointer !== null) {
+        if (sticksLocked) {
+          const home = stickHome(stick);
+          placeStick(stick, home.x, home.y);
+        }
+      } else {
+        restStick(stick);
+      }
+    }
+    if (onLockChange) { try { onLockChange(sticksLocked); } catch { /* callback */ } }
+    return sticksLocked;
+  }
 
   // ---- menus ---------------------------------------------------------------------
   // A tap names a target; the cursor is walked to it one key at a time, each
@@ -887,7 +1009,12 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     const box = stageBox();
     const [gx, gy] = toGame(box, cx, cy);
     const item = barHit(cx, cy);
-    const hot = item || state.cinematic ? null : (gx >= 0 && gx < GAME_W && gy >= 0 && gy < GAME_H ? hotspotAt(gx, gy, box.s) : null);
+    const onLockedStick = sticksLocked && !state.cinematic && Object.values(sticks).some((st) => {
+      const h = stickHome(st);
+      return Math.hypot(cx - h.x, cy - h.y) <= STICK_RADIUS * 1.15;
+    });
+    const rawHot = item || state.cinematic ? null : (gx >= 0 && gx < GAME_W && gy >= 0 && gy < GAME_H ? hotspotAt(gx, gy, box.s) : null);
+    const hot = onLockedStick && (rawHot === 'trinket' || rawHot === 'pocket') ? null : rawHot;
     if (item || hot) {
       pointer.barItem = item;
       pointer.hot = item ? item.kind : hot;
@@ -903,17 +1030,25 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   function startStick(pointer, cx, cy, box) {
     // Portrait keeps the picture clear: sticks live in the deck under it.
     if (portrait() && cy < box.y + box.h) { pointers.delete(pointer.id); return; }
-    let stick = cx < innerWidth / 2 ? sticks.move : sticks.fire;
-    if (stick.pointer !== null) stick = stick === sticks.move ? sticks.fire : sticks.move;
-    if (stick.pointer !== null) { pointers.delete(pointer.id); return; }
+    const side = pickStick({
+      cx, width: innerWidth, locked: sticksLocked,
+      moveBusy: sticks.move.pointer !== null, fireBusy: sticks.fire.pointer !== null,
+    });
+    if (!side) { pointers.delete(pointer.id); return; }
+    const stick = sticks[side];
     stick.pointer = pointer.id;
     pointer.stick = stick;
-    // The base goes under the thumb, upright too (the resting stick is where to
-    // look, not a point to steer from: a thumb landing beside it used to send
-    // Isaac off at once). Only the fire stick picks its base back up.
-    const again = stick === sticks.fire ? relandBase(stick, cx, cy) : null;
-    if (again) placeStick(stick, again.x, again.y);
-    else placeStick(stick, ...clampBase(cx, cy));
+    if (sticksLocked) {
+      const home = stickHome(stick);
+      placeStick(stick, home.x, home.y);
+    } else {
+      // The base goes under the thumb, upright too (the resting stick is where to
+      // look, not a point to steer from: a thumb landing beside it used to send
+      // Isaac off at once). Only the fire stick picks its base back up.
+      const again = stick === sticks.fire ? relandBase(stick, cx, cy) : null;
+      if (again) placeStick(stick, again.x, again.y);
+      else placeStick(stick, ...clampBase(cx, cy));
+    }
     showStick(stick, true);
     moveStick(stick, cx, cy);
   }
@@ -1013,6 +1148,24 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     else if (event.key === 'Backspace') { event.preventDefault(); input.tap('touch:keys', 'backspace'); }
   });
 
+  function startLoop() {
+    if (destroyed || raf) return;
+    ensureArt();
+    lastTick = performance.now();
+    raf = requestAnimationFrame(frameLoop);
+    if (!timer) timer = setInterval(() => { if (performance.now() - lastTick > 90) tick(); }, 50);
+  }
+  function stopLoop() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    if (timer) { clearInterval(timer); timer = 0; }
+  }
+  function activate() {
+    if (enabled) return;
+    enabled = true;
+    startLoop();
+    if (onEnableChange) { try { onEnableChange(true); } catch { /* callback */ } }
+  }
+
   listen(root, 'pointerdown', pointerDown);
   listen(root, 'pointermove', pointerMove);
   listen(root, 'pointerup', pointerUp);
@@ -1028,30 +1181,40 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   listen(window, 'pointerdown', (event) => {
     // A touch on the page means the page is in front, whichever focus event is late.
     blurred = false;
-    if (!enabled && event.pointerType === 'touch') enabled = true;
+    if (!enabled && event.pointerType === 'touch') activate();
+    if (!enabled) return;
     const wasHidden = root.hidden;
     refresh();
     // The layer was hidden when this touch landed: it is the layer's touch all the same.
     if (wasHidden && available && main.contains(event.target) && !root.contains(event.target)) pointerDown(event);
   }, { capture: true });
-  listen(window, 'blur', () => { blurred = true; reset(); refresh(); });
-  listen(window, 'focus', () => { blurred = false; refresh(); });
-  listen(document, 'visibilitychange', () => { reset(); refresh(); });
-  const resized = () => { reset(); fullscreenTried = fullscreenTried && !!document.fullscreenElement; positionBar(); backKey = ''; padKey = ''; };
+  listen(window, 'blur', () => { blurred = true; if (enabled) { reset(); refresh(); } });
+  listen(window, 'focus', () => { blurred = false; if (enabled) refresh(); });
+  listen(document, 'visibilitychange', () => { if (enabled) { reset(); refresh(); } });
+  const resized = () => { if (!enabled) return; reset(); fullscreenTried = fullscreenTried && !!document.fullscreenElement; positionBar(); backKey = ''; padKey = ''; };
   listen(window, 'resize', resized);
   listen(window, 'orientationchange', resized);
   listen(document, 'fullscreenchange', resized);
   if (window.visualViewport) listen(window.visualViewport, 'resize', resized);
-  listen(coarse, 'change', () => { if (coarse.matches) { enabled = true; refresh(); } });
+  listen(coarse, 'change', () => { if (coarse.matches) { activate(); refresh(); } });
   refresh();
-  raf = requestAnimationFrame(frameLoop);
-  timer = setInterval(() => { if (performance.now() - lastTick > 90) tick(); }, 50);
+  if (enabled) startLoop();
   return {
+    isEnabled: () => enabled,
+    isSticksLocked: () => sticksLocked,
+    setSticksLocked,
+    toggleSticksLocked: () => setSticksLocked(!sticksLocked),
+    stickState: () => ({
+      locked: sticksLocked,
+      enabled,
+      mode,
+      move: { bx: sticks.move.bx, by: sticks.move.by, x: sticks.move.x, y: sticks.move.y, held: sticks.move.pointer !== null, shown: sticks.move.el.classList.contains('is-shown'), home: stickHome(sticks.move) },
+      fire: { bx: sticks.fire.bx, by: sticks.fire.by, x: sticks.fire.x, y: sticks.fire.y, held: sticks.fire.pointer !== null, shown: sticks.fire.el.classList.contains('is-shown'), home: stickHome(sticks.fire) },
+    }),
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      cancelAnimationFrame(raf);
-      clearInterval(timer);
+      stopLoop();
       for (const remove of listeners) remove();
       reset();
       root.remove();
