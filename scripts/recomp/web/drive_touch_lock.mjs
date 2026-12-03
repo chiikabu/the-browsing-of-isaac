@@ -57,12 +57,26 @@ const HARNESS_HTML = `<!doctype html>
   window.requestAnimationFrame = (fn) => { window.__rafCount += 1; return origRaf(fn); };
 
   const heldKeys = new Set();
-  // Headless Chromium enters OS fullscreen on firstTouch() and refuses setViewportSize afterwards.
-  document.querySelector('main').requestFullscreen = () => Promise.resolve();
+  // Spy on requestFullscreen so we verify PR #30 release timing, retry, keyboard preservation,
+  // and PWA display-mode skip without entering OS fullscreen mid-test.
+  window.__fsCalls = 0;
+  window.__fsRejectNext = false;
+  window.__pwaFullscreen = false;
+  const origMatchMedia = window.matchMedia.bind(window);
+  window.matchMedia = (q) => (q === '(display-mode: fullscreen)' ? { matches: window.__pwaFullscreen, addEventListener() {}, removeEventListener() {} } : origMatchMedia(q));
+  document.querySelector('main').requestFullscreen = (opts) => {
+    window.__fsCalls += 1;
+    window.__fsLastOpts = opts;
+    if (window.__fsRejectNext) { window.__fsRejectNext = false; return Promise.reject(new Error('not allowed')); }
+    return Promise.resolve();
+  };
+  let menuTapMode = false;
+  window.__setMenuTapResult = (r) => { menuTapMode = r; };
   const state = { ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: -1, twins: false, better: false, frame: 1, blocked: false };
   const tc = createTouchControls({
     readState: () => ({ ...state, frame: ++state.frame }),
     emit: (key, down) => { if (down) heldKeys.add(key); else heldKeys.delete(key); },
+    onMenuTap: () => menuTapMode,
     assetsUrl: './nonexistent-for-harness',
   });
   window.__tc = tc;
@@ -238,6 +252,46 @@ try {
   const portDrift = Math.hypot(portDrag.st.move.bx - port.move.home.x, portDrag.st.move.by - port.move.home.y);
   check(portDrift < 0.5 && portDrag.keys.includes('d') && portDrag.keys.includes('s'),
     'portrait locked stick stays pinned with zero base drift on diagonal drag', `drift=${portDrift.toFixed(2)} keys=${portDrag.keys}`);
+  await page.evaluate(({ hy }) => window.__dispatchPtr('pointerup', 20, 380, hy + 150), { hy: port.move.home.y });
+
+  // 4. PR #30 Android touch fullscreen: release timing, retry after rejection, soft-keyboard preservation, PWA display-mode skip
+  const fsCheck = await page.evaluate(async () => {
+    window.__setRunning(false, false);
+    window.__setMenuTapResult(false);
+    await new Promise((r) => setTimeout(r, 40));
+    window.__fsCalls = 0;
+    window.__fsRejectNext = true;
+    // Pointer down must NOT request fullscreen yet
+    window.__dispatchPtr('pointerdown', 30, 180, 120);
+    const afterDown = window.__fsCalls;
+    // Pointer up requests fullscreen (and rejects once)
+    window.__dispatchPtr('pointerup', 30, 180, 120);
+    const afterFirstUp = window.__fsCalls;
+    await new Promise((r) => setTimeout(r, 20));
+    // Next tap must retry after rejection
+    window.__dispatchPtr('pointerdown', 31, 180, 120);
+    window.__dispatchPtr('pointerup', 31, 180, 120);
+    const afterRetryUp = window.__fsCalls;
+    await new Promise((r) => setTimeout(r, 20));
+    // Menu tap returning 'keyboard' focuses .touch-keys and must NOT steal gesture with fullscreen
+    window.__setMenuTapResult('keyboard');
+    window.__dispatchPtr('pointerdown', 32, 180, 120);
+    window.__dispatchPtr('pointerup', 32, 180, 120);
+    const afterKeyboardUp = window.__fsCalls;
+    const focusedKeys = document.activeElement && document.activeElement.classList.contains('touch-keys');
+    if (document.activeElement) document.activeElement.blur();
+    // Already-fullscreen PWA skips requestFullscreen
+    window.__setMenuTapResult(false);
+    window.__pwaFullscreen = true;
+    window.__dispatchPtr('pointerdown', 33, 180, 120);
+    window.__dispatchPtr('pointerup', 33, 180, 120);
+    const afterPwaUp = window.__fsCalls;
+    return { afterDown, afterFirstUp, afterRetryUp, afterKeyboardUp, focusedKeys, afterPwaUp };
+  });
+  check(fsCheck.afterDown === 0 && fsCheck.afterFirstUp === 1, 'PR #30 requests fullscreen on pointer release, not pointerdown', JSON.stringify(fsCheck));
+  check(fsCheck.afterRetryUp === 2, 'PR #30 retries fullscreen on next touch after rejection', JSON.stringify(fsCheck));
+  check(fsCheck.focusedKeys && fsCheck.afterKeyboardUp === 2, 'PR #30 preserves soft-keyboard focus on menu keyboard tap', JSON.stringify(fsCheck));
+  check(fsCheck.afterPwaUp === 2, 'PR #30 skips requestFullscreen when display-mode: fullscreen is active', JSON.stringify(fsCheck));
 
   await mobCtx.close();
 } finally {
