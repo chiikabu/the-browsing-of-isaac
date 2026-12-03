@@ -377,19 +377,14 @@ test('issue #31: isRunSaveKey targets only suspended run files and preserves per
   assert.equal(isRunSaveKey('c:/isaac/documents/my games/binding of isaac repentance+/options.ini'), false);
 });
 
-test('web integration contracts: guest fast-path precedes JSPI/WebGL2, virtual pads wired, clearrun-btn wired', () => {
+test('web integration contracts: co-op is cleanly dormant in shipped UI, clearrun-btn stays wired', () => {
   const play = webSrc('play.mjs');
   const boot = webSrc('boot_web.mjs');
   const html = webSrc('play.html');
 
-  const guestAt = play.indexOf('startCoopGuest(');
-  const jspiAt = play.indexOf('WebAssembly.Suspending');
-  const wasmAt = play.indexOf("import('./boot_web.mjs')");
-  assert.ok(guestAt > 0 && jspiAt > guestAt && wasmAt > jspiAt, 'guest ?coop= fast-path executes before JSPI/WebGL2 and Wasm boot');
-
-  assert.ok(boot.includes('window.isaacVirtualPads'), 'boot_web merges virtual co-op pads');
-  assert.ok(boot.includes('window.isaacVirtualPadRumble'), 'boot_web forwards rumble to virtual co-op peers');
-  assert.ok(boot.includes("document.getElementById('coop-dialog')"), 'boot_web yields keyboard input while coop-dialog is open');
+  assert.ok(!/coop\.mjs|startCoopGuest|createCoopHost|coopTag|ONLINE CO-OP/i.test(play), 'play.mjs has no co-op UI or import while hidden');
+  assert.ok(!/isaacVirtualPads|isaacVirtualPadRumble|coop-dialog/.test(boot), 'boot_web.mjs has no unused co-op hooks while hidden');
+  assert.ok(!/coop-dialog|coop-guest|coop-badge/.test(html), 'play.html has no co-op styles or markup while hidden');
 
   assert.ok(html.includes('id="clearrun-btn"'), 'play.html provides Clear saved run recovery button');
   assert.ok(play.includes('offerClearRun()') && play.includes('window.isaacClearSavedRuns = clearSavedRuns'), 'play.mjs exposes Issue #31 clear-run safeguard');

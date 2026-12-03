@@ -1491,17 +1491,3 @@ print(json.dumps(out))
   assert.match(result.refusals.offline, /an offline page \(the payload is inline\)/);
   assert.match(result.refusals['no data'], /carries no portable data/);
 });
-
-test('portable runtime skips chunk downloads and range probes for Co-op guest links (?coop=XXXXXX)', { timeout: 5000 }, async () => {
-  for (const search of ['?coop=AB23CD', '?coop=ab-23cd&signal=wss://example.test/coop']) {
-    const h = deferredPortable(chunkData(4, 4), search);
-    await h.provider.ready;
-    await turn();
-    assert.equal(h.requests.length, 0, `${search}: zero chunk or range requests issued`);
-  }
-  for (const search of ['?coop=', '?coop=SHORT', '?coop=TOOLONG7']) {
-    const h = deferredPortable(chunkData(2, 2), search);
-    await turn();
-    assert.ok(h.requests.some((r) => fileName(r) === 'a0.bin'), `${search}: invalid code still boots and fetches Stream A`);
-  }
-});

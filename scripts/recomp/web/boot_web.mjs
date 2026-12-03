@@ -115,30 +115,13 @@ const cfg = {
 const pads = createPads(() => (typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : []), { memoMs: 2, idleMs: 500 });
 // a page menu that has the pad (play.mjs: EDIT FILE, the mods menus) shows the game a resting one
 const padGates = [createPadGate(), createPadGate(), createPadGate(), createPadGate()];
-const mergedPadState = (slot) => {
-  const local = pads.state(slot);
-  if (local) return local;
-  const vp = window.isaacVirtualPads;
-  return vp && vp.count() > 0 ? vp.stateFor(slot, pads.count()) : null;
-};
 cfg.isaacPadState = (slot) => {
   const captured = typeof window.isaacPadCaptured === 'function' && !!window.isaacPadCaptured();
-  return padGates[slot & 3](mergedPadState(slot), captured);
+  return padGates[slot & 3](pads.state(slot), captured);
 };
 window.isaacPadReader = pads;
-cfg.isaacPadRumble = (slot, left, right) => {
-  const local = pads.pad(slot);
-  if (local) { rumble(local, left, right); return; }
-  const vp = window.isaacVirtualPads;
-  const peer = vp && vp.count() > 0 ? vp.peerAt(slot, pads.count()) : null;
-  if (peer && typeof window.isaacVirtualPadRumble === 'function') window.isaacVirtualPadRumble(peer.peerId, left, right);
-};
-window.isaacPads = () => {
-  const localCount = pads.count();
-  const vp = window.isaacVirtualPads;
-  const remoteCount = vp ? vp.count() : 0;
-  return { count: Math.min(4, localCount + remoteCount), localCount, remoteCount, slots: [0, 1, 2, 3].map((i) => mergedPadState(i)) };
-};
+cfg.isaacPadRumble = (slot, left, right) => { rumble(pads.pad(slot), left, right); };
+window.isaacPads = () => ({ count: pads.count(), slots: [0, 1, 2, 3].map((i) => pads.state(i)) });
 if (typeof window.addEventListener === 'function') {
   window.addEventListener('gamepadconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
   window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} disconnected`); });
@@ -1019,8 +1002,8 @@ function onKey(ev, down) {
     nativeKey(k, false, source);
     physicalKeys.delete(source);
   }
-  const target = ev.target, saves = document.getElementById('saves'), coopDlg = document.getElementById('coop-dialog');
-  if (ev.defaultPrevented || (saves && saves.open) || (coopDlg && coopDlg.open) || (target && (target.isContentEditable
+  const target = ev.target, saves = document.getElementById('saves');
+  if (ev.defaultPrevented || (saves && saves.open) || (target && (target.isContentEditable
     || (target.closest && target.closest('input, textarea, select, [data-touch-ui]'))))) return;
   // Page menus may repeat navigation keys, but native input remains edge-based.
   if (typeof window.isaacKeyCapture === 'function' && window.isaacKeyCapture(ev, down)) { ev.preventDefault(); return; }

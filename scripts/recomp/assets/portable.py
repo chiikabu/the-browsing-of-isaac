@@ -54,7 +54,7 @@ import urllib.request
 MIB = 1 << 20
 PAGE = "play.html"
 TOP_FILES = ("boot.wasm", "isaac.segs.bin", "boot-trail.json")
-MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "coop.mjs", "play.mjs")
+MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "play.mjs")
 # the archives the engine reads as 1 MiB windows (boot_web.mjs LAZY_ARCHIVES)
 WINDOWED = ("resources/packed/music.a", "resources/packed/videos.a",
             "resources/packed/afterbirth.a", "resources/packed/afterbirthp.a")
@@ -961,10 +961,6 @@ PROVIDER_JS = r"""
     status: P.status,
     ready: (async function () {
       if (!P.base) return ranges;
-      // Issue #28: Online Co-op guest links (?coop=XXXXXX) skip booting Wasm/archives,
-      // so do not download Stream A chunks or probe Stream B ranges.
-      var coop = new URLSearchParams(location.search).get('coop');
-      if (coop && coop.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').length === 6) return ranges;
       var required = [];
       for (var s = 0; s < S.length; s++) {
         if (!S[s].gz) continue;
@@ -1028,7 +1024,7 @@ MODULE_LOADER_JS = r"""
   // blob URL, and a blob's imports do not resolve relative to the page -- so the
   // sources are rewritten to import from the map before they are turned into blobs.
   var src = window.__isaacModules, url = {};
-  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'coop.mjs', 'boot_web.mjs', 'play.mjs'];
+  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'boot_web.mjs', 'play.mjs'];
   for (var i = 0; i < order.length; i++) {
     var name = order[i];
     var text = src[name].replace(/(["'])\.\/([A-Za-z0-9_.-]+\.mjs)\1/g, function (_m, _q, dep) {
