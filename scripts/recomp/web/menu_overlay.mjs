@@ -823,3 +823,217 @@ export function setIniOption(text, name, value) {
   }
   return `${src}${src && !/\n$/.test(src) ? nl : ''}${line}${nl}`;
 }
+
+// ---- crash report GitHub issue link (Release 30c) ------------------------------
+export const CRASH_ISSUE_REPO_URL = 'https://github.com/chiikabu/the-browsing-of-isaac/issues/new';
+export const CRASH_ISSUE_MAX_URL = 7200;
+
+const CRASH_STOP_RE = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in\b|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT: |Aborted\(|lazy (?:read|pread) FAILED/i;
+const CRASH_SUMMARY_RE = /^\[isaac\]\[(?:dispatch|heap|gl|web-gl|audio|mod)\]|^\[mods\]|^\s*frames presented:/i;
+const CRASH_NOISE_RE = /^\[isaac\]\[(?:fastpath|audio-web|threads|input|profile|stub)\]|^\[isaac\]\s+\d+ x |stub report|^\s+\d+ x sub_/;
+
+function sanitizeOneLine(s, maxLen = 200) {
+  const clean = String(s == null ? '' : s)
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  return maxLen > 3 ? `${clean.slice(0, maxLen - 3).trimEnd()}...` : clean.slice(0, maxLen);
+}
+
+function sanitizePageUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'unknown';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return `${u.origin}${u.pathname}`;
+    if (u.protocol === 'file:') return 'file://<local>';
+    return u.protocol.replace(/:$/, '') || 'unknown';
+  } catch {
+    return sanitizeOneLine(s.split(/[?#]/)[0], 120) || 'unknown';
+  }
+}
+
+function escapeFence(s) {
+  return String(s).replace(/```/g, '` ` `').replace(/\r\n?/g, '\n');
+}
+
+function pickStopLine(logs) {
+  for (const raw of logs) {
+    const line = String(raw || '').trim();
+    if (CRASH_STOP_RE.test(line)) return line;
+  }
+  return '';
+}
+
+function formatModList(mods) {
+  if (!Array.isArray(mods) || !mods.length) return 'None';
+  const names = mods.map((m) => {
+    if (typeof m === 'string') return sanitizeOneLine(m, 64);
+    const name = sanitizeOneLine(m && (m.name || m.id || m.dir), 64);
+    const id = sanitizeOneLine(m && (m.id || m.dir), 48);
+    const ver = sanitizeOneLine(m && m.version, 20);
+    if (!name) return '';
+    const tag = id && id.toLowerCase() !== name.toLowerCase() ? ` (${id})` : '';
+    return `${name}${ver ? ` v${ver}` : ''}${tag}`;
+  }).filter(Boolean);
+  return names.length ? names.join(', ') : 'None';
+}
+
+function prioritizeCrashLogs(logs) {
+  if (!Array.isArray(logs) || !logs.length) return [];
+  const all = logs.map((l) => String(l == null ? '' : l));
+  const firstStop = all.findIndex((l) => CRASH_STOP_RE.test(l));
+  const picked = [];
+  const seen = new Set();
+  const add = (idx) => {
+    if (idx < 0 || idx >= all.length || seen.has(idx)) return;
+    seen.add(idx);
+    picked.push(idx);
+  };
+  if (firstStop >= 0) {
+    for (let i = Math.max(0, firstStop - 18); i < firstStop; i++) add(i);
+    let stopAdded = 0;
+    for (let i = firstStop; i < all.length && stopAdded < 28; i++) {
+      if (CRASH_STOP_RE.test(all[i]) || !CRASH_NOISE_RE.test(all[i])) { add(i); stopAdded++; }
+    }
+    let summaryAdded = 0;
+    for (let i = firstStop; i < all.length && summaryAdded < 8; i++) {
+      if (CRASH_SUMMARY_RE.test(all[i])) { add(i); summaryAdded++; }
+    }
+  }
+  for (let i = Math.max(0, all.length - 16); i < all.length; i++) add(i);
+  picked.sort((a, b) => a - b);
+  return picked.map((i) => all[i]);
+}
+
+// Build a prefilled GitHub new-issue URL for a crash, guaranteed <= maxUrl chars
+// after URL encoding (never triggers HTTP 414 Request-URI Too Long).
+export function buildCrashIssueUrl(opts) {
+  const o = opts || {};
+  const baseUrl = o.repoUrl || CRASH_ISSUE_REPO_URL;
+  const maxUrl = Math.max(256, Number(o.maxUrl) || CRASH_ISSUE_MAX_URL);
+  const logs = Array.isArray(o.logs) ? o.logs.map((l) => String(l == null ? '' : l)) : [];
+  const stopLine = pickStopLine(logs);
+  const errTitle = sanitizeOneLine(o.errorTitle || 'Crash', 120);
+  const errText = sanitizeOneLine(o.errorText || '', 260);
+  const genericText = !errText || /^main returned \d+$/i.test(errText) || /^RESULT:\s*aborted$/i.test(errText);
+  const rawHead = (!genericText ? errText : (stopLine || errText || errTitle)) || 'Unexpected crash';
+  const cleanHead = sanitizeOneLine(rawHead, 92);
+  let issueTitle = /^crash\s*:/i.test(cleanHead) ? cleanHead : `Crash: ${cleanHead}`;
+  if (issueTitle.length > 100) issueTitle = `${issueTitle.slice(0, 97).trimEnd()}...`;
+
+  const page = sanitizePageUrl(o.pageUrl);
+  const build = sanitizeOneLine(o.build || '', 120);
+  let ua = sanitizeOneLine(o.userAgent || '', 220);
+  const deviceParts = [];
+  if (o.device) deviceParts.push(sanitizeOneLine(o.device, 32));
+  if (o.viewport) deviceParts.push(sanitizeOneLine(o.viewport, 32));
+  if (o.deviceMemory) deviceParts.push(`${o.deviceMemory} GB RAM`);
+  if (o.cores) deviceParts.push(`${o.cores} cores`);
+  const gpu = sanitizeOneLine(o.gpu && o.gpu !== 'gpu?' ? o.gpu : '', 120);
+  const frame = Number.isFinite(Number(o.frame)) && Number(o.frame) > 0 ? Math.floor(Number(o.frame)) : 0;
+  let modsStr = formatModList(o.mods);
+  let msgStr = errText;
+  let stopStr = stopLine && sanitizeOneLine(stopLine, 220) !== msgStr ? sanitizeOneLine(stopLine, 220) : '';
+
+  const truncNote = '\n> _Log truncated to fit GitHub\'s URL limit. Full log copied to clipboard if you\'d like to attach/paste more._';
+
+  const makeBody = (logText, truncated) => {
+    const summary = [`### Crash Summary`, `- **Headline:** ${errTitle}`];
+    if (msgStr) summary.push(`- **Error:** \`${msgStr.replace(/`/g, '\'')}\``);
+    if (stopStr) summary.push(`- **Stop / Trap:** \`${stopStr.replace(/`/g, '\'')}\``);
+
+    const env = [`### Environment`, `- **Page:** \`${page}\``];
+    if (build) env.push(`- **Build:** \`${build}\``);
+    if (ua) env.push(`- **Browser:** ${ua}`);
+    if (deviceParts.length) env.push(`- **Device:** ${deviceParts.join(', ')}`);
+    if (gpu) env.push(`- **GPU:** ${gpu}`);
+    if (frame) env.push(`- **Frame:** ${frame}`);
+    env.push(`- **Enabled mods:** ${modsStr}`);
+
+    const steps = [
+      '### Steps to Reproduce',
+      '<!-- Optional: what room, boss, item, or action triggered this? -->',
+      '1. ',
+    ];
+    const logBlock = logText
+      ? ['### Crash Log', '```text', escapeFence(logText), '```' + (truncated ? truncNote : '')]
+      : ['### Crash Log', '_No log lines captured._' + (truncated ? truncNote : '')];
+    return `${summary.join('\n')}\n\n${env.join('\n')}\n\n${steps.join('\n')}\n\n${logBlock.join('\n')}\n`;
+  };
+
+  const encode = (t, b) => {
+    const q = new URLSearchParams({ labels: 'bug', title: t, body: b });
+    return `${baseUrl}?${q.toString()}`;
+  };
+
+  const fullText = logs.join('\n');
+  if (fullText) {
+    const fullBody = makeBody(fullText, false);
+    const fullUrl = encode(issueTitle, fullBody);
+    if (fullUrl.length <= maxUrl) {
+      return { url: fullUrl, title: issueTitle, body: fullBody, truncated: false };
+    }
+  } else {
+    const emptyBody = makeBody('', false);
+    const emptyUrl = encode(issueTitle, emptyBody);
+    if (emptyUrl.length <= maxUrl) {
+      return { url: emptyUrl, title: issueTitle, body: emptyBody, truncated: false };
+    }
+  }
+
+  // Fit prioritized excerpt within maxUrl using exact encoded URL length binary search.
+  const prioText = prioritizeCrashLogs(logs).join('\n');
+  const fitText = (text, truncated) => {
+    let lo = 0, hi = text.length, best = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      // Keep the tail of the prioritized excerpt so the stop/trap + final lines always survive,
+      // or prefer the start when stop is near the top; since prioritizeCrashLogs puts stop + tail
+      // tightly together, taking from start up to mid preserves the crash cause first.
+      let slice = text.slice(0, mid);
+      if (mid < text.length) {
+        const nl = slice.lastIndexOf('\n');
+        if (nl > mid * 0.6) slice = slice.slice(0, nl);
+      }
+      const u = encode(issueTitle, makeBody(slice, truncated));
+      if (u.length <= maxUrl) { best = slice; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best;
+  };
+
+  // First verify whether even an empty log with truncation note fits; if not, trim env fields.
+  const trimToFit = () => {
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    modsStr = sanitizeOneLine(modsStr, 120);
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    ua = sanitizeOneLine(ua, 80);
+    msgStr = sanitizeOneLine(msgStr, 100);
+    stopStr = '';
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    issueTitle = sanitizeOneLine(issueTitle, 64);
+  };
+  trimToFit();
+
+  const kept = prioText ? fitText(prioText, true) : '';
+  let body = makeBody(kept, logs.length > 0);
+  let url = encode(issueTitle, body);
+  // Final hard safety net if maxUrl was extremely small
+  if (url.length > maxUrl) {
+    body = makeBody('', true);
+    url = encode(issueTitle, body);
+    if (url.length > maxUrl) {
+      let lo = 0, hi = body.length, bestBody = '';
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const cand = body.slice(0, mid);
+        if (encode(issueTitle, cand).length <= maxUrl) { bestBody = cand; lo = mid + 1; } else hi = mid - 1;
+      }
+      body = bestBody;
+      url = encode(issueTitle, body);
+    }
+  }
+  return { url, title: issueTitle, body, truncated: logs.length > 0 };
+}

@@ -20,7 +20,7 @@
 // frames (the drivers), ?autoplay=1 skips the Play button (headless runs),
 // ?persist=0 turns the save store off, ISAAC_*=... goes into the module's ENV.
 const $ = (id) => document.getElementById(id);
-import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState, isRunSaveKey } from './menu_overlay.mjs';
+import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState, isRunSaveKey, buildCrashIssueUrl } from './menu_overlay.mjs';
 import { zipStore, unzip } from './zip.mjs';
 import { createModsMenu, openModDb, listMods, setModEnabled, MODS_DB } from './mods.mjs';
 import { createPackStore, createPackDownloader, createModUpdater } from './mods.mjs';
@@ -541,9 +541,11 @@ function unlockAudio(m, focus = true) {
 }
 
 // ---- the error / ended panel ----------------------------------------------------
+let lastError = null, lastEnabledMods = null;
 function showError(title, text, ended = false) {
   if (errorShown && !ended) return;
   errorShown = true;
+  lastError = { title, text: text || '', ended: !!ended };
   renderProgress();
   overlay.setAttribute('aria-busy', 'false');
   const panel = $('error');
@@ -551,6 +553,7 @@ function showError(title, text, ended = false) {
   $('error-title').textContent = title;
   $('error-text').textContent = text || '';
   $('errlog').textContent = crashExcerpt(window.isaacLog || []).join('\n');
+  if ($('issue-btn')) $('issue-btn').hidden = !!ended;
   panel.hidden = false;
   // a stop with mods on or a corrupt suspended run: both ways out are on the panel
   if (!ended) { offerNoMods(); offerClearRun(); }
@@ -593,9 +596,9 @@ async function turnModsOff() {
 window.isaacTurnModsOff = turnModsOff;
 function offerNoMods() {
   const btn = $('nomods-btn');
-  if (!btn || !btn.hidden) return;
   modsThatAreOn().then((on) => {
-    if (!on.length) return;
+    lastEnabledMods = on;
+    if (!btn || !btn.hidden || !on.length) return;
     btn.textContent = on.length === 1 ? 'Reload without the mod' : `Reload without the ${on.length} mods`;
     btn.hidden = false;
   }, () => {});
@@ -657,10 +660,12 @@ function askAboutLastBoot(on) {
     btn.hidden = false;
     again.textContent = 'Try again';
     $('reload-btn').hidden = true; $('copylog-btn').hidden = true;
+    if ($('issue-btn')) $('issue-btn').hidden = true;
     panel.hidden = false;
     again.addEventListener('click', () => {
       again.textContent = was; btn.hidden = true;
       $('reload-btn').hidden = false; $('copylog-btn').hidden = false;
+      if ($('issue-btn')) $('issue-btn').hidden = false;
       resolve();
     }, { once: true });
   });
@@ -731,6 +736,65 @@ if (!$('clearrun-btn')) {
   const b = document.createElement('button');
   b.id = 'clearrun-btn'; b.type = 'button'; b.hidden = true; b.textContent = 'Clear saved run & reload';
   $('nomods-btn').insertAdjacentElement('afterend', b);
+}
+if (!$('issue-btn') && $('copylog-btn')) {
+  const b = document.createElement('button');
+  b.id = 'issue-btn'; b.type = 'button'; b.textContent = 'Add issue to GitHub';
+  $('copylog-btn').insertAdjacentElement('afterend', b);
+}
+function crashBuildTag() {
+  const parts = [];
+  const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+  if (pdata && pdata.base) parts.push(String(pdata.base));
+  const wasmV = versionOf('boot.wasm');
+  if (wasmV) parts.push(`wasm:${wasmV}`);
+  const cat = params.get('catalogue') || (typeof window !== 'undefined' && window.isaacModCatalogue) || '';
+  const cm = /@([0-9a-f]{7,40})/i.exec(String(cat));
+  if (cm) parts.push(`mods@${cm[1].slice(0, 7)}`);
+  return parts.join(', ');
+}
+function currentCrashIssue() {
+  if (typeof buildCrashIssueUrl !== 'function') return null;
+  const err = lastError || {
+    title: $('error-title') ? $('error-title').textContent : 'Crash',
+    text: $('error-text') ? $('error-text').textContent : '',
+  };
+  let enabledMods = Array.isArray(lastEnabledMods) ? lastEnabledMods : null;
+  if (!enabledMods && window.isaacGuest) {
+    try {
+      const gm = readGameMods(window.isaacGuest);
+      if (gm) enabledMods = gm.filter((x) => x.enabled && x.dir).map((x) => ({ id: x.dir, name: x.dir }));
+    } catch { /* guest not available */ }
+  }
+  const isTouch = coarsePointer || !!(document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('isaac-touch'));
+  const vw = typeof innerWidth === 'number' ? innerWidth : 0;
+  const vh = typeof innerHeight === 'number' ? innerHeight : 0;
+  return buildCrashIssueUrl({
+    errorTitle: err.title,
+    errorText: err.text,
+    logs: Array.isArray(window.isaacLog) ? window.isaacLog : [],
+    pageUrl: location.protocol === 'about:' ? document.baseURI : location.href,
+    build: crashBuildTag(),
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    device: isTouch ? 'mobile' : 'desktop',
+    viewport: vw && vh ? `${vw}x${vh}` : '',
+    deviceMemory: typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined,
+    cores: typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined,
+    gpu: gpuRenderer,
+    frame: window.isaacFrame || 0,
+    mods: enabledMods || [],
+  });
+}
+window.isaacCrashIssueUrl = currentCrashIssue;
+if ($('issue-btn')) {
+  $('issue-btn').addEventListener('click', () => {
+    const built = currentCrashIssue();
+    if (!built) return;
+    if (built.truncated && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText((window.isaacLog || []).join('\n')).catch(() => {});
+    }
+    if (typeof window.open === 'function') window.open(built.url, '_blank', 'noopener,noreferrer');
+  });
 }
 $('nomods-btn').addEventListener('click', async () => {
   $('nomods-btn').disabled = true;
