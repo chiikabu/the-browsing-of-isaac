@@ -362,20 +362,51 @@ export async function archiveEntries(bytes, name) {
 
 // ---- the browser: a catalogue on a CDN ---------------------------------------
 
+// Pinned jsDelivr GitHub URL -> immediate fallback origins when jsDelivr answers
+// a cold 403 or 5xx: GitHub Raw first (CORS *, no 60s cold-403), then Fastly
+// jsDelivr (alternate CDN edge if raw.githubusercontent.com is firewalled).
+// Only matches pinned 40-hex commit SHAs; packs and indexes remain sha256-verified.
+export function jsdelivrFallbacks(url) {
+  const m = /^https:\/\/cdn\.jsdelivr\.net\/gh\/([^/@]+)\/([^/@]+)@([0-9a-f]{40})\/(.+)$/i.exec(String(url || ''));
+  if (!m) return [];
+  const [, owner, repo, sha, rest] = m;
+  return [
+    `https://raw.githubusercontent.com/${owner}/${repo}/${sha}/${rest}`,
+    `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${sha}/${rest}`,
+  ];
+}
+async function fetchWithFallback(url, init, fetchFn) {
+  const get = fetchFn || ((u, i) => fetch(u, i));
+  let firstErr = null;
+  let r = null;
+  try {
+    r = await get(url, init);
+    if (r.ok || (r.status !== 403 && r.status < 500)) return r;
+  } catch (e) { firstErr = e; }
+  for (const alt of jsdelivrFallbacks(url)) {
+    try {
+      const r2 = await get(alt, init);
+      if (r2.ok) return r2;
+    } catch { /* try next origin */ }
+  }
+  if (r) return r;
+  throw firstErr;
+}
+
 // modpack.py writes `catalogue.json` and the parts beside it. Nothing is in the
 // build: the catalogue is fetched when the browser is opened, and a mod's parts
 // only when it is asked for.
 export async function fetchCatalogue(base) {
   if (!base) throw new Error('no catalogue is configured for this build');
   const root = String(base).replace(/\/$/, '');
-  const r = await fetch(`${root}/catalogue.json`, { cache: 'no-cache' });
+  const r = await fetchWithFallback(`${root}/catalogue.json`, { cache: 'no-cache' });
   if (!r.ok) throw new Error(`the catalogue answered ${r.status}`);
   const j = await r.json();
   if (!j || !Array.isArray(j.mods)) throw new Error('that is not a catalogue');
   // A catalogue built before modpack.py kept whole descriptions cut them at 400
   // characters; a descriptions.json beside it, when there is one, has them whole.
   try {
-    const d = await fetch(`${root}/descriptions.json`, { cache: 'no-cache' });
+    const d = await fetchWithFallback(`${root}/descriptions.json`, { cache: 'no-cache' });
     const full = d.ok ? await d.json() : null;
     mergeDescriptions(j, full);
   } catch { /* the short ones stand */ }
@@ -429,7 +460,7 @@ export async function fetchMod(base, entry, onProgress, fetchFn) {
   let got = 0;
   const want = entry.bytes || 0;
   for (let i = 0; i < entry.parts; i++) {
-    const r = await get(`${root}/m/${entry.id}.${i}.bin`);
+    const r = await fetchWithFallback(`${root}/m/${entry.id}.${i}.bin`, undefined, get);
     if (!r.ok) throw Object.assign(new Error(`part ${i + 1} of ${entry.parts} answered ${r.status}`), { status: r.status });
     if (!r.body || !r.body.getReader) {                 // no streams: one lump, one report
       const b = new Uint8Array(await r.arrayBuffer());
@@ -590,30 +621,59 @@ export function createPackStore(opts) {
   const failure = (msg, extra) => Object.assign(new Error(msg), extra);
   async function download(base, name, size, tries, signal, quiet) {
     const n = tries == null ? retries : tries;
+    const url0 = `${base}/${name}`;
+    const alts = jsdelivrFallbacks(url0);
+    const fetchVerified = async (url) => {
+      const r = await fetchFn(url, signal ? { signal } : undefined);
+      if (!r.ok) throw failure(`HTTP ${r.status}`, { status: r.status });
+      const b = await responseBytes(r);
+      if (size != null && b.length !== size) throw failure(`${b.length} bytes where ${size} were expected`, { refused: true });
+      if (!magicOk(name, b) || !(await namedRight(name, b))) { stats.rejected += 1; throw failure('its bytes are not the ones its name stands for', { refused: true }); }
+      stats.fetched += 1; stats.fetchedBytes += b.length;
+      return b;
+    };
     // A 403 is its own count: jsDelivr answers the first request for a file it has not
-    // served with a 403 it then repeats for a minute, and the ordinary retries (13 s in
-    // all) end inside that minute -- the game's read, or an install, failed on a pack
-    // that was there. So a 403 waits `coldWaitMs` and is asked for `coldTries` more
-    // times, past the minute. A caller with no retries of its own (the background
-    // download, which keeps its own clock) gets none here either.
+    // served with a 403 it then repeats for a minute. For pinned jsDelivr URLs we
+    // immediately try GitHub Raw and Fastly jsDelivr before sleeping; only if every
+    // origin fails do we wait and retry (starting shorter than 22 s).
     const coldMax = n > 0 ? coldTries : 0;
+    const coldSchedule = alts.length && o.coldWaitMs == null ? [3000, 10000, 22000] : null;
     let last = null, plain = 0, cold = 0;
     for (;;) {
-      if (last) { stats.retried += 1; await sleep(last.status === 403 ? coldWaitMs : backoff[Math.min(plain - 1, backoff.length - 1)]); }
+      if (last) {
+        stats.retried += 1;
+        const waitMs = last.status === 403
+          ? (coldSchedule ? coldSchedule[Math.min(cold - 1, coldSchedule.length - 1)] : coldWaitMs)
+          : backoff[Math.min(plain - 1, backoff.length - 1)];
+        await sleep(waitMs);
+      }
       try {
-        const r = await fetchFn(`${base}/${name}`, signal ? { signal } : undefined);
-        if (!r.ok) throw failure(`HTTP ${r.status}`, { status: r.status });
-        const b = await responseBytes(r);
-        if (size != null && b.length !== size) throw failure(`${b.length} bytes where ${size} were expected`, { refused: true });
-        if (!magicOk(name, b) || !(await namedRight(name, b))) { stats.rejected += 1; throw failure('its bytes are not the ones its name stands for', { refused: true }); }
-        stats.fetched += 1; stats.fetchedBytes += b.length;
-        return b;
+        try {
+          return await fetchVerified(url0);
+        } catch (e) {
+          if (signal && signal.aborted) throw e;
+          if (!alts.length || (e.status !== 403 && !(e.status >= 500) && (e.status || e.refused))) throw e;
+          let refusedAlt = null;
+          for (const alt of alts) {
+            if (signal && signal.aborted) throw failure(`${name}: called off`, { aborted: true });
+            try { return await fetchVerified(alt); }
+            catch (ae) {
+              if (signal && signal.aborted) throw ae;
+              if (ae.refused) refusedAlt = ae;
+              if (!quiet) log(`[mods] ${name}: fallback failed (${ae.message})`);
+            }
+          }
+          throw (refusedAlt && e.status !== 403) ? refusedAlt : e;
+        }
       } catch (e) {
         last = e;
         // called off (the background download, for a read the game waits on): no retry
         if (signal && signal.aborted) throw failure(`${name}: called off`, { aborted: true });
         const more = e.status === 403 ? (cold += 1) <= coldMax : (plain += 1) <= n;
-        if (!quiet) log(`[mods] ${name}: ${e.message}${more ? (e.status === 403 ? `; trying again in ${Math.round(coldWaitMs / 1000)} s` : '; trying again') : ''}`);
+        const nextWait = e.status === 403
+          ? (coldSchedule ? coldSchedule[Math.min(cold - 1, coldSchedule.length - 1)] : coldWaitMs)
+          : 0;
+        if (!quiet) log(`[mods] ${name}: ${e.message}${more ? (e.status === 403 ? `; trying again in ${Math.round(nextWait / 1000)} s` : '; trying again') : ''}`);
         if (!more) break;
       }
     }
@@ -655,6 +715,12 @@ export function createPackStore(opts) {
   }
   // the bytes of `name`; `keep: false` fetches without keeping
   async function get(base, name, size, how) { return (await getFrom(base, name, size, how)).bytes; }
+  // strictly cache-only read (never fetches from network, never marks urgent)
+  async function getCached(name, size) {
+    const hit = await cached(name);
+    if (hit && (size == null || hit.length === size) && magicOk(name, hit)) { stats.cacheHits += 1; return hit; }
+    return null;
+  }
   // whether `name` is kept, without reading it
   async function has(name) {
     const c = await cache();
@@ -675,7 +741,7 @@ export function createPackStore(opts) {
     if (c) for (const name of names) { try { if (await c.delete(PACK_KEY + name)) n += 1; } catch { /* gone */ } }
     return n;
   }
-  return { get, getFrom, has, names, drop, stats,
+  return { get, getFrom, getCached, has, names, drop, stats,
            urgent: () => urgent,
            // whether a read the game waits on wants `name` from the network now; and
            // who to tell, with the name, when such a read starts
@@ -689,7 +755,7 @@ export function createPackStore(opts) {
 // lane (~165 MB) in RAM so room transitions never stall on Cache API re-reads.
 export function packedBudget(memGb) {
   const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
-  if (m >= 8) return { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 32 << 20 };
+  if (m >= 8) return { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 };
   if (m >= 4 || (!(m > 0) && !smallDevice())) return { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 };
   return { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 };
 }
@@ -742,11 +808,22 @@ export function createPackedMods(opts) {
     if (have) return have;
     if (!loading.has(name)) {
       stats.packLoads += 1;
-      loading.set(name, store.getFrom(mod.base, name, size, bg ? { bg: true } : undefined)
+      loading.set(name, store.getFrom(mod.base, name, size, bg ? { background: true } : undefined)
         .then((r) => { cameFrom.set(name, r.from); putPack(name, r.bytes); trim(); return r.bytes; })
         .finally(() => loading.delete(name)));
     }
     return loading.get(name);
+  }
+  async function packCached(mod, p) {
+    const [name, size] = mod.index.packs[p];
+    if (packs.has(name) || loading.has(name)) return false;
+    if (!store || typeof store.getCached !== 'function') return false;
+    const bytes = await store.getCached(name, size);
+    if (!bytes || packs.has(name)) return false;
+    cameFrom.set(name, 'cache');
+    putPack(name, bytes);
+    trim();
+    return true;
   }
   async function add(id, base, index) {
     const mod = { id, base, index, heads: null, headAt: new Map() };
@@ -872,13 +949,17 @@ export function createPackedMods(opts) {
     }));
     return out;
   }
-  // Pre-load already-cached lazy packs (room .stb, .xml, .anm2 first) from Cache API
-  // into `packs` RAM so room/world transitions never stall on Cache API reads.
-  // Strictly cache-only (never fetches from network) and yields to urgent reads.
+  // Pre-load already-cached lazy room (.stb) packs from Cache API into `packs` RAM
+  // so first room transitions never stall on Cache API reads. Strictly cache-only
+  // (never hits the network, never increments urgent / aborts packDownloader),
+  // yields between packs, and bails immediately if the game has a pending/urgent read.
   async function warm(warmOpts) {
     const wo = warmOpts || {};
-    const budget = wo.maxBytes == null ? Math.min(32 << 20, Math.floor(holdBytes / 3)) : wo.maxBytes;
-    if (!(budget > 0) || !store) return { packs: 0, bytes: 0 };
+    const budget = wo.maxBytes == null ? Math.min(16 << 20, Math.floor(holdBytes / 3)) : wo.maxBytes;
+    const delayMs = wo.delayMs == null ? 80 : wo.delayMs;
+    const stbOnly = wo.stbOnly !== false;
+    if (!(budget > 0) || !store || typeof store.getCached !== 'function') return { packs: 0, bytes: 0 };
+    if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) return { packs: 0, bytes: 0 };
     const kept = typeof store.names === 'function' ? await store.names() : null;
     if (kept && kept.size === 0) return { packs: 0, bytes: 0 };
     const cand = [];
@@ -889,8 +970,8 @@ export function createPackedMods(opts) {
         if (Array.isArray(p)) continue;
         const path = row[0];
         if (/\.stb$/i.test(path)) score[p] += 1000;
-        else if (/\.xml$/i.test(path)) score[p] += 100;
-        else if (/\.anm2$/i.test(path)) score[p] += 10;
+        else if (!stbOnly && /\.xml$/i.test(path)) score[p] += 100;
+        else if (!stbOnly && /\.anm2$/i.test(path)) score[p] += 10;
       }
       mod.index.packs.forEach(([name, size, lane], pi) => {
         if (lane === 'lazy' && score[pi] > 0 && !packs.has(name) && !loading.has(name) && (!kept || kept.has(name))) {
@@ -903,18 +984,13 @@ export function createPackedMods(opts) {
     for (const c of cand) {
       if (bytes + c.size > budget || packBytes + c.size > holdBytes) continue;
       if (packs.has(c.name) || loading.has(c.name)) continue;
-      if (typeof store.urgent === 'function' && store.urgent() > 0) {
-        await new Promise((r) => setTimeout(r, 50));
-        if (typeof store.urgent === 'function' && store.urgent() > 0) continue;
-      }
-      if (!kept && typeof store.has === 'function') {
-        let ok = false;
-        try { ok = await store.has(c.name); } catch { ok = false; }
-        if (!ok) continue;
+      if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) break;
+      if (loaded > 0 && delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) break;
       }
       try {
-        await pack(c.mod, c.pi, true);
-        loaded += 1; bytes += c.size;
+        if (await packCached(c.mod, c.pi)) { loaded += 1; bytes += c.size; }
       } catch { /* best effort */ }
     }
     return { packs: loaded, bytes };
@@ -1340,7 +1416,7 @@ export const pinnedBase = (base) => /@[0-9a-f]{40}(\/|$)/i.test(String(base || '
 export async function fetchCatalogueList(base, fetchFn) {
   const root = String(base).replace(/\/$/, '');
   const get = fetchFn || ((url, init) => fetch(url, init));
-  const r = await get(`${root}/catalogue.json`, { cache: pinnedBase(base) ? 'default' : 'no-cache' });
+  const r = await fetchWithFallback(`${root}/catalogue.json`, { cache: pinnedBase(base) ? 'default' : 'no-cache' }, get);
   if (!r.ok) throw Object.assign(new Error(`the catalogue answered ${r.status}`), { status: r.status });
   const j = await r.json();
   if (!j || !Array.isArray(j.mods)) throw new Error('that is not a catalogue');

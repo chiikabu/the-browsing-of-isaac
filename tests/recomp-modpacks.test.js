@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createPackStore, createPackedMods, packedBudget, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
          seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET,
-         createPackDownloader, packedWords } from '../scripts/recomp/web/mods.mjs';
+         createPackDownloader, packedWords, jsdelivrFallbacks, fetchMod, fetchCatalogueList } from '../scripts/recomp/web/mods.mjs';
 import { deflateRawSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -840,7 +840,151 @@ test('Release 30 packedMods: unpin keeps decoded, WAVs bypass decoded LRU via 1-
   assert.equal(fetched.length, fetchedBeforeWarm, 'reading warmed .stb pack hits RAM with zero network fetches');
 
   // 5. packedBudget scales by deviceMemory
-  assert.deepEqual(packedBudget(8), { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 32 << 20 });
+  assert.deepEqual(packedBudget(8), { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 });
   assert.deepEqual(packedBudget(4), { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 });
   assert.deepEqual(packedBudget(2), { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 });
+});
+
+test('Release 30b: jsDelivr 403 instant fallback (raw.githubusercontent -> fastly), SHA-256 rejection of corrupt fallbacks, and strictly cache-only warm()', async () => {
+  const sha = '82d5e26157bc65e0953917098c2a95ff707680cb';
+  const jsdBase = `https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods/pk`;
+  const rawBase = `https://raw.githubusercontent.com/chiikabu/boi-portable/${sha}/mods/pk`;
+  const fastBase = `https://fastly.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods/pk`;
+
+  // 1. jsdelivrFallbacks only matches pinned 40-hex commit SHAs
+  assert.deepEqual(jsdelivrFallbacks(`${jsdBase}/abc.bin`), [`${rawBase}/abc.bin`, `${fastBase}/abc.bin`]);
+  assert.deepEqual(jsdelivrFallbacks('https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@main/mods/pk/abc.bin'), []);
+  assert.deepEqual(jsdelivrFallbacks('https://cdn.example/pk/abc.bin'), []);
+
+  const hdr = Buffer.from([0x49, 0x4d, 0x50, 0x4b, 1, 0, 0, 0]);
+  const payload = deflateRawSync(Buffer.from('STB_ROOM_3786_RESPITE_'.repeat(120)));
+  const goodPack = new Uint8Array(Buffer.concat([hdr, payload]));
+  const corruptPack = new Uint8Array(goodPack);
+  corruptPack[corruptPack.length - 1] ^= 0xff;
+  const packName = `${createHash('sha256').update(goodPack).digest('hex').slice(0, 20)}.bin`;
+
+  // 2. jsDelivr 403 -> instant raw.githubusercontent.com 200 with 0 ms sleep
+  {
+    const asked = [], sleeps = [];
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        asked.push(url);
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.deepEqual(asked, [`${jsdBase}/${packName}`, `${rawBase}/${packName}`]);
+    assert.equal(sleeps.length, 0, 'zero sleep when raw.githubusercontent.com answers immediately');
+  }
+
+  // 3. jsDelivr 403 + blocked raw.githubusercontent.com -> instant fastly.jsdelivr.net 200 with 0 ms sleep
+  {
+    const asked = [], sleeps = [];
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        asked.push(url);
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) throw new TypeError('Failed to fetch (firewalled)');
+        if (url.startsWith(fastBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.deepEqual(asked, [`${jsdBase}/${packName}`, `${rawBase}/${packName}`, `${fastBase}/${packName}`]);
+    assert.equal(sleeps.length, 0, 'zero sleep when fastly fallback answers');
+  }
+
+  // 4a. Corrupted fallback on raw is rejected by namedRight() and falls through to valid fastly
+  {
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async () => {},
+      fetch: async (url) => {
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) return new Response(corruptPack, { status: 200 });
+        if (url.startsWith(fastBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.equal(store.stats.rejected, 1, 'corrupted raw fallback rejected by SHA-256 check');
+  }
+
+  // 4b. All fallbacks corrupted -> rejected cleanly, never accepted or cached, progressive retry backoff (<22s first retry)
+  {
+    const sleeps = [];
+    const caches = cacheApi();
+    const store = createPackStore({
+      caches,
+      retries: 2,
+      coldTries: 2,
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        return new Response(corruptPack, { status: 200 });
+      },
+    });
+    await assert.rejects(store.getFrom(jsdBase, packName, goodPack.length));
+    assert.ok(store.stats.rejected >= 2, 'corrupted fallback bytes always refused');
+    assert.equal(await store.has(packName), false, 'corrupted bytes never cached');
+    assert.deepEqual(sleeps, [3000, 10000], 'progressive shorter backoff instead of 22s x 3');
+  }
+
+  // 5. fetchMod and fetchCatalogueList also fall back on pinned jsDelivr 403
+  {
+    const modBase = `https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods`;
+    const cat = await fetchCatalogueList(modBase, async (url) => {
+      if (url.includes('cdn.jsdelivr.net')) return new Response('cold', { status: 403 });
+      return new Response(JSON.stringify({ mods: [{ id: 'repentogon' }] }), { status: 200 });
+    });
+    assert.equal(cat.mods[0].id, 'repentogon');
+    const modBytes = await fetchMod(modBase, { id: 'repentogon', parts: 1, bytes: 4 }, null, async (url) => {
+      if (url.includes('cdn.jsdelivr.net')) return new Response('cold', { status: 403 });
+      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+    });
+    assert.deepEqual([...modBytes], [1, 2, 3, 4]);
+  }
+
+  // 6. warm() is strictly cache-only (eviction race never triggers network fetch or onWanted/urgent)
+  {
+    const netAsked = [];
+    let wantedCount = 0;
+    const caches = cacheApi();
+    const store = createPackStore({
+      caches,
+      fetch: async (url) => { netAsked.push(url); return new Response(goodPack, { status: 200 }); },
+      ...quick,
+    });
+    store.onWanted(() => { wantedCount += 1; });
+    const ix = {
+      v: 1,
+      packs: [[packName, goodPack.length, 'lazy']],
+      f: [['resources/rooms/01.basement.stb', Buffer.from('STB_ROOM_3786_RESPITE_'.repeat(120)).length, 0, 8, payload.length, 1, '', 0]],
+    };
+    const pm = createPackedMods({ store, holdBytes: 1 << 20, fileBytes: 1 << 20 });
+    await pm.add('ff', jsdBase, parseIndex(JSON.stringify(ix)));
+    // Fake store.names() returning packName even though cache does NOT have it (eviction race!)
+    const origNames = store.names;
+    store.names = async () => new Set([packName]);
+    const r = await pm.warm({ maxBytes: 1 << 20, delayMs: 0 });
+    store.names = origNames;
+    assert.equal(r.packs, 0, 'evicted pack is skipped cleanly');
+    assert.equal(netAsked.length, 0, 'warm() NEVER hits the network even on cache eviction race');
+    assert.equal(wantedCount, 0, 'warm() NEVER triggers onWanted / aborts packDownloader');
+    assert.equal(store.urgent(), 0);
+  }
+
+  // 7. boot_web.mjs catches throws inside put(b) and does not run a second warm() at frame 600
+  const b = src('boot_web.mjs');
+  assert.ok(b.includes('return got.then(put).catch((e) => failRead(src, off, len, e.message));'), 'put(b) throws are caught cleanly');
+  assert.equal((b.match(/packedMods\.warm\(/g) || []).length, 1, 'warm() runs at most once (not again at frame 600 during gameplay)');
 });

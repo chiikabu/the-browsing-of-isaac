@@ -796,7 +796,7 @@ cfg.isaacLazyPread = (src, dst, off, len) => {
     const put = (b) => { m.HEAPU8.set(b, dst); return b.length; };
     try {
       const got = packedMods.pread(src, off, len);
-      if (got && typeof got.then === 'function') return got.then(put, (e) => failRead(src, off, len, e.message));
+      if (got && typeof got.then === 'function') return got.then(put).catch((e) => failRead(src, off, len, e.message));
       return put(got);
     } catch (e) { return failRead(src, off, len, e.message); }
   }
@@ -867,10 +867,7 @@ cfg.isaacWantsFrame = (n) => {
   // 128 MB budget -- ~80 MB of the renderer's working set) and keeps 8 MB of
   // read-ahead for play; the trail's leftovers go with them
   if (n === READER_CLEAR_FRAME) revokeReaderUrl();
-  if (n === READER_CLEAR_FRAME && packedMods) {
-    packedMods.unpin();   // round 107 / R30: unpin eager packs without wiping hot decoded files
-    if (packWarmBytes > 0) packedMods.warm({ maxBytes: packWarmBytes }).catch(() => {});
-  }
+  if (n === READER_CLEAR_FRAME && packedMods) packedMods.unpin();   // round 107 / R30: unpin eager packs without wiping hot decoded files
   // round 108: the boot's own reads are done: the rest of the packed mods comes in two at a time
   if (n === READER_CLEAR_FRAME && packedMods && packDownloader) packDownloader.pace(0);
   if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
