@@ -685,11 +685,20 @@ export function createPackStore(opts) {
            onKept: (f) => { keptBy.add(f); return () => keptBy.delete(f); } };
 }
 
+// Memory budgets for packed mods: desktop browsers hold Fiend Folio's full lazy
+// lane (~165 MB) in RAM so room transitions never stall on Cache API re-reads.
+export function packedBudget(memGb) {
+  const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
+  if (m >= 8) return { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 32 << 20 };
+  if (m >= 4 || (!(m > 0) && !smallDevice())) return { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 };
+  return { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 };
+}
+
 // The packed mods of one boot: which engine paths are theirs, and the bytes of a
 // read. `pread` answers a Uint8Array when it can at once (a WAV header out of the
 // header blob, a file decoded already, a raw file in a pack held) and a Promise
-// of one otherwise. The eager lane is held until release(); then the packs a
-// read needs are held up to `holdBytes`, and decoded files up to `fileBytes`.
+// of one otherwise. The eager lane is held until unpin()/release(); then the packs
+// a read needs are held up to `holdBytes`, and decoded files up to `fileBytes`.
 export function createPackedMods(opts) {
   const o = opts || {};
   const store = o.store;
@@ -699,7 +708,12 @@ export function createPackedMods(opts) {
   const clock = o.now || (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
   const files = new Map();                 // engine path -> { mod, row, i }
   const mods = new Map();                  // id -> { id, base, index, heads, headAt }
-  const packs = new Map(), pinned = new Set(), decoded = new Map(), loading = new Map(), cameFrom = new Map();
+  const packs = new Map(), pinned = new Set(), decoded = new Map(), loading = new Map(), decoding = new Map(), cameFrom = new Map();
+  // Streamed-once audio (.wav): decoded once and copied into OpenAL/WebAudio, so
+  // keeping multi-MB WAVs in `decoded` only evicts hot .anm2/.xml/.stb/.png files.
+  // A 1-slot buffer serves sequential chunked preads synchronously and clears at EOF.
+  const isStreamOnce = (e) => /\.wav$/i.test(e.row[0]);
+  let lastStream = null;
   // A read the game waited on: how many, for how long in all (ms), the longest, how
   // many over 50 ms; and the same by what it waited for -- a pack off the network
   // ('net'), a pack out of the Cache API ('cache'), or only the decoding of a file
@@ -722,13 +736,14 @@ export function createPackedMods(opts) {
     for (const [k] of packs) { if (packBytes <= holdBytes) break; if (pinned.has(k)) continue; delPack(k); }
     for (const [k] of decoded) { if (decodedBytes <= fileBytes) break; delDecoded(k); }
   }
-  function pack(mod, p) {
+  function pack(mod, p, bg = false) {
     const [name, size] = mod.index.packs[p];
     const have = lru(packs, name);
     if (have) return have;
     if (!loading.has(name)) {
       stats.packLoads += 1;
-      loading.set(name, store.getFrom(mod.base, name, size).then((r) => { cameFrom.set(name, r.from); putPack(name, r.bytes); trim(); return r.bytes; })
+      loading.set(name, store.getFrom(mod.base, name, size, bg ? { bg: true } : undefined)
+        .then((r) => { cameFrom.set(name, r.from); putPack(name, r.bytes); trim(); return r.bytes; })
         .finally(() => loading.delete(name)));
     }
     return loading.get(name);
@@ -751,13 +766,16 @@ export function createPackedMods(opts) {
   }
   function remove(id) {
     for (const [k, e] of files) if (e.mod.id === id) files.delete(k);
+    if (lastStream && lastStream.k.startsWith(`${id}#`)) lastStream = null;
     mods.delete(id);
   }
   // the engine paths and sizes of one mod, for registration
   function* paths(id) { for (const [k, e] of files) if (e.mod.id === id) yield [k, e.row[1]]; }
   const key = (e) => `${e.mod.id}#${e.i}`;
   function bodyNow(e) {
-    const d = lru(decoded, key(e));
+    const k = key(e);
+    if (lastStream && lastStream.k === k) return lastStream.bytes;
+    const d = lru(decoded, k);
     if (d) return d;
     const [, , p, off, ln, codec] = e.row;
     if (codec === 0 && !Array.isArray(p)) {
@@ -770,20 +788,37 @@ export function createPackedMods(opts) {
   async function body(e, why, cache = true) {
     const now = bodyNow(e);
     if (now) return now;
-    const [path, size, p, off, ln, codec] = e.row;
-    const names = (Array.isArray(p) ? p : [p]).map((pi) => e.mod.index.packs[pi][0]);
-    const away = names.filter((n) => !packs.has(n));
-    let stored;
-    if (Array.isArray(p)) {
-      const parts = await Promise.all(p.map((pi) => pack(e.mod, pi)));
-      stored = new Uint8Array(ln.reduce((a, b) => a + b, 0));
-      let at = 0;
-      parts.forEach((b, k) => { stored.set(b.subarray(8, 8 + ln[k]), at); at += ln[k]; });
-    } else stored = (await pack(e.mod, p)).subarray(off, off + ln);
-    if (why && away.length) why.from = away.some((n) => cameFrom.get(n) === 'net') ? 'net' : 'cache';
-    const out = codec === 1 ? await inflateRawBytes(stored) : stored;
-    if (out.length !== size) throw new Error(`${path}: ${out.length} bytes out of its pack, ${size} in the index`);
-    if (cache && (codec === 1 || Array.isArray(p))) { putDecoded(key(e), out); trim(); }
+    const k = key(e);
+    const inflight = decoding.get(k);
+    if (inflight) {
+      const out = await inflight.promise;
+      if (why && inflight.from) why.from = inflight.from;
+      return out;
+    }
+    const slot = { from: 'decode', promise: null };
+    slot.promise = (async () => {
+      const [path, size, p, off, ln, codec] = e.row;
+      const names = (Array.isArray(p) ? p : [p]).map((pi) => e.mod.index.packs[pi][0]);
+      const away = names.filter((n) => !packs.has(n));
+      let stored;
+      if (Array.isArray(p)) {
+        const parts = await Promise.all(p.map((pi) => pack(e.mod, pi)));
+        stored = new Uint8Array(ln.reduce((a, b) => a + b, 0));
+        let at = 0;
+        parts.forEach((b, k2) => { stored.set(b.subarray(8, 8 + ln[k2]), at); at += ln[k2]; });
+      } else stored = (await pack(e.mod, p)).subarray(off, off + ln);
+      if (away.length) slot.from = away.some((n) => cameFrom.get(n) === 'net') ? 'net' : 'cache';
+      const out = codec === 1 ? await inflateRawBytes(stored) : stored;
+      if (out.length !== size) throw new Error(`${path}: ${out.length} bytes out of its pack, ${size} in the index`);
+      if (cache && (codec === 1 || Array.isArray(p))) {
+        if (isStreamOnce(e)) lastStream = { k, bytes: out };
+        else { putDecoded(k, out); trim(); }
+      }
+      return out;
+    })().finally(() => { if (decoding.get(k) === slot) decoding.delete(k); });
+    decoding.set(k, slot);
+    const out = await slot.promise;
+    if (why && slot.from) why.from = slot.from;
     return out;
   }
   function pread(src, off, len) {
@@ -797,13 +832,24 @@ export function createPackedMods(opts) {
       const h = e.mod.headAt.get(e.i);
       return e.mod.heads.subarray(h + off, h + end);
     }
+    const k = key(e);
+    const dropStream = () => { if (end >= size && lastStream && lastStream.k === k && !decoding.has(k)) lastStream = null; };
     const now = bodyNow(e);
-    if (now) { stats.held += 1; stats.bytes += end - off; return now.subarray(off, end); }
+    if (now) {
+      stats.held += 1; stats.bytes += end - off;
+      const slice = now.subarray(off, end);
+      dropStream();
+      return slice;
+    }
     stats.waited += 1; stats.pending += 1;
     onWait(stats.pending, src);
     const t0 = clock(), why = { from: 'decode' };
-    return body(e, why).then((b) => { stats.bytes += end - off; waitedFor(why.from, clock() - t0); return b.subarray(off, end); },
-      (err) => { stats.failed += 1; throw err; })
+    return body(e, why).then((b) => {
+      stats.bytes += end - off; waitedFor(why.from, clock() - t0);
+      const slice = b.subarray(off, end);
+      dropStream();
+      return slice;
+    }, (err) => { stats.failed += 1; throw err; })
       .finally(() => { stats.pending -= 1; onWait(stats.pending, src); });
   }
   // a whole file, only if it is at hand (the engine's whole-file read cannot wait)
@@ -826,8 +872,56 @@ export function createPackedMods(opts) {
     }));
     return out;
   }
-  function release() { pinned.clear(); decoded.clear(); decodedBytes = 0; trim(); }
-  return { add, remove, paths, pread, readNow, lua, release, owns: (src) => files.has(src), stats,
+  // Pre-load already-cached lazy packs (room .stb, .xml, .anm2 first) from Cache API
+  // into `packs` RAM so room/world transitions never stall on Cache API reads.
+  // Strictly cache-only (never fetches from network) and yields to urgent reads.
+  async function warm(warmOpts) {
+    const wo = warmOpts || {};
+    const budget = wo.maxBytes == null ? Math.min(32 << 20, Math.floor(holdBytes / 3)) : wo.maxBytes;
+    if (!(budget > 0) || !store) return { packs: 0, bytes: 0 };
+    const kept = typeof store.names === 'function' ? await store.names() : null;
+    if (kept && kept.size === 0) return { packs: 0, bytes: 0 };
+    const cand = [];
+    for (const mod of mods.values()) {
+      const score = new Int32Array(mod.index.packs.length);
+      for (const row of mod.index.f) {
+        const p = row[2];
+        if (Array.isArray(p)) continue;
+        const path = row[0];
+        if (/\.stb$/i.test(path)) score[p] += 1000;
+        else if (/\.xml$/i.test(path)) score[p] += 100;
+        else if (/\.anm2$/i.test(path)) score[p] += 10;
+      }
+      mod.index.packs.forEach(([name, size, lane], pi) => {
+        if (lane === 'lazy' && score[pi] > 0 && !packs.has(name) && !loading.has(name) && (!kept || kept.has(name))) {
+          cand.push({ mod, pi, name, size, score: score[pi] });
+        }
+      });
+    }
+    cand.sort((a, b) => b.score - a.score || a.size - b.size);
+    let loaded = 0, bytes = 0;
+    for (const c of cand) {
+      if (bytes + c.size > budget || packBytes + c.size > holdBytes) continue;
+      if (packs.has(c.name) || loading.has(c.name)) continue;
+      if (typeof store.urgent === 'function' && store.urgent() > 0) {
+        await new Promise((r) => setTimeout(r, 50));
+        if (typeof store.urgent === 'function' && store.urgent() > 0) continue;
+      }
+      if (!kept && typeof store.has === 'function') {
+        let ok = false;
+        try { ok = await store.has(c.name); } catch { ok = false; }
+        if (!ok) continue;
+      }
+      try {
+        await pack(c.mod, c.pi, true);
+        loaded += 1; bytes += c.size;
+      } catch { /* best effort */ }
+    }
+    return { packs: loaded, bytes };
+  }
+  function unpin() { pinned.clear(); trim(); }
+  function release() { pinned.clear(); decoded.clear(); decodedBytes = 0; lastStream = null; trim(); }
+  return { add, remove, paths, pread, readNow, lua, warm, unpin, release, owns: (src) => files.has(src), stats,
            held: () => ({ packs: packs.size, packBytes, files: decoded.size, fileBytes: decodedBytes }) };
 }
 

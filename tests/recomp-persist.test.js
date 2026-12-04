@@ -21,7 +21,8 @@ test('the FS shim persists on fclose of a written file and unlinks on delete, th
   assert.ok(c.includes('if (g_file_w[fi]) fs_persist(fs_file_entry(fi));'), 'fclose hands the written entry to the store');
   assert.ok(c.includes('Module.isaacPersist(k, s, data, len)'), 'the browser/node callback carries key, seed path, bytes');
   assert.ok(c.includes('Module.isaacUnlink(k, s)'), 'and deletes are announced');
-  assert.equal((c.match(/fs_unpersist\(e\);/g) || []).length, 2, 'remove() and DeleteFileA both announce');
+  assert.equal((c.match(/fs_unpersist\(e\);/g) || []).length, 3, 'remove(), DeleteFileA, and MoveFileExA all announce');
+  assert.ok(c.includes('c:/isaac/'), 'isaac_fs_plain_path_arg canonicalises //data paths for direct-disk HasModData/RemoveModData');
   assert.ok(c.includes('if (!e || e->is_dir || e->windowed) return;'), 'directories and windowed archives never persist');
   assert.ok(c.includes('void isaac_fs_set_persist_hooks(isaac_fs_persist_fn p, isaac_fs_unlink_fn u)'), 'the selftest hooks');
 });

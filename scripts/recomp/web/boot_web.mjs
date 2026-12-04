@@ -9,7 +9,7 @@
 // read back from the WebGL framebuffer), isaacDone ({mainRc, bootRc, ...}).
 import Module from './boot.mjs';
 import { openModDb, seedMods, putModState, setModEnabled, underMods, isImportMark, disableTarget,
-         listMods, isPacked, createPackStore, createPackedMods, packedIndex, createPackDownloader, createModScan } from './mods.mjs';
+         listMods, isPacked, createPackStore, createPackedMods, packedBudget, packedIndex, createPackDownloader, createModScan } from './mods.mjs';
 import { createPads, createPadGate, rumble } from './gamepad.mjs';
 
 const logEl = document.getElementById('log');
@@ -25,10 +25,16 @@ window.isaacFrames = [];
 window.isaacDone = null;
 window.isaacFrame = 0;     // the host's frame counter, live (round 25: a driver paces key events on it)
 const KEEP_FRAMES = 6;
+const LOG_KEEP_HEAD = 400, LOG_KEEP_TAIL = 3600, LOG_MAX = 5000;
 function log(line) {
-  window.isaacLog.push(String(line));
-  if (hooks.onLog) hooks.onLog(String(line));
-  if (window.isaacLog.length % 50 === 0 || /RESULT|TRAP|frame\]/.test(line)) {
+  const s = String(line);
+  window.isaacLog.push(s);
+  if (window.isaacLog.length > LOG_MAX) {
+    window.isaacLog.splice(LOG_KEEP_HEAD, window.isaacLog.length - LOG_KEEP_HEAD - LOG_KEEP_TAIL,
+      '[isaac] ... older log lines trimmed ...');
+  }
+  if (hooks.onLog) hooks.onLog(s);
+  if (window.isaacLog.length % 50 === 0 || /RESULT|TRAP|frame\]/.test(s)) {
     logEl.textContent = window.isaacLog.slice(-12).join('\n');
   }
 }
@@ -372,7 +378,7 @@ function keepDecoded(key, w) {
 function decodedHit(key, need) {
   if (!key) return Promise.resolve(null);
   return decodedReady.then((on) => !on ? null : caches.open(decodedCache.name).then((c) =>
-    c.match(key).then((r) => (r ? r.arrayBuffer() : null)).then((b) => {
+    c.match(key).then((r) => (r ? bodyBuffer(r) : null)).then((b) => {
       if (!b) return null;
       if (b.byteLength >= need) return b;
       c.delete(key).catch(() => {});
@@ -620,7 +626,8 @@ onmessage = (e) => {
   pump();
 };
 `;
-let reader = null, wantId = 0;
+let reader = null, readerBlobUrl = null, wantId = 0, packWarmBytes = 0;
+const revokeReaderUrl = () => { if (readerBlobUrl) { try { URL.revokeObjectURL(readerBlobUrl); } catch { /* gone */ } readerBlobUrl = null; } };
 // Round 59: the trail's prefetch starts at the first presented frame, not at
 // load. On a capped link (200 Mbit/s, the A/B) it competed with the boot's own
 // downloads and pushed the first frame from 6.5 s to 12-13 s; the windows it
@@ -665,7 +672,10 @@ function startReader() {
   let w;
   // the page's recipe decoder (recipe.js, defined by the portable page) goes along, as text
   const recipeSrc = typeof window.isaacRecipeDecode === 'function' ? '\n' + String(window.isaacRecipeDecode) + '\n' : '';
-  try { w = new Worker(URL.createObjectURL(new Blob([READER_WORKER + recipeSrc], { type: 'text/javascript' }))); } catch (e) { return; }
+  try {
+    readerBlobUrl = URL.createObjectURL(new Blob([READER_WORKER + recipeSrc], { type: 'text/javascript' }));
+    w = new Worker(readerBlobUrl);
+  } catch (e) { revokeReaderUrl(); return; }
   // round 77: a chunked build's payload is scrambled, and a window is a range the
   // Worker fetches, so the Worker is where it has to be put back
   if (hooks.chunkKey) w.postMessage({ xorKey: hooks.chunkKey });
@@ -695,6 +705,7 @@ function startReader() {
   w.onerror = (e) => {
     // the Worker is gone: the read that waits, and every read after it, goes the synchronous way
     reader = null;
+    revokeReaderUrl();
     log(`  reader Worker failed (${(e && e.message) || e}); synchronous reads from here`);
     for (const [id, p] of pendingReads) {
       pendingReads.delete(id);
@@ -777,7 +788,7 @@ function armRunTrail() {
 let runPrefetched = 0;
 window.isaacRunTrail = () => ({ recording: runRecording, recorded: runRecorded, read: runTrail.length, armed: runArmed, prefetched: runPrefetched, stored: storedRunTrail().length });
 startReader();
-window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
 cfg.isaacLazyPread = (src, dst, off, len) => {
   // round 107: a packed mod's file -- the header blob or a pack at hand answers
   // now, anything else suspends the read until its pack is here
@@ -850,11 +861,16 @@ cfg.isaacWantsFrame = (n) => {
   window.isaacFrame = n;
   if (n >= 300 && !trailWritten) writeTrail();            // round 55: the boot's windows, kept for the next visit
   if (!trailArmed) { trailArmed = true; if (trailJobs) armTrail(trailJobs); }   // round 59: the prefetch starts here
+  if (n === 60 && packedMods && packWarmBytes > 0) packedMods.warm({ maxBytes: packWarmBytes }).catch(() => {});
   // round 60: the boot is over by frame 600 (the title up, its resources read): the
   // Worker drops the windows it fetched ahead and never handed over (up to the
   // 128 MB budget -- ~80 MB of the renderer's working set) and keeps 8 MB of
   // read-ahead for play; the trail's leftovers go with them
-  if (n === READER_CLEAR_FRAME && packedMods) packedMods.release();   // round 107: the eager lane has done its work
+  if (n === READER_CLEAR_FRAME) revokeReaderUrl();
+  if (n === READER_CLEAR_FRAME && packedMods) {
+    packedMods.unpin();   // round 107 / R30: unpin eager packs without wiping hot decoded files
+    if (packWarmBytes > 0) packedMods.warm({ maxBytes: packWarmBytes }).catch(() => {});
+  }
   // round 108: the boot's own reads are done: the rest of the packed mods comes in two at a time
   if (n === READER_CLEAR_FRAME && packedMods && packDownloader) packDownloader.pace(0);
   if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
@@ -869,7 +885,10 @@ cfg.isaacWantsFrame = (n) => {
   if (runRecording && n % 30 === 0) {
     try {
       const G = window.isaacGuest, game = G && G.u32(0x00c71678);
-      if (game && G.u32(game + 0x264f8) > RUN_TRAIL_UNTIL) { runRecording = false; runRecorded = true; saveRunTrail(); }
+      if (game && G.u32(game + 0x264f8) > RUN_TRAIL_UNTIL) {
+        runRecording = false; runRecorded = true; saveRunTrail();
+        if (reader) reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET });
+      }
     } catch (e) { /* the guest is not up: keep recording */ }
   }
   const want = interactive ? (keepEvery ? n % keepEvery === 0 : false)
@@ -1368,8 +1387,12 @@ try {
     packDownloader = hooks.packDownloader !== undefined ? hooks.packDownloader
       : params.get('packbg') === '0' ? null : createPackDownloader({ store: packStore, log });
     let waitTimer = null;
+    const pb = packedBudget();
+    packWarmBytes = pb.warmBytes;
     packedMods = createPackedMods({
       store: packStore,
+      holdBytes: pb.holdBytes,
+      fileBytes: pb.fileBytes,
       // a read the game is waiting on for more than a moment is shown (play.mjs)
       onWait: (pending) => {
         if (!hooks.onModPackWait) return;

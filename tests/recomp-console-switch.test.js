@@ -66,7 +66,10 @@ test('the page: no accept list on the picker, and a file that is not a save is r
   assert.ok(input, 'the picker is there');
   assert.ok(!/accept=/.test(input[0]), 'no accept list: an iPhone greys out a .dat under one (issue 17)');
   assert.ok(page.includes('const kind = saveFileKind(buf);') && page.includes("if (!kind) throw new Error('NOT A SAVE FILE');"), 'told by its bytes, and refused when it is not one');
-  assert.ok(page.indexOf("if (!kind) throw new Error('NOT A SAVE FILE');") < page.indexOf('await writeSaves(db, items, false);\n  setTimeout(() => location.reload(), 1500);'), 'before anything is written');
+  const notSaveAt = page.indexOf("if (!kind) throw new Error('NOT A SAVE FILE');");
+  const writeAt = page.indexOf('await writeSaves(db, items, false);', notSaveAt);
+  const reloadAt = page.indexOf('setTimeout(() => location.reload(), 1500);', writeAt);
+  assert.ok(notSaveAt > 0 && writeAt > notSaveAt && reloadAt > writeAt, 'refused before anything is written and reloaded');
 });
 
 test('the page: the console is off until asked for, and its switch is the game\'s own byte', () => {

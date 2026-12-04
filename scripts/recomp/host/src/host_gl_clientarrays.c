@@ -184,25 +184,6 @@ static int quad_mode(void) {
     if (g_quad_mode < 0) { const char *e = getenv("ISAAC_GL_QUAD_IBO"); g_quad_mode = (e && *e == '0') ? 0 : 1; }
     return g_quad_mode;
 }
-static uint32_t idx_at(const uint8_t *src, uint32_t type, uint32_t i) {
-    if (type == GL_UNSIGNED_SHORT) { uint16_t v; memcpy(&v, src + i * 2u, 2); return v; }
-    { uint32_t v; memcpy(&v, src + i * 4u, 4); return v; }
-}
-/* the block is the canonical pattern's prefix (the pattern is learnt from the first block whose six offsets are all below 4) */
-static int is_quad_block(const uint8_t *src, int count, uint32_t type) {
-    int q, i;
-    if (count < 6 || (count % 6) != 0 || (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)) return 0;
-    if (!g_quad_pat_set) {
-        uint32_t p[6];
-        for (i = 0; i < 6; ++i) { p[i] = idx_at(src, type, (uint32_t)i); if (p[i] > 3u) return 0; }
-        memcpy(g_quad_pat, p, sizeof p);
-        g_quad_pat_set = 1;
-    }
-    for (q = 0; q < count / 6; ++q)
-        for (i = 0; i < 6; ++i)
-            if (idx_at(src, type, (uint32_t)(q * 6 + i)) != g_quad_pat[i] + 4u * (uint32_t)q) return 0;
-    return 1;
-}
 /* the static buffer for `type` holds at least `quads` quads (grown by doubling, bound on return) */
 static int quad_ibo_ready(uint32_t type, uint32_t quads) {
     int k = type == GL_UNSIGNED_INT ? 1 : 0;
@@ -282,6 +263,154 @@ typedef struct { int valid; uint32_t gen, base, mask; GLsizei stride; uint32_t r
 static gl_seg g_seg;
 static uint32_t g_skip_bind, g_skip_ptr, g_sent_ptr, g_sent_enable, g_seg_draws, g_seg_moves;
 
+#ifdef ISAAC_WEB
+/* Release 30 Wave 2: deferred vertex batch upload + same-state quad coalescing.
+ * Consecutive quad draws on the active still-pointer layout stage their
+ * vertices into one 256 KB host buffer and record lightweight state transitions
+ * (bindTexture, useProgram, blend, uniforms) into a 512-entry command queue.
+ * On flush, all staged vertices go up in ONE glBufferSubData call, and
+ * adjacent GL_TRIANGLES quad draws with no intervening non-redundant state
+ * change merge into ONE glDrawElements call. ISAAC_GL_BATCH=0 disables it. */
+#define GL_BATCH_VBYTES (256u << 10)
+#define GL_BATCH_CMDS   512u
+enum {
+    GLB_DRAW_QUAD = 1,
+    GLB_ACTIVE_TEX,
+    GLB_BIND_TEX,
+    GLB_USE_PROG,
+    GLB_BLEND_EQ,
+    GLB_BLEND_FUNC,
+    GLB_UNI_1I,
+    GLB_UNI_FV,
+    GLB_UNI_MAT4,
+    GLB_CAP
+};
+typedef struct {
+    uint8_t  op, n, extra;
+    uint32_t u0, u1, u2, u3;
+    uint32_t f[16];
+} gl_batch_cmd;
+static uint8_t      g_batch_vbuf[GL_BATCH_VBYTES];
+static gl_batch_cmd g_batch_cmds[GL_BATCH_CMDS];
+static uint32_t     g_batch_n, g_batch_vring_base, g_batch_vused, g_batch_vring_gen;
+static uint32_t     g_batch_flushes, g_batch_queued, g_batch_merged, g_batch_subdatas_saved;
+static int          g_batch_mode = -1;
+static int batch_mode(void) {
+    if (g_batch_mode < 0) {
+        const char *e = getenv("ISAAC_GL_BATCH");
+        g_batch_mode = (e && *e == '0') ? 0 : 1;
+    }
+    return g_batch_mode && attr_mode() >= 2 && quad_mode();
+}
+int isaac_gl_batch_active(void) { return g_batch_n != 0u; }
+static void bind_array_buffer(GLuint buf);
+void isaac_gl_flush_batch(void) {
+    if (!g_batch_n) return;
+    if (g_batch_vused) {
+        bind_array_buffer(g_vring.buf);
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)g_batch_vring_base, (GLsizeiptr)g_batch_vused, g_batch_vbuf);
+    }
+    const uint32_t n = g_batch_n;
+    g_batch_n = 0u;
+    g_batch_vused = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const gl_batch_cmd *c = &g_batch_cmds[i];
+        switch (c->op) {
+        case GLB_DRAW_QUAD:
+            if (g_bound_ibo != c->u3) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->u3); g_bound_ibo = c->u3; }
+            glDrawElements(c->u0, (GLsizei)c->u1, c->u2, (const void *)(uintptr_t)c->f[0]);
+            break;
+        case GLB_ACTIVE_TEX:
+            glActiveTexture(c->u0);
+            break;
+        case GLB_BIND_TEX:
+            glBindTexture(c->u0, c->u1);
+            break;
+        case GLB_USE_PROG:
+            glUseProgram(c->u0);
+            break;
+        case GLB_BLEND_EQ:
+            glBlendEquation(c->u0);
+            break;
+        case GLB_BLEND_FUNC:
+            glBlendFuncSeparate(c->u0, c->u1, c->u2, c->u3);
+            break;
+        case GLB_UNI_1I:
+            glUniform1i((GLint)c->u0, (GLint)c->u1);
+            break;
+        case GLB_UNI_FV:
+            if (c->n == 1u) glUniform1fv((GLint)c->u0, 1, (const GLfloat *)c->f);
+            else if (c->n == 2u) glUniform2fv((GLint)c->u0, 1, (const GLfloat *)c->f);
+            else if (c->n == 3u) glUniform3fv((GLint)c->u0, 1, (const GLfloat *)c->f);
+            else glUniform4fv((GLint)c->u0, 1, (const GLfloat *)c->f);
+            break;
+        case GLB_UNI_MAT4:
+            glUniformMatrix4fv((GLint)c->u0, 1, (GLboolean)c->extra, (const GLfloat *)c->f);
+            break;
+        case GLB_CAP:
+            if (c->extra) glEnable(c->u0);
+            else glDisable(c->u0);
+            break;
+        }
+    }
+    ++g_batch_flushes;
+}
+static gl_batch_cmd *batch_push_state(uint8_t op) {
+    if (!g_batch_n) return NULL;
+    if (g_batch_n >= GL_BATCH_CMDS - 1u) { isaac_gl_flush_batch(); return NULL; }
+    gl_batch_cmd *c = &g_batch_cmds[g_batch_n++];
+    c->op = op;
+    return c;
+}
+int isaac_gl_batch_active_tex(uint32_t unit) {
+    gl_batch_cmd *c = batch_push_state(GLB_ACTIVE_TEX);
+    if (!c) return 0;
+    c->u0 = unit; return 1;
+}
+int isaac_gl_batch_bind_tex(uint32_t target, uint32_t name) {
+    gl_batch_cmd *c = batch_push_state(GLB_BIND_TEX);
+    if (!c) return 0;
+    c->u0 = target; c->u1 = name; return 1;
+}
+int isaac_gl_batch_use_prog(uint32_t prog) {
+    gl_batch_cmd *c = batch_push_state(GLB_USE_PROG);
+    if (!c) return 0;
+    c->u0 = prog; return 1;
+}
+int isaac_gl_batch_blend_eq(uint32_t mode) {
+    gl_batch_cmd *c = batch_push_state(GLB_BLEND_EQ);
+    if (!c) return 0;
+    c->u0 = mode; return 1;
+}
+int isaac_gl_batch_blend_func(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da) {
+    gl_batch_cmd *c = batch_push_state(GLB_BLEND_FUNC);
+    if (!c) return 0;
+    c->u0 = sr; c->u1 = dr; c->u2 = sa; c->u3 = da; return 1;
+}
+int isaac_gl_batch_uni_1i(int32_t loc, int32_t val) {
+    gl_batch_cmd *c = batch_push_state(GLB_UNI_1I);
+    if (!c) return 0;
+    c->u0 = (uint32_t)loc; c->u1 = (uint32_t)val; return 1;
+}
+int isaac_gl_batch_uni_fv(int32_t loc, uint8_t n, const void *vals) {
+    gl_batch_cmd *c = batch_push_state(GLB_UNI_FV);
+    if (!c) return 0;
+    c->u0 = (uint32_t)loc; c->n = n; memcpy(c->f, vals, (size_t)n * 4u); return 1;
+}
+int isaac_gl_batch_uni_mat4(int32_t loc, uint8_t transpose, const void *vals) {
+    gl_batch_cmd *c = batch_push_state(GLB_UNI_MAT4);
+    if (!c) return 0;
+    c->u0 = (uint32_t)loc; c->extra = transpose; memcpy(c->f, vals, 64u); return 1;
+}
+int isaac_gl_batch_cap(uint32_t cap, uint8_t on) {
+    gl_batch_cmd *c = batch_push_state(GLB_CAP);
+    if (!c) return 0;
+    c->u0 = cap; c->extra = on; return 1;
+}
+#else
+void isaac_gl_flush_batch(void) {}
+#endif
+
 /* a glEnable/DisableVertexAttribArray the draw applies (1), or one the caller sends now (0) */
 int isaac_gl_attr_deferred(GLuint index) { return attr_mode() >= 1 && index < ISAAC_MAX_ATTRIBS; }
 
@@ -334,6 +463,7 @@ static unsigned type_size(GLenum t) {
 }
 
 void isaac_gl_reset_state(void) {
+    isaac_gl_flush_batch();
     memset(g_attribs, 0, sizeof g_attribs);
     memset(&g_vring, 0, sizeof g_vring);
     memset(&g_iring, 0, sizeof g_iring);
@@ -413,34 +543,104 @@ void isaac_gl_vertex_attrib_pointer(GLuint index, GLint size, GLenum type,
      * the data is staged. */
 }
 
-/* Scan the client index array for its maximum value. This is the one piece of
- * information GL does not give us and cannot be inferred. */
-static uint32_t max_index(uint32_t indices_va, GLsizei count, GLenum type,
-                          int *ok) {
+/* Single-pass scan of the client index array: computes max_index and checks
+ * whether the block matches the canonical quad pattern in one sweep. */
+static uint32_t scan_indices(uint32_t indices_va, GLsizei count, GLenum type,
+                             int check_quad, int *is_quad_out, int *ok) {
     uint32_t maxi = 0;
+    int quad = check_quad && count >= 6 && (count % 6) == 0
+            && (type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT);
     *ok = 1;
     switch (type) {
     case GL_UNSIGNED_BYTE: {
         const uint8_t *p = (const uint8_t *)isaac_g(indices_va);
         for (GLsizei i = 0; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+        quad = 0;
         break;
     }
     case GL_UNSIGNED_SHORT: {
         const uint16_t *p = (const uint16_t *)isaac_g(indices_va);
-        for (GLsizei i = 0; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+        if (quad && !g_quad_pat_set) {
+            uint32_t pat[6];
+            int p_ok = 1;
+            for (int j = 0; j < 6; ++j) { pat[j] = p[j]; if (pat[j] > 3u) p_ok = 0; }
+            if (p_ok) { memcpy(g_quad_pat, pat, sizeof pat); g_quad_pat_set = 1; }
+            else quad = 0;
+        }
+        if (quad) {
+            const uint32_t p0 = g_quad_pat[0], p1 = g_quad_pat[1], p2 = g_quad_pat[2],
+                           p3 = g_quad_pat[3], p4 = g_quad_pat[4], p5 = g_quad_pat[5];
+            GLsizei i = 0;
+            for (uint32_t base = 0u; i < count; i += 6, base += 4u) {
+                uint32_t v0 = p[i], v1 = p[i + 1], v2 = p[i + 2],
+                         v3 = p[i + 3], v4 = p[i + 4], v5 = p[i + 5];
+                if (v0 != p0 + base || v1 != p1 + base || v2 != p2 + base ||
+                    v3 != p3 + base || v4 != p4 + base || v5 != p5 + base) {
+                    quad = 0;
+                    for (; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+                    break;
+                }
+                uint32_t m = base + 3u;
+                if (m > maxi) maxi = m;
+            }
+            if (quad) {
+                /* Exact max for canonical quad block (usually 4*q - 1, exact even if a vertex unused) */
+                uint32_t pm = p0;
+                if (p1 > pm) pm = p1;
+                if (p2 > pm) pm = p2;
+                if (p3 > pm) pm = p3;
+                if (p4 > pm) pm = p4;
+                if (p5 > pm) pm = p5;
+                maxi = pm + 4u * ((uint32_t)(count / 6) - 1u);
+            }
+        } else {
+            for (GLsizei i = 0; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+        }
         break;
     }
     case GL_UNSIGNED_INT: {
         const uint32_t *p = (const uint32_t *)isaac_g(indices_va);
-        for (GLsizei i = 0; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+        if (quad && !g_quad_pat_set) {
+            uint32_t pat[6];
+            int p_ok = 1;
+            for (int j = 0; j < 6; ++j) { pat[j] = p[j]; if (pat[j] > 3u) p_ok = 0; }
+            if (p_ok) { memcpy(g_quad_pat, pat, sizeof pat); g_quad_pat_set = 1; }
+            else quad = 0;
+        }
+        if (quad) {
+            const uint32_t p0 = g_quad_pat[0], p1 = g_quad_pat[1], p2 = g_quad_pat[2],
+                           p3 = g_quad_pat[3], p4 = g_quad_pat[4], p5 = g_quad_pat[5];
+            GLsizei i = 0;
+            for (uint32_t base = 0u; i < count; i += 6, base += 4u) {
+                if (p[i] != p0 + base || p[i + 1] != p1 + base || p[i + 2] != p2 + base ||
+                    p[i + 3] != p3 + base || p[i + 4] != p4 + base || p[i + 5] != p5 + base) {
+                    quad = 0;
+                    for (; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+                    break;
+                }
+            }
+            if (quad) {
+                uint32_t pm = p0;
+                if (p1 > pm) pm = p1;
+                if (p2 > pm) pm = p2;
+                if (p3 > pm) pm = p3;
+                if (p4 > pm) pm = p4;
+                if (p5 > pm) pm = p5;
+                maxi = pm + 4u * ((uint32_t)(count / 6) - 1u);
+            }
+        } else {
+            for (GLsizei i = 0; i < count; ++i) if (p[i] > maxi) maxi = p[i];
+        }
         break;
     }
     default:
         isaac_log("[isaac][gl] glDrawElements: unsupported index type 0x%x", type);
         *ok = 0;
+        *is_quad_out = 0;
         return 0;
     }
     g_indices_scanned += (uint64_t)count;
+    *is_quad_out = quad;
     return maxi;
 }
 
@@ -555,14 +755,157 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
     return 0;
 }
 
+#ifdef ISAAC_WEB
+/* Attempt to queue a canonical quad draw into the deferred vertex upload +
+ * command batch. Returns 1 if handled (queued/coalesced), 0 to fall back to
+ * immediate upload+draw (after flushing any active batch). */
+static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t vertex_count) {
+    if (!batch_mode()) return 0;
+    uint32_t base = 0xFFFFFFFFu, top = 0u, mask = 0u;
+    int any = 0, interleaved = 1;
+    GLsizei stride0 = 0;
+    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+        const attrib_state *a = &g_attribs[i];
+        if (!a->enabled || !a->configured || !a->client_ptr) continue;
+        if (!any) { stride0 = a->stride; any = 1; }
+        else if (a->stride != stride0) interleaved = 0;
+        mask |= 1u << i;
+        uint32_t lo = a->client_ptr;
+        uint32_t hi = lo + attribute_span(a, vertex_count);
+        if (lo < base) base = lo;
+        if (hi > top) top = hi;
+    }
+    if (!any || !interleaved || stride0 <= 0 || (stride0 & 3) != 0) return 0;
+    if (vertex_count) base &= ~3u;
+    if ((top - base) > (uint32_t)stride0 * vertex_count + 256u) return 0;
+    const uint32_t bytes = top - base;
+    if (bytes == 0u || bytes > GL_BATCH_VBYTES) return 0;
+
+    /* If attribute enables changed since the previous queued draw, flush first. */
+    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+        if (g_gl_attr_on[i] != (uint8_t)(g_attribs[i].enabled != 0)) {
+            isaac_gl_flush_batch();
+            break;
+        }
+    }
+    sync_enables();
+
+    const uint32_t shift_limit = (type == GL_UNSIGNED_INT) ? (1u << 26) : 65536u;
+    const int kb = (type == GL_UNSIGNED_INT) ? 1 : 0;
+    const uint32_t draw_quads = (uint32_t)count / 6u;
+    uint32_t v0 = 0u, at = 0u;
+    int reused_seg = 0;
+
+    if (g_seg.valid && g_seg.gen == g_vring.gen && g_vring.buf &&
+        g_seg.stride == stride0 && g_seg.mask == mask) {
+        int same = 1;
+        for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS && same; ++i) {
+            if (!(mask & (1u << i))) continue;
+            const attrib_state *a = &g_attribs[i];
+            const gl_ptr *p = &g_gl_ptr[i];
+            same = g_seg.rel[i] == a->client_ptr - base && p->set && p->buf == g_vring.buf
+                && p->size == a->size && p->type == a->type && p->normalized == a->normalized
+                && p->stride == a->stride && p->off == g_seg.base + g_seg.rel[i];
+        }
+        if (same) {
+            uint64_t unit = 4u * (uint64_t)(uint32_t)stride0;
+            uint64_t k = ((uint64_t)(g_vring.head - g_seg.base) + unit - 1u) / unit;
+            uint64_t at64 = g_seg.base + k * unit;
+            if (at64 + bytes <= g_vring.cap && 4u * k + vertex_count <= shift_limit) {
+                const uint32_t need_q = (uint32_t)k + draw_quads;
+                if (!g_quad_ibo[kb] || g_quad_quads[kb] < need_q) {
+                    isaac_gl_flush_batch();
+                    if (!quad_ibo_ready(type, need_q)) return 0;
+                }
+                at = (uint32_t)at64;
+                v0 = (uint32_t)(4u * k);
+                reused_seg = 1;
+            }
+        }
+    }
+
+    if (!reused_seg) {
+        /* New base / ring wrap / layout change: flush old batch first, then
+         * establish the new still-pointer base without issuing glBufferSubData. */
+        isaac_gl_flush_batch();
+        if (!quad_ibo_ready(type, draw_quads)) return 0;
+        at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+        for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+            const attrib_state *a = &g_attribs[i];
+            if (!a->enabled || !a->configured || !a->client_ptr) continue;
+            point_attrib(i, a, at + (a->client_ptr - base));
+            g_seg.rel[i] = a->client_ptr - base;
+        }
+        g_seg.valid = 1; g_seg.gen = g_vring.gen; g_seg.base = at; g_seg.mask = mask; g_seg.stride = stride0;
+        ++g_seg_moves;
+        v0 = 0u;
+    } else {
+        if (g_batch_n > 0u &&
+            (g_batch_vring_gen != g_vring.gen || at < g_batch_vring_base ||
+             (at - g_batch_vring_base) + bytes > GL_BATCH_VBYTES ||
+             g_batch_n >= GL_BATCH_CMDS - 1u)) {
+            isaac_gl_flush_batch();
+        }
+        g_vring.head = at + ((bytes + 15u) & ~15u);
+        ++g_seg_draws;
+    }
+
+    int had_batch = (g_batch_n != 0u);
+    if (!had_batch) {
+        g_batch_vring_base = at;
+        g_batch_vused = 0u;
+        g_batch_vring_gen = g_vring.gen;
+    }
+    const uint32_t rel = at - g_batch_vring_base;
+    if (rel > g_batch_vused) memset(g_batch_vbuf + g_batch_vused, 0, rel - g_batch_vused);
+    memcpy(g_batch_vbuf + rel, isaac_g(base), bytes);
+    g_batch_vused = rel + bytes;
+    g_vertex_bytes += bytes;
+
+    const GLuint ibo = g_quad_ibo[kb];
+    const uint32_t ioff = (v0 / 4u) * 6u * type_size(type);
+    /* Coalesce adjacent identical-state GL_TRIANGLES quad draws when vertices are
+     * contiguous in the static quad IBO. */
+    if (had_batch && mode == 4u && vertex_count == draw_quads * 4u) {
+        gl_batch_cmd *prev = &g_batch_cmds[g_batch_n - 1u];
+        if (prev->op == GLB_DRAW_QUAD && prev->u0 == mode && prev->u2 == type && prev->u3 == ibo &&
+            prev->f[1] + (prev->u1 / 6u) * 4u == v0 &&
+            prev->f[1] / 4u + (prev->u1 + (uint32_t)count) / 6u <= g_quad_quads[kb]) {
+            prev->u1 += (uint32_t)count;
+            ++g_batch_merged;
+            ++g_batch_subdatas_saved;
+            ++g_batch_queued;
+            ++g_draws; ++g_quad_draws;
+            return 1;
+        }
+    }
+    gl_batch_cmd *c = &g_batch_cmds[g_batch_n++];
+    c->op = GLB_DRAW_QUAD;
+    c->u0 = mode;
+    c->u1 = (uint32_t)count;
+    c->u2 = type;
+    c->u3 = ibo;
+    c->f[0] = ioff;
+    c->f[1] = v0;
+    if (had_batch) ++g_batch_subdatas_saved;
+    ++g_batch_queued;
+    ++g_draws; ++g_quad_draws;
+    return 1;
+}
+#endif
+
 void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
                             uint32_t indices_va) {
     if (count <= 0) return;
     ensure_buffers();
 
-    int ok = 0;
-    uint32_t maxi = max_index(indices_va, count, type, &ok);
+    int ok = 0, quad = 0;
+    uint32_t maxi = scan_indices(indices_va, count, type, quad_mode(), &quad, &ok);
     if (!ok) return;
+#ifdef ISAAC_WEB
+    if (quad && try_batch_quad_draw(mode, count, type, maxi + 1u)) return;
+    isaac_gl_flush_batch();
+#endif
     sync_enables();                                  /* round 107: the enable set, as a difference */
 
     uint32_t ibytes = (uint32_t)count * type_size(type);
@@ -571,7 +914,6 @@ void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
     /* a quad block may be drawn from any quad of the static buffer, so its
      * vertices may sit past the pointers' base (round 107, within the index
      * type's reach); any other index block needs the pointers on its data */
-    int quad = quad_mode() && is_quad_block(isrc, count, type);
     uint32_t v0 = stage_attributes(maxi + 1u, quad ? (type == GL_UNSIGNED_INT ? (1u << 26) : 65536u) : 0u);
     int qready = quad && quad_ibo_ready(type, v0 / 4u + (uint32_t)count / 6u);
     if (quad && !qready && v0) {
@@ -604,6 +946,7 @@ void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
 
 void isaac_gl_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     if (count <= 0) return;
+    isaac_gl_flush_batch();
     ensure_buffers();
     sync_enables();                                  /* round 107 */
     /* Exact: no scan needed, the range is stated by the call. The draw may
@@ -616,6 +959,7 @@ void isaac_gl_draw_arrays(GLenum mode, GLint first, GLsizei count) {
 void isaac_gl_draw_arrays_instanced(GLenum mode, GLint first, GLsizei count,
                                     GLsizei prims) {
     if (count <= 0 || prims <= 0) return;
+    isaac_gl_flush_batch();
     ensure_buffers();
     sync_enables();                                  /* round 107 */
     uint32_t v0 = stage_attributes((uint32_t)first + (uint32_t)count, first >= 0 ? (1u << 30) : 0u);
@@ -642,4 +986,10 @@ void isaac_gl_report(void) {
     isaac_log("[isaac][gl] attribute state (ISAAC_GL_ATTR=%d): %u buffer binds and %u pointers skipped, %u pointers and "
               "%u enable/disable sent; %u draws on the still pointers, %u new bases",
               attr_mode(), g_skip_bind, g_skip_ptr, g_sent_ptr, g_sent_enable, g_seg_draws, g_seg_moves);
+#ifdef ISAAC_WEB
+    if (g_batch_queued)
+        isaac_log("[isaac][gl] deferred quad batch (ISAAC_GL_BATCH=%d): %u draws batched in %u flushes, "
+                  "%u bufferSubData skipped, %u drawElements merged",
+                  batch_mode(), g_batch_queued, g_batch_flushes, g_batch_subdatas_saved, g_batch_merged);
+#endif
 }

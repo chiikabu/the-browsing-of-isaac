@@ -152,8 +152,13 @@ export function createModBrowser(opts) {
     }
     if (kind === 'json') return JSON.parse(new TextDecoder().decode(bytes));
     if (kind === 'buffer') return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const url = URL.createObjectURL(new Blob([bytes]));
     const img = new Image();
-    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = URL.createObjectURL(new Blob([bytes])); });
+    try {
+      await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = url; });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
     return img;
   };
   const tint = (img, ink) => {
@@ -195,7 +200,9 @@ export function createModBrowser(opts) {
     try {
       const ctx = opts.audioContext && opts.audioContext(), buf = A.sounds.get(role);
       if (!ctx || !buf) return;
-      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination); src.start();
+      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+      src.onended = () => { try { src.disconnect(); } catch {} };
+      src.start();
     } catch { /* sound is decoration */ }
   };
 

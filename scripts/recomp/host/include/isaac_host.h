@@ -411,6 +411,21 @@ int  isaac_fast_entity_quad_pack(uint32_t frame, uint32_t quad, uint32_t uv,
 /* x87 ST0 -> int64 / int32 truncation, fisttp's result without the ISA gate (0x00af0800 / 0x00af0780) */
 int64_t isaac_fast_x87_trunc_i64(double d);
 int32_t isaac_fast_x87_trunc_i32(double d);
+/* Wave 2+3 fastpaths (host_fastpath.c / host_shims_forward.c) */
+int      isaac_fast_has_collectible(uint32_t self, int32_t id, uint32_t ignore_mod);
+int      isaac_fast_kage_alloc(isaac_cpu *s);
+int      isaac_fast_6a8120(float x, uint32_t *out);
+int      isaac_fast_get_render_z(uint32_t self, uint32_t *out);
+int      isaac_fast_sp_copy(uint32_t dst, uint32_t src);
+int      isaac_fast_sp_dtor(uint32_t self);
+int      isaac_fast_roomdesc_init(uint32_t ptr, uint32_t count);
+int      isaac_fast_anm2_get_tex(uint32_t self, uint32_t out);
+int      isaac_fast_anm2_render_layer_skip(uint32_t layer, uint32_t frame, uint32_t anm2);
+void     isaac_fast_entity_quad_snap(uint32_t quad_va, uint32_t s1_bits, uint32_t s2_bits);
+int      isaac_fast_entitylist_find_z_slot(uint32_t list_va, uint32_t ent_va, uint32_t *out_idx);
+int      isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_c,
+                                      uint32_t data_pp, int32_t d_offset, int32_t len);
+uint64_t isaac_time_qpc_ns(void);
 int  isaac_editfile_gate(uint32_t menu_va);   /* round 52 */
 void isaac_gl_quad_census(uint32_t *quad_draws, uint32_t *other_blocks, uint32_t *pattern);   /* round 53 */
 

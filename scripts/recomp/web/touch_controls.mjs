@@ -269,8 +269,13 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
       const image = async (name) => {
         const blob = new Blob([await fetchBytes(name)], { type: 'image/png' });
         if (typeof createImageBitmap === 'function') return createImageBitmap(blob);
+        const url = URL.createObjectURL(blob);
         const img = new Image();
-        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = URL.createObjectURL(blob); });
+        try {
+          await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+        } finally {
+          URL.revokeObjectURL(url);
+        }
         return img;
       };
       try {
@@ -1222,6 +1227,11 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
       destroyed = true;
       stopLoop();
       for (const remove of listeners) remove();
+      for (const key of Object.keys(art.img)) {
+        const bm = art.img[key];
+        if (bm && typeof bm.close === 'function') try { bm.close(); } catch { /* gone */ }
+        delete art.img[key];
+      }
       reset();
       root.remove();
       hud.remove();

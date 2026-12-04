@@ -136,7 +136,7 @@ LDFLAGS = [
     # limit, in Binaryen's own size measure (expression nodes), a part stays a
     # function of its own, is compiled when it is first reached, and is
     # optimised on its own.
-    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=4000",
+    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=2000",
     # The wasm memory is committed the moment it is created, so INITIAL_MEMORY is
     # resident bytes on every machine that opens the page; growing it later
     # reallocates and copies the whole heap (round 15e: a 200-s play run managed

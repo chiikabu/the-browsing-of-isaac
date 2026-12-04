@@ -47,6 +47,25 @@ export function zipStore(entries) {
   return new Blob([...parts, ...central, new Uint8Array(eocd.buffer)], { type: 'application/zip' });
 }
 
+async function inflateRaw(bytes) {
+  const ds = new DecompressionStream('deflate-raw');
+  const w = ds.writable.getWriter();
+  w.write(bytes).catch(() => {});
+  w.close().catch(() => {});
+  const rd = ds.readable.getReader(), parts = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    parts.push(value); n += value.length;
+  }
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
 export async function unzip(buf) {
   const u8 = new Uint8Array(buf), dv = new DataView(buf);
   let eocd = -1;
@@ -61,10 +80,9 @@ export async function unzip(buf) {
     const nlen = dv.getUint16(p + 28, true), elen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), lho = dv.getUint32(p + 42, true);
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nlen));
     const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
-    const raw = u8.slice(start, start + csize);
     let bytes;
-    if (method === 0) bytes = raw;
-    else if (method === 8) bytes = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    if (method === 0) bytes = u8.slice(start, start + csize);
+    else if (method === 8) bytes = await inflateRaw(u8.subarray(start, start + csize));
     else throw new Error(`unsupported zip method ${method} for ${name}`);
     if (!name.endsWith('/')) out.push({ name, bytes });
     p += 46 + nlen + elen + clen;

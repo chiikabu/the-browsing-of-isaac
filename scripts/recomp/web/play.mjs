@@ -843,16 +843,19 @@ async function syncGameMods() {
   gameModsOn = on;
   const enabled = new Set(on.split('/'));
   gameModsBusy = true;
+  let db = null;
   try {
-    const db = await openModDb();
+    db = await openModDb();
     if (!db) return;
     for (const mod of await listMods(db)) {
       if (mod.enabled !== false || !enabled.has(String(mod.id).toLowerCase())) continue;
       await setModEnabled(db, mod.id, true);
       console.log(`[mods] ${mod.id} turned back on in the game's list`);
     }
-    db.close();
-  } catch (e) { console.warn(`[mods] the game's list could not be read back: ${e.message}`); } finally { gameModsBusy = false; }
+  } catch (e) { console.warn(`[mods] the game's list could not be read back: ${e.message}`); } finally {
+    if (db) try { db.close(); } catch { /* gone */ }
+    gameModsBusy = false;
+  }
 }
 
 function updateStreaming() {
@@ -983,7 +986,10 @@ const renumber = (name, slot) => name.replace(/(persistentgamedata|gamestate)\d(
 async function exportSlot(slot) {
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
-  const items = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+  let items;
+  try {
+    items = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+  } finally { try { db.close(); } catch { /* gone */ } }
   if (!items.length) throw new Error('NO SAVE IN THIS FILE');
   const meta = { format: 'isaac-recomp-saves/1', exported: new Date().toISOString(), slot: slot + 1,
     files: items.map((it) => ({ key: it.key, src: it.src, name: entryName(it.key, it.src) })) };
@@ -1003,38 +1009,42 @@ async function importSlot(slot) {
   if (!file) throw new Error('NO FILE CHOSEN');
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
-  const existing = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const items = [];
-  if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
-    const entries = await unzip(buf.buffer);
-    const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
-    const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
-    const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
-    for (const e of entries) {
-      if (e.name === 'isaac-saves.json' || !/(persistentgamedata|gamestate)\d\.dat$/i.test(e.name)) continue;
-      const f = byName.get(e.name);
-      // whatever file number the export carried, it lands in THIS file's slot
-      items.push({ key: renumber(f && f.key ? f.key : e.name, slot), src: renumber(f && f.src ? f.src : e.name, slot), bytes: e.bytes });
+  try {
+    const existing = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const items = [];
+    if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
+      const entries = await unzip(buf.buffer);
+      const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
+      const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
+      const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
+      for (const e of entries) {
+        if (e.name === 'isaac-saves.json' || !/(persistentgamedata|gamestate)\d\.dat$/i.test(e.name)) continue;
+        const f = byName.get(e.name);
+        // whatever file number the export carried, it lands in THIS file's slot
+        items.push({ key: renumber(f && f.key ? f.key : e.name, slot), src: renumber(f && f.src ? f.src : e.name, slot), bytes: e.bytes });
+      }
+    } else {
+      // a bare .dat: this file's persistentgamedata (or gamestate), told by its first
+      // bytes. The picker has no accept list (an iPhone's would grey a .dat out), so
+      // whatever else is chosen stops here instead of being written over a save.
+      const kind = saveFileKind(buf);
+      if (!kind) throw new Error('NOT A SAVE FILE');
+      const hit = existing.find((it) => new RegExp(`${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
+      items.push({ key: hit ? hit.key : `c:/isaac/documents/my games/binding of isaac repentance+/${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
     }
-  } else {
-    // a bare .dat: this file's persistentgamedata (or gamestate), told by its first
-    // bytes. The picker has no accept list (an iPhone's would grey a .dat out), so
-    // whatever else is chosen stops here instead of being written over a save.
-    const kind = saveFileKind(buf);
-    if (!kind) throw new Error('NOT A SAVE FILE');
-    const hit = existing.find((it) => new RegExp(`${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
-    items.push({ key: hit ? hit.key : `c:/isaac/documents/my games/binding of isaac repentance+/${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
-  }
-  if (!items.length) throw new Error('NOTHING TO IMPORT');
-  await writeSaves(db, items, false);
+    if (!items.length) throw new Error('NOTHING TO IMPORT');
+    await writeSaves(db, items, false);
+  } finally { try { db.close(); } catch { /* gone */ } }
   setTimeout(() => location.reload(), 1500);               // the engine holds the old data: a reload applies the import
   return 'IMPORTED. RELOADING...';
 }
+// round 70: with no server the overlays read their own files out of the payload;
+// one shared reader lets menu_overlay.mjs share one decoded sheet/font pool
+const readPageAsset = portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null;
 const editMenu = createEditFileMenu({
   stage: $('stage'), canvas, assetsUrl: `${ROOT}/instance/page-assets`,
-  // round 70: with no server the overlay reads its own files out of the payload
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   injectKey: (name, down) => { if (typeof window.isaacInjectKey === 'function') window.isaacInjectKey(name, down); },
   log: (line) => console.log(line),
@@ -1068,7 +1078,7 @@ window.isaacEditFileMenu = editMenu;                      // the drivers look at
 // or the query names; without one the MOD BROWSER row is not offered.
 const modsPaper = createPaperMenu({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   log: (line) => console.log(line),
 });
@@ -1077,7 +1087,7 @@ const modsPaper = createPaperMenu({
 // art keeps the paper above.
 const modBrowser = createModBrowser({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   log: (line) => console.log(line),
   touch: () => document.documentElement.classList.contains('isaac-touch'),
@@ -1130,7 +1140,7 @@ const MODS_SCREEN = 16;
 const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 const modsTag = createMenuTag({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'mods-tag', at: [312, 150],
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   // a pad that has been used reads X (its B is the game's back, its Y the game's on/off)
   lines: () => ['MOD BROWSER', coarsePointer || params.get('touch') === '1' ? 'TAP HERE' : padSeen ? 'PRESS X' : 'PRESS B'],
 });
@@ -1141,7 +1151,7 @@ const openModBrowser = () => { modsTag.setShown(false); modsMenu.open('browse');
 sticksTag = createMenuTag({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'sticks-tag', at: [334, 150],
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   lines: () => (touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()
     ? ['LOCK STICKS: ON', 'TAP TO UNLOCK'] : ['LOCK STICKS: OFF', 'TAP TO LOCK']),
 });
@@ -1207,15 +1217,17 @@ const consoleOn = () => !!(window.isaacOption && window.isaacOption.get('console
 async function storeConsoleOption(on) {
   const db = await openStore();
   if (!db) return 'no store';
-  const cur = await new Promise((resolve) => {
-    try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-    catch { resolve(null); }
-  });
-  if (!cur || !cur.bytes) return 'no options yet';
-  const text = new TextDecoder().decode(cur.bytes), next = setIniOption(text, 'EnableDebugConsole', on ? 1 : 0);
-  if (next === text) return 'kept';
-  await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(next) }], false);
-  return 'written';
+  try {
+    const cur = await new Promise((resolve) => {
+      try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+      catch { resolve(null); }
+    });
+    if (!cur || !cur.bytes) return 'no options yet';
+    const text = new TextDecoder().decode(cur.bytes), next = setIniOption(text, 'EnableDebugConsole', on ? 1 : 0);
+    if (next === text) return 'kept';
+    await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(next) }], false);
+    return 'written';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 const guestFloats = (G, va, n) => { const u = new Uint32Array(n); for (let i = 0; i < n; i++) u[i] = G.u32(va + i * 4); return Array.from(new Float32Array(u.buffer)); };
 // The row's name, in the sprite the menu has loaded now. The table's address is remembered:
@@ -1390,19 +1402,21 @@ async function seedDefaultOptions() {
   let db = null;
   try { db = await openStore(); } catch { return 'no store'; }
   if (!db) return 'no store';
-  const have = await new Promise((resolve) => {
-    try {
-      const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).getKey(OPTIONS_KEY);
-      req.onsuccess = () => resolve(req.result !== undefined);
-      req.onerror = () => resolve(true);          // unsure: leave it alone
-    } catch { resolve(true); }
-  });
-  if (have) return 'kept';
-  // A phone plays with the mobile item bar on the room's bottom wall, where the
-  // boss's health bar would sit: as on the mobile Rebirth, the boss bar goes on top.
-  const bytes = new TextEncoder().encode(coarsePointer ? DEFAULT_OPTIONS.replace('BossHpOnBottom=1', 'BossHpOnBottom=0') : DEFAULT_OPTIONS);
-  try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes }], false); } catch { return 'write failed'; }
-  return 'written';
+  try {
+    const have = await new Promise((resolve) => {
+      try {
+        const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).getKey(OPTIONS_KEY);
+        req.onsuccess = () => resolve(req.result !== undefined);
+        req.onerror = () => resolve(true);          // unsure: leave it alone
+      } catch { resolve(true); }
+    });
+    if (have) return 'kept';
+    // A phone plays with the mobile item bar on the room's bottom wall, where the
+    // boss's health bar would sit: as on the mobile Rebirth, the boss bar goes on top.
+    const bytes = new TextEncoder().encode(coarsePointer ? DEFAULT_OPTIONS.replace('BossHpOnBottom=1', 'BossHpOnBottom=0') : DEFAULT_OPTIONS);
+    try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes }], false); } catch { return 'write failed'; }
+    return 'written';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 
 // Round 82: installing a mod turns EnableMods on, once. A page that visited
@@ -1437,21 +1451,23 @@ async function enableModsInOptions() {
   let db = null;
   try { db = await openStore(); } catch { return 'no store'; }
   if (!db) return 'no store';
-  const cur = await new Promise((resolve) => {
-    try {
-      const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
-    } catch { resolve(null); }
-  });
-  if (!cur || !cur.bytes) return 'no options yet';       // seedDefaultOptions writes EnableMods=1
-  const text = new TextDecoder().decode(cur.bytes);
-  if (!/^EnableMods=0\s*$/m.test(text)) return 'already on';
-  const next = text.replace(/^EnableMods=0[ \t]*$/m, 'EnableMods=1');
-  try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes: new TextEncoder().encode(next) }], false); }
-  catch { return 'write failed'; }
-  console.log('[mods] EnableMods was off in this browser\'s options; a mod was installed, so it is on now');
-  return 'turned on';
+  try {
+    const cur = await new Promise((resolve) => {
+      try {
+        const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch { resolve(null); }
+    });
+    if (!cur || !cur.bytes) return 'no options yet';       // seedDefaultOptions writes EnableMods=1
+    const text = new TextDecoder().decode(cur.bytes);
+    if (!/^EnableMods=0\s*$/m.test(text)) return 'already on';
+    const next = text.replace(/^EnableMods=0[ \t]*$/m, 'EnableMods=1');
+    try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes: new TextEncoder().encode(next) }], false); }
+    catch { return 'write failed'; }
+    console.log('[mods] EnableMods was off in this browser\'s options; a mod was installed, so it is on now');
+    return 'turned on';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 
 // ---- the saves menu ------------------------------------------------------------------
@@ -1513,8 +1529,9 @@ canvas.closest('main').appendChild(savesDialog);
 async function refreshSaves() {
   const list = $('saves-list');
   list.innerHTML = '';
+  let db = null;
   try {
-    const db = await openStore();
+    db = await openStore();
     const items = db ? await readAllSaves(db) : [];
     if (!items.length) list.innerHTML = '<tr><td class="note">nothing saved yet</td></tr>';
     for (const it of items) {
@@ -1525,6 +1542,7 @@ async function refreshSaves() {
     }
     return items;
   } catch (e) { list.innerHTML = `<tr><td class="note">save store unavailable: ${e.message}</td></tr>`; return []; }
+  finally { if (db) try { db.close(); } catch { /* gone */ } }
 }
 $('saves-btn').addEventListener('click', async () => { $('saves-status').textContent = PERSIST ? '' : 'persist=0: the store is off for this load'; await refreshSaves(); savesDialog.showModal(); });
 $('saves-close').addEventListener('click', () => savesDialog.close());
@@ -1567,7 +1585,7 @@ $('import-file').addEventListener('change', async (ev) => {
     }
     const db = await openStore();
     if (!db) throw new Error('no IndexedDB here');
-    await writeSaves(db, items, false);
+    try { await writeSaves(db, items, false); } finally { try { db.close(); } catch { /* gone */ } }
     await refreshSaves();
     $('saves-status').textContent = `${items.length} file(s) imported; they are seeded before main at the next boot`;
     $('saves-reload').hidden = false;
@@ -1580,7 +1598,7 @@ $('reset-saves').addEventListener('click', async () => {
   if (!window.confirm('Delete every saved file this browser keeps for the game?')) return;
   try {
     const db = await openStore();
-    if (db) await writeSaves(db, [], true);
+    if (db) { try { await writeSaves(db, [], true); } finally { try { db.close(); } catch { /* gone */ } } }
     await refreshSaves();
     $('saves-status').textContent = 'the store is empty; the game starts fresh at the next boot';
     $('saves-reload').hidden = false;
@@ -1600,7 +1618,7 @@ touchControls = createTouchControls({
   onLockChange: () => refreshPageTags(),
   onEnableChange: () => refreshPageTags(),
   assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
 });
 window.isaacTouchSticks = {
   locked: () => !!(touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()),
@@ -1659,15 +1677,17 @@ try {
   if (coarsePointer && !(() => { try { return localStorage.getItem('isaac-touch-bossbar-once') === '1'; } catch { return true; } })()) {
     const db = await openStore();
     if (db) {
-      const cur = await new Promise((resolve) => {
-        try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-        catch { resolve(null); }
-      });
-      const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
-      if (/^BossHpOnBottom=1[ \t]*$/m.test(text)) {
-        await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^BossHpOnBottom=1[ \t]*$/m, 'BossHpOnBottom=0')) }], false);
-        console.log('[isaac] touch: the boss health bar moves to the top, clear of the item bar');
-      }
+      try {
+        const cur = await new Promise((resolve) => {
+          try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+          catch { resolve(null); }
+        });
+        const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
+        if (/^BossHpOnBottom=1[ \t]*$/m.test(text)) {
+          await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^BossHpOnBottom=1[ \t]*$/m, 'BossHpOnBottom=0')) }], false);
+          console.log('[isaac] touch: the boss health bar moves to the top, clear of the item bar');
+        }
+      } finally { try { db.close(); } catch { /* gone */ } }
     }
     try { localStorage.setItem('isaac-touch-bossbar-once', '1'); } catch { /* no storage */ }
   }
@@ -1686,15 +1706,17 @@ try {
   if (!(() => { try { return localStorage.getItem('isaac-vsync-once') === '1'; } catch { return true; } })()) {
     const db = await openStore();
     if (db) {
-      const cur = await new Promise((resolve) => {
-        try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-        catch { resolve(null); }
-      });
-      const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
-      if (/^VSync=0[ \t]*$/m.test(text)) {
-        await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^VSync=0[ \t]*$/m, 'VSync=1')) }], false);
-        console.log('[isaac] VSync on: the game paces on the browser\'s frames');
-      }
+      try {
+        const cur = await new Promise((resolve) => {
+          try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+          catch { resolve(null); }
+        });
+        const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
+        if (/^VSync=0[ \t]*$/m.test(text)) {
+          await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^VSync=0[ \t]*$/m, 'VSync=1')) }], false);
+          console.log('[isaac] VSync on: the game paces on the browser\'s frames');
+        }
+      } finally { try { db.close(); } catch { /* gone */ } }
     }
     try { localStorage.setItem('isaac-vsync-once', '1'); } catch { /* no storage */ }
   }

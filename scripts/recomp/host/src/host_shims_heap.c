@@ -45,8 +45,12 @@
 #define ALIGN       8u
 #define FLAG_USED   1u
 #define FLAG_LAZY   2u          /* block holds a recorded lazy sound buffer */
+#define FLAG_TCACHE 4u          /* cached in per-size-class LIFO freelist (footer stays USED) */
 #define MIN_BLOCK   24u         /* header + two free-list links + footer */
 #define NBINS       84u
+#define TCACHE_BINS 48u         /* exact 8-byte classes 24..400 B (payload <= 388 B) */
+#define TCACHE_MAX_SMALL 64u    /* ci < 20 (24..176 B) */
+#define TCACHE_MAX_MED   16u    /* 20 <= ci < 48 (184..400 B); total <= ~260 KB */
 
 /* Block layout at block VA b (size is a multiple of 8, >= MIN_BLOCK):
  *   [b+0]       total block size including header and footer
@@ -72,6 +76,9 @@ static uint32_t g_heap_top;   /* round 51: the highest block end ever handed out
 static int g_inited;
 static uint32_t g_bin[NBINS];
 static uint64_t g_bin_mask[2]; /* non-empty bin bitmask for O(1) larger-class lookup */
+static uint32_t g_tc_head[TCACHE_BINS];
+static uint16_t g_tc_len[TCACHE_BINS];
+static uint32_t g_tc_total;    /* total blocks currently parked in tcache */
 
 static struct {
     uint64_t live, peak, total_alloced;
@@ -107,7 +114,7 @@ static struct {
 static uint64_t g_ovf_bytes;
 
 static uint32_t blk_size(uint32_t b) { return isaac_r32(b) & ~(ALIGN - 1u); }
-static int      blk_used(uint32_t b) { return isaac_r32(b + 4) & FLAG_USED; }
+static int      blk_used(uint32_t b) { return (isaac_r32(b + 4) & (FLAG_USED | FLAG_TCACHE)) != 0u; }
 static void     blk_set(uint32_t b, uint32_t size, int used) {
     isaac_w32(b, size);
     isaac_w32(b + 4, used ? FLAG_USED : 0u);
@@ -198,11 +205,49 @@ static int heap_grow(uint32_t need) {
     return 1;
 }
 
+static void tcache_flush(void) {
+    if (!g_tc_total) return;
+    for (unsigned ci = 0; ci < TCACHE_BINS; ++ci) {
+        uint32_t b = g_tc_head[ci];
+        g_tc_head[ci] = 0u;
+        g_tc_len[ci] = 0u;
+        while (b) {
+            uint32_t next_tc = isaac_r32(b + 8);
+            uint32_t sz = blk_size(b);
+            uint32_t r_lo = 0, r_hi = 0;
+            if (heap_region(b, &r_lo, &r_hi)) {
+                isaac_w32(b + 4, 0u);
+                uint32_t nxt = b + sz;
+                if (nxt < r_hi && !blk_used(nxt)) {
+                    uint32_t ns = blk_size(nxt);
+                    bin_unlink(nxt, ns);
+                    sz += ns;
+                }
+                if (b > r_lo && !(isaac_r32(b - FTR_BYTES) & FLAG_USED)) {
+                    uint32_t ps = isaac_r32(b - FTR_BYTES) & ~(ALIGN - 1u);
+                    if (ps >= MIN_BLOCK && ps <= b - r_lo) {
+                        bin_unlink(b - ps, ps);
+                        b -= ps;
+                        sz += ps;
+                    }
+                }
+                blk_set(b, sz, 0);
+                bin_insert(b, sz);
+            }
+            b = next_tc;
+        }
+    }
+    g_tc_total = 0u;
+}
+
 static void heap_init(void) {
     if (g_inited) return;
     g_arena_lo = ISAAC_HEAP_VA;
     g_arena_hi = ISAAC_HEAP_VA + ISAAC_HEAP_SIZE;
     memset(g_bin, 0, sizeof g_bin);
+    memset(g_tc_head, 0, sizeof g_tc_head);
+    memset(g_tc_len, 0, sizeof g_tc_len);
+    g_tc_total = 0u;
     g_bin_mask[0] = g_bin_mask[1] = 0;
     /* One free block spanning the arena. */
     blk_set(g_arena_lo, ISAAC_HEAP_SIZE, 0);
@@ -216,6 +261,27 @@ static void heap_init(void) {
 static uint32_t guest_malloc(uint32_t n) {
     heap_init();
     if (!n) n = 1;
+    if (n <= (MIN_BLOCK + (TCACHE_BINS - 1u) * ALIGN - HDR_BYTES - FTR_BYTES)) {
+        uint32_t need = (n + HDR_BYTES + FTR_BYTES + (ALIGN - 1u)) & ~(ALIGN - 1u);
+        if (need < MIN_BLOCK) need = MIN_BLOCK;
+        unsigned ci = (need - MIN_BLOCK) >> 3;
+        uint32_t b = g_tc_head[ci];
+        if (b) {
+            g_tc_head[ci] = isaac_r32(b + 8);
+            --g_tc_len[ci];
+            --g_tc_total;
+            isaac_w32(b + 4, FLAG_USED);
+            g_stat.live += need;
+            g_stat.total_alloced += need;
+            ++g_stat.allocs;
+            if (n > g_stat.largest_single) g_stat.largest_single = n;
+            if (g_stat.live > g_stat.peak) {
+                g_stat.peak = g_stat.live;
+                g_stat.peak_at_alloc = g_stat.allocs;
+            }
+            return b + HDR_BYTES;
+        }
+    }
     uint64_t need64 = (uint64_t)n + HDR_BYTES + FTR_BYTES;
     need64 = (need64 + (ALIGN - 1)) & ~(uint64_t)(ALIGN - 1);
     if (need64 < MIN_BLOCK) need64 = MIN_BLOCK;
@@ -229,7 +295,7 @@ static uint32_t guest_malloc(uint32_t n) {
 
     unsigned i0 = bin_index(need);
     uint32_t b = 0;
-    for (int grown = 0; ; grown = 1) {
+    for (int phase = 0; ; ++phase) {
         if (i0 < 61u) {
             /* exact 8-byte classes (24..504 B): every block in g_bin[i0] matches exactly */
             b = g_bin[i0];
@@ -240,8 +306,10 @@ static uint32_t guest_malloc(uint32_t n) {
         }
         /* every block of a larger class fits: O(1) bitmask scan */
         if (!b) b = bin_find_larger(i0);
-        /* nothing fits: one more segment, once, and look again */
-        if (b || grown || !heap_grow(need)) break;
+        if (b) break;
+        if (phase == 0 && g_tc_total) { tcache_flush(); continue; }
+        if (phase <= 1 && heap_grow(need)) { phase = 1; continue; }
+        break;
     }
     if (!b) {
         ++g_stat.failures;
@@ -277,14 +345,16 @@ static uint32_t guest_malloc(uint32_t n) {
 
 static void guest_free(uint32_t p) {
     if (!p) return;
-    uint32_t r_lo = 0, r_hi = 0;
-    if (p < HDR_BYTES || !heap_region(p - HDR_BYTES, &r_lo, &r_hi)) {
-        isaac_log("[isaac][heap] free(0x%08x): pointer is outside the guest "
-                  "arena 0x%08x..0x%08x and its %u overflow segment(s) -- ignoring "
-                  "rather than corrupting.", p, g_arena_lo, g_arena_hi, g_isaac_ovf_n);
-        return;
-    }
+    uint32_t r_lo = g_arena_lo, r_hi = g_arena_hi;
     uint32_t b = p - HDR_BYTES;
+    if (p < HDR_BYTES || b < r_lo || b >= r_hi) {
+        if (p < HDR_BYTES || !heap_region(b, &r_lo, &r_hi)) {
+            isaac_log("[isaac][heap] free(0x%08x): pointer is outside the guest "
+                      "arena 0x%08x..0x%08x and its %u overflow segment(s) -- ignoring "
+                      "rather than corrupting.", p, g_arena_lo, g_arena_hi, g_isaac_ovf_n);
+            return;
+        }
+    }
     const uint32_t bflags = isaac_r32(b + 4);
     if (!(bflags & FLAG_USED)) {
         isaac_log("[isaac][heap] double free at 0x%08x", p);
@@ -306,6 +376,18 @@ static void guest_free(uint32_t p) {
     const int lazy_check = (int)((bflags & FLAG_LAZY) != 0u || g_isaac_snd_scan_all != 0u);
     if (lazy_check)
         isaac_snd_lazy_freed(p, sz - HDR_BYTES - FTR_BYTES);
+    else if (sz < MIN_BLOCK + TCACHE_BINS * ALIGN) {
+        unsigned ci = (sz - MIN_BLOCK) >> 3;
+        const uint16_t lim = ci < 20u ? (uint16_t)TCACHE_MAX_SMALL : (uint16_t)TCACHE_MAX_MED;
+        if (g_tc_len[ci] < lim) {
+            isaac_w32(b + 4, FLAG_TCACHE);
+            isaac_w32(b + 8, g_tc_head[ci]);
+            g_tc_head[ci] = b;
+            ++g_tc_len[ci];
+            ++g_tc_total;
+            return;
+        }
+    }
 
     /* Coalesce forward, then backward (the footer names the block before). */
     uint32_t nxt = b + sz;
@@ -340,13 +422,13 @@ static void guest_free(uint32_t p) {
  * all agree. Three words that must match, so a block start is told from a payload
  * that happens to hold a size. */
 static int blk_is_used_block(uint32_t b, uint32_t lo, uint32_t hi) {
-    if (b < lo || b > hi - MIN_BLOCK || ((b - lo) & (ALIGN - 1u)) || !blk_used(b)) return 0;
+    if (b < lo || b > hi - MIN_BLOCK || ((b - lo) & (ALIGN - 1u)) || !(isaac_r32(b + 4) & FLAG_USED)) return 0;
     const uint32_t sz = blk_size(b);
     if (sz < MIN_BLOCK || sz > hi - b || isaac_r32(b + sz - FTR_BYTES) != (sz | FLAG_USED)) return 0;
     if (b == lo) return 1;
     const uint32_t pf = isaac_r32(b - FTR_BYTES), ps = pf & ~(ALIGN - 1u);
     return ps >= MIN_BLOCK && ps <= b - lo && blk_size(b - ps) == ps &&
-           (isaac_r32(b - ps + 4) & FLAG_USED) == (pf & FLAG_USED);
+           blk_used(b - ps) == ((pf & FLAG_USED) != 0u);
 }
 
 /* Round 127: everything of p's block up to p + keep stays the caller's and the
@@ -358,6 +440,7 @@ static int blk_is_used_block(uint32_t b, uint32_t lo, uint32_t hi) {
  * block of this heap holds p, or the block has no tail worth a free block. */
 int isaac_guest_shrink(uint32_t p, uint32_t keep) {
     uint32_t lo = 0, hi = 0;
+    tcache_flush();
     if (!g_inited || p < HDR_BYTES || !heap_region(p - HDR_BYTES, &lo, &hi)) return 0;
     uint32_t b = lo + ((p - HDR_BYTES - lo) & ~(ALIGN - 1u)), found = 0;
     for (uint32_t back = 0; back <= 4096u && b >= lo; back += ALIGN, b -= ALIGN) {
@@ -418,6 +501,7 @@ static uint32_t guest_size(uint32_t p) {
 
 /* Free-list census for the report: blocks and the largest one. */
 static void heap_free_census(uint32_t *blocks, uint32_t *largest, uint64_t *bytes) {
+    tcache_flush();
     *blocks = 0; *largest = 0; *bytes = 0;
     for (unsigned i = 0; i < NBINS; ++i)
         for (uint32_t c = g_bin[i]; c; c = isaac_r32(c + 12)) {
@@ -441,6 +525,61 @@ uint32_t isaac_heap_largest_free(void) {
  * A host-allocated pointer handed to the guest would be above the guard. */
 uint32_t isaac_guest_alloc(uint32_t n) { return guest_malloc(n); }
 void     isaac_guest_free(uint32_t p)  { guest_free(p); }
+
+/* KAGE allocator helper 0x00a648b0: CL=0 alloc(u64), CL=1 free(EDX), CL=2 transfer.
+ * Lives here so guest_malloc/guest_free tcache fastpaths inline directly. */
+int isaac_fast_kage_alloc(CpuState *s) {
+    const uint8_t op = (uint8_t)(s->ECX & 0xffu);
+    const uint32_t edi = isaac_r32(0x00c7de78u);
+    const uint32_t ctr = edi ? edi + 0x30u : 0x00c7f618u;
+    if (!isaac_is_guest_va(ctr) || !isaac_is_guest_va(ctr + 7u)) return 0;
+    if (op == 0u) {
+        if (!isaac_is_guest_va(s->ESP) || !isaac_is_guest_va(s->ESP + 11u)) return 0;
+        const uint32_t lo = isaac_r32(s->ESP + 4u), hi = isaac_r32(s->ESP + 8u);
+        if (hi != 0u || lo > 0xfffffffbu) return 0;
+        const uint32_t n = lo + 4u;
+        const uint32_t p = guest_malloc(n);
+        if (!p) return 0; /* OOM path stays lifted (calls 0xa23200) */
+        isaac_w32(p, n);
+        uint64_t tot;
+        memcpy(&tot, isaac_g(ctr), 8);
+        tot += n;
+        memcpy(isaac_g(ctr), &tot, 8);
+        s->EAX = p + 4u;
+        s->EIP = isaac_r32(s->ESP);
+        s->ESP += 4u;
+        return 1;
+    }
+    if (op == 1u) {
+        const uint32_t edx = s->EDX;
+        if (edx != 0u) {
+            if (edx < 4u || !isaac_is_guest_va(edx - 4u) || !isaac_is_guest_va(edx - 1u)) return 0;
+            const uint32_t blk = edx - 4u;
+            const uint32_t sz = isaac_r32(blk);
+            uint64_t tot;
+            memcpy(&tot, isaac_g(ctr), 8);
+            tot -= sz;
+            memcpy(isaac_g(ctr), &tot, 8);
+            guest_free(blk);
+        }
+        s->EAX = 0u;
+        s->EIP = isaac_r32(s->ESP);
+        s->ESP += 4u;
+        return 1;
+    }
+    if (op == 2u) {
+        if (!edi) return 0;
+        uint64_t a, b;
+        memcpy(&a, isaac_g(edi + 0x30u), 8);
+        memcpy(&b, isaac_g(0x00c7f618u), 8);
+        a += b;
+        memcpy(isaac_g(edi + 0x30u), &a, 8);
+    }
+    s->EAX = 0u;
+    s->EIP = isaac_r32(s->ESP);
+    s->ESP += 4u;
+    return 1;
+}
 uint32_t isaac_guest_realloc(uint32_t p, uint32_t n) {
     if (!p) return guest_malloc(n);
     if (!n) { guest_free(p); return 0; }

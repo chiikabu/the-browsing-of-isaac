@@ -165,3 +165,26 @@ test('gate_names.lua is what gate_names.py writes from the REPENTOGON sources, a
   const r = spawnSync('python', ['-I', join(rgon, 'tools', 'gate_names.py'), '--check'], { encoding: 'utf8', timeout: 120000 });
   assert.equal(r.status, 0, (r.stderr || '') + (r.stdout || ''));
 });
+
+// Release 30 (issue #25): REPENTOGON PRE_x_COLLISION table returns ({ Collide, SkipCollisionEffects })
+test('api_hooks.lua decodes PRE_*_COLLISION table returns and guards sync_slot against T.ALWAYS', () => {
+  const hooksLua = readFileSync(join(rgon, 'api_hooks.lua'), 'utf8');
+  assert.ok(hooksLua.includes('local function decode_pre_collision(res)'), 'shared pre-collision return decoder');
+  assert.ok(hooksLua.includes('if res.SkipCollisionEffects == true then return true, ov or 0 end'),
+    'SkipCollisionEffects=true skips effects and defaults physical collision to 0 (collide)');
+  assert.ok(hooksLua.includes('if type(res.Collide) == "boolean" then ov = res.Collide and 0 or 1 end'),
+    'Collide=true -> 0 (collide), Collide=false -> 1 (ignore)');
+  assert.ok(hooksLua.includes('col_self[d], col_pre[d], col_answered[d], col_override[d] = self, pre, false, nil'),
+    're-entrant per-call HandleCollision stack tracks self, pre-id, answered, and override');
+  assert.ok(hooksLua.includes('if id ~= T.ALWAYS and listening[id] then'),
+    'sync_slot never passes T.ALWAYS (0 = MC_NPC_UPDATE) to GetCallbacks');
+  assert.ok(hooksLua.includes('skip, ov = decode_pre_collision(run(M.MC_PRE_SLOT_COLLISION'),
+    'MC_PRE_SLOT_COLLISION uses the same table-return decoder');
+  for (const name of [
+    'MC_PRE_PLAYER_COLLISION', 'MC_PRE_TEAR_COLLISION', 'MC_PRE_FAMILIAR_COLLISION',
+    'MC_PRE_BOMB_COLLISION', 'MC_PRE_PICKUP_COLLISION', 'MC_PRE_KNIFE_COLLISION',
+    'MC_PRE_PROJECTILE_COLLISION', 'MC_PRE_NPC_COLLISION',
+  ]) {
+    assert.ok(hooksLua.includes(`M.${name}`), `CLASSES binds ${name}`);
+  }
+});

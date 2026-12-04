@@ -67,19 +67,22 @@ int isaac_lazy_tex_enabled(void) {
 
 /* ---- the code ------------------------------------------------------------ */
 
-static void put32(uint8_t *out, size_t at, uint32_t v) {
-    out[at] = (uint8_t)v; out[at + 1] = (uint8_t)(v >> 8); out[at + 2] = (uint8_t)(v >> 16); out[at + 3] = (uint8_t)(v >> 24);
+static inline void put32(uint8_t *out, size_t at, uint32_t v) {
+    memcpy(out + at, &v, 4);
 }
-static uint32_t get32(const uint8_t *in, size_t at) {
-    return (uint32_t)in[at] | ((uint32_t)in[at + 1] << 8) | ((uint32_t)in[at + 2] << 16) | ((uint32_t)in[at + 3] << 24);
+static inline uint32_t get32(const uint8_t *in, size_t at) {
+    uint32_t v;
+    memcpy(&v, in + at, 4);
+    return v;
 }
-static uint32_t pixel(const uint8_t *px, uint32_t i) { return get32(px, (size_t)i * 4u); }
+static inline uint32_t pixel(const uint8_t *px, uint32_t i) { return get32(px, (size_t)i * 4u); }
 
 /* 1 if every pixel is r == g == b == a */
 int isaac_lazy_gray(const uint8_t *px, uint32_t npix) {
     for (uint32_t i = 0; i < npix; ++i) {
-        const uint8_t *p = px + (size_t)i * 4u;
-        if (p[0] != p[3] || p[1] != p[3] || p[2] != p[3]) return 0;
+        uint32_t v;
+        memcpy(&v, px + (size_t)i * 4u, 4);
+        if (v != (v >> 24) * 0x01010101u) return 0;
     }
     return 1;
 }
@@ -122,9 +125,10 @@ static size_t lazy_encode_to(const uint8_t *px, uint32_t npix, int gray, uint8_t
 #define FLUSH() do { if (litlen) { \
         if (cap - o < 5u || (cap - o - 5u) / size < litlen) return LAZY_OVER; \
         o += put_head(out, o, litlen, 0u); \
-        if (out) for (uint32_t k = 0; k < litlen; ++k) { \
-            if (gray) out[o + k] = px[(size_t)(lit + k) * 4u + 3u]; \
-            else memcpy(out + o + (size_t)k * 4u, px + (size_t)(lit + k) * 4u, 4); } \
+        if (out) { \
+            if (gray) { for (uint32_t k = 0; k < litlen; ++k) out[o + k] = px[(size_t)(lit + k) * 4u + 3u]; } \
+            else { memcpy(out + o, px + (size_t)lit * 4u, (size_t)litlen * 4u); } \
+        } \
         o += (size_t)litlen * size; litlen = 0; } } while (0)
     while (i < npix) {
         uint32_t v = pixel(px, i), r = 1;
@@ -180,10 +184,23 @@ int isaac_lazy_decode_next(const uint8_t *code, size_t len, int gray, isaac_lazy
         }
         uint32_t n = c->left < npix - i ? c->left : npix - i;
         if (c->repeat) {
-            for (uint32_t k = 0; k < n; ++k) put32(px, (size_t)(i + k) * 4u, c->value);
+            uint8_t *dst = px + (size_t)i * 4u;
+            if (c->value == 0u) memset(dst, 0, (size_t)n * 4u);
+            else {
+                uint32_t v = c->value;
+                for (uint32_t k = 0; k < n; ++k) memcpy(dst + (size_t)k * 4u, &v, 4);
+            }
         } else {
-            if (gray) for (uint32_t k = 0; k < n; ++k) memset(px + (size_t)(i + k) * 4u, code[c->p + k], 4);
-            else memcpy(px + (size_t)i * 4u, code + c->p, (size_t)n * 4u);
+            if (gray) {
+                uint8_t *dst = px + (size_t)i * 4u;
+                const uint8_t *src = code + c->p;
+                for (uint32_t k = 0; k < n; ++k) {
+                    uint32_t v = (uint32_t)src[k] * 0x01010101u;
+                    memcpy(dst + (size_t)k * 4u, &v, 4);
+                }
+            } else {
+                memcpy(px + (size_t)i * 4u, code + c->p, (size_t)n * 4u);
+            }
             c->p += (size_t)n * size;
         }
         c->left -= n;

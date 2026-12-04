@@ -413,7 +413,7 @@ test('live input: blur and hidden release only physical owners', () => {
 
 test('round 53: draws in the standard quad pattern take one static index buffer, no upload', () => {
   const ca = readFileSync(join(root, 'scripts', 'recomp', 'host', 'src', 'host_gl_clientarrays.c'), 'utf8');
-  assert.ok(ca.includes('int quad = quad_mode() && is_quad_block(isrc, count, type);')
+  assert.ok(ca.includes('scan_indices(indices_va, count, type, quad_mode(), &quad, &ok)')
     && ca.includes('int qready = quad && quad_ibo_ready(type, v0 / 4u + (uint32_t)count / 6u);'), 'a quad block takes the static buffer when it reaches far enough');
   assert.ok(ca.indexOf('if (qready) {') > 0 && ca.indexOf('if (qready) {') < ca.indexOf('iat = ring_put(GL_ELEMENT_ARRAY_BUFFER'), 'the quad path comes before the ring');
   assert.ok(ca.includes('glDrawElements(mode, count, type, (const void *)(uintptr_t)((v0 / 4u) * 6u * type_size(type)));'),
@@ -788,4 +788,57 @@ test('the FPS readout says how fast the game runs when it runs slow', async () =
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
   assert.match(play, /sampleReadout\(readout, \{ frames: f, ticks, ms: t \}\)/, 'the page samples the logic counter');
   assert.match(play, /editMenu\.setFps\(fps, speed\);/, 'and hands the speed to the readout');
+});
+
+test('Release 30 memory leak fixes across web modules: stream decode, log cap, worker cleanup, asset dedup, blob revoke, IDB close', async () => {
+  const rdWeb = (f) => readFileSync(join(root, 'scripts', 'recomp', 'web', f), 'utf8');
+  const boot = rdWeb('boot_web.mjs');
+  const zip = rdWeb('zip.mjs');
+  const menu = rdWeb('menu_overlay.mjs');
+  const browser = rdWeb('mod_browser.mjs');
+  const touch = rdWeb('touch_controls.mjs');
+  const play = rdWeb('play.mjs');
+
+  // 1. boot_web.mjs: decodedHit uses bodyBuffer (no Response.arrayBuffer PartitionAlloc leak), bounded isaacLog, blob revoke, post-run budget shrink
+  assert.ok(boot.includes('c.match(key).then((r) => (r ? bodyBuffer(r) : null))'), 'decodedHit streams via bodyBuffer');
+  assert.ok(!boot.includes('c.match(key).then((r) => (r ? r.arrayBuffer() : null))'), 'no r.arrayBuffer() leak in decodedHit');
+  assert.ok(boot.includes('LOG_MAX') && boot.includes('window.isaacLog.splice('), 'window.isaacLog is bounded');
+  assert.ok(boot.includes('revokeReaderUrl()') && boot.includes('URL.revokeObjectURL(readerBlobUrl)'), 'reader Worker blob URL is revoked');
+  assert.ok(boot.includes('saveRunTrail();\n        if (reader) reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET });')
+    || /saveRunTrail\(\);[\s\S]{0,80}reader\.postMessage\(\{ clear: true, budget: READER_PLAY_BUDGET \}\)/.test(boot),
+    'Worker budget shrinks back to READER_PLAY_BUDGET once runRecording finishes');
+
+  // 2. zip.mjs: deflated unzip streams without Blob/Response.arrayBuffer and decodes real deflated zip accurately
+  assert.ok(!zip.includes('new Response(new Blob('), 'zip.mjs avoids Blob+Response.arrayBuffer PartitionAlloc leak');
+  const { unzip, zipStore, crc32 } = await import('../scripts/recomp/web/zip.mjs');
+  const { deflateRawSync } = await import('node:zlib');
+  const payload = Buffer.from('hello fiend folio deflated entry '.repeat(50));
+  const comp = deflateRawSync(payload);
+  const nameBuf = Buffer.from('mod/main.lua');
+  const crc = crc32(payload);
+  const lh = Buffer.alloc(30);
+  lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(8, 8);
+  lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(payload.length, 22); lh.writeUInt16LE(nameBuf.length, 26);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(8, 10);
+  cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(payload.length, 24); cd.writeUInt16LE(nameBuf.length, 28);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(46 + nameBuf.length, 12); eocd.writeUInt32LE(30 + nameBuf.length + comp.length, 16);
+  const zipBuf = Buffer.concat([lh, nameBuf, comp, cd, nameBuf, eocd]);
+  const entries = await unzip(zipBuf.buffer.slice(zipBuf.byteOffset, zipBuf.byteOffset + zipBuf.byteLength));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'mod/main.lua');
+  assert.deepEqual(Buffer.from(entries[0].bytes), payload);
+  assert.ok(zipStore([{ name: 'a.txt', bytes: new Uint8Array([1, 2, 3]) }]) instanceof Blob);
+
+  // 3. menu_overlay.mjs / mod_browser.mjs / touch_controls.mjs: shared menuAssets pool, revokeObjectURL, ImageBitmap.close
+  assert.ok(menu.includes('sharedMenuPool(') && menu.includes('URL.revokeObjectURL(url)'), 'menu_overlay deduplicates assets and revokes blob URLs');
+  assert.ok(browser.includes('URL.revokeObjectURL(url)'), 'mod_browser revokes blob URLs');
+  assert.ok(touch.includes('URL.revokeObjectURL(url)') && touch.includes('bm.close()'), 'touch_controls revokes blob URLs and closes ImageBitmaps on destroy');
+
+  // 4. play.mjs: every openStore() caller closes its IDBDatabase handle
+  const openCalls = (play.match(/await openStore\(\)/g) || []).length;
+  const closeCalls = (play.match(/db\.close\(\)/g) || []).length;
+  assert.ok(openCalls >= 10 && closeCalls >= openCalls, `every openStore() (${openCalls}) has a matching db.close() (${closeCalls})`);
 });

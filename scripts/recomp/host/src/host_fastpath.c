@@ -14,6 +14,7 @@
 
 #include "isaac_host.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __wasm_simd128__
@@ -1571,19 +1572,60 @@ int isaac_fast_shader_uniform(CpuState *s) {
     uint32_t end = uniform_r32(s->ECX + 0x38u);
     if (end <= begin || (end - begin) % 24u
         || !uniform_range(begin, end - begin, &f)) return 0;
-    uint32_t name_room = uniform_string_room(name, &f);
-    if (!name_room) return 0;
+    uint32_t name_room = 0u, name_len = 0u;
+    const uint8_t *name_p = NULL;
+    uint8_t name_c0 = 0u;
+    int have_name = 0;
+    const int name_in_rdata = (name >= 0x00b18000u && name < 0x00bfa000u && uniform_range(name, 1u, &f));
     for (uint32_t slot = begin; slot < end; slot += 24u) {
-        int equal = uniform_name_equal(name, name_room, uniform_r32(slot), &f);
-        if (equal < 0) return 0;
+        uint32_t sn = uniform_r32(slot);
+        int equal;
+        if (sn == name && name_in_rdata) {
+            equal = 1;
+        } else {
+            if (!have_name) {
+                name_room = uniform_string_room(name, &f);
+                if (!name_room) return 0;
+                name_p = (const uint8_t *)isaac_g(name);
+                const uint8_t *name_nul = (const uint8_t *)memchr(name_p, 0, name_room);
+                if (!name_nul) return 0;
+                name_len = (uint32_t)(name_nul - name_p);
+                name_c0 = name_p[0];
+                have_name = 1;
+            }
+            if (sn == name) {
+                equal = 1;
+            } else {
+                uint32_t bn = uniform_string_room(sn, &f);
+                if (bn > name_len) {
+                    const uint8_t *bp = (const uint8_t *)isaac_g(sn);
+                    equal = (bp[0] == name_c0 && (name_len == 0u || memcmp(bp + 1, name_p + 1, name_len) == 0));
+                } else {
+                    equal = uniform_name_equal(name, name_room, sn, &f);
+                    if (equal < 0) return 0;
+                }
+            }
+        }
         if (!equal || uniform_r32(slot + 4u) != 1u) continue;
         uint32_t versions = uniform_r32(slot + 12u);
         uint32_t vend = uniform_r32(slot + 16u);
         if (vend <= versions || (vend - versions) % 4u
             || !uniform_range(versions, vend - versions, &f)) return 0;
         uint32_t latest = uniform_r32(vend - 4u);
-        if (!uniform_range(latest, size, &f)
-            || memcmp(isaac_g(latest), isaac_g(data), size)) return 0;
+        if (!uniform_range(latest, size, &f)) return 0;
+        const uint8_t *lp = (const uint8_t *)isaac_g(latest);
+        const uint8_t *dp = (const uint8_t *)isaac_g(data);
+        if (size == 4u) {
+            uint32_t a, b; memcpy(&a, lp, 4); memcpy(&b, dp, 4);
+            if (a != b) return 0;
+        } else if (size == 16u) {
+            uint64_t a0, a1, b0, b1;
+            memcpy(&a0, lp, 8); memcpy(&b0, dp, 8);
+            memcpy(&a1, lp + 8, 8); memcpy(&b1, dp + 8, 8);
+            if (((a0 ^ b0) | (a1 ^ b1)) != 0ull) return 0;
+        } else if (memcmp(lp, dp, size)) {
+            return 0;
+        }
         /* All valid widths are multiples of four. The final load leaves EAX
          * holding the last word; CMP EDI,-4 sets these six arithmetic flags.
          * POP ECX retrieves cookie XOR aligned EBP, without a cookie call. */
@@ -2005,16 +2047,22 @@ uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source
  * sentinel), +0x08 right, +0x0d isnil byte, +0x10 uint32_t key (unsigned).
  * Returns the matched node VA (or sentinel VA if absent), or 0 on bad/cyclic
  * input so the lifted body handles any fault. */
+static inline int fast_guest_ok(uint32_t va, uint32_t n) {
+    if (va >= 0x1000u && va <= ISAAC_GUEST_LIMIT_VA - n) return 1;
+    return isaac_fast_guest_range(va, n);
+}
+
 uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va) {
-    if (!isaac_fast_guest_range(self_va, 4u) || !isaac_fast_guest_range(key_ptr_va, 4u))
+    if (!fast_guest_ok(self_va, 4u) || !fast_guest_ok(key_ptr_va, 4u))
         return 0u;
     const uint32_t sentinel = isaac_r32(self_va);
-    if (!isaac_fast_guest_range(sentinel, 0x10u)) return 0u;
+    if (!fast_guest_ok(sentinel, 0x10u)) return 0u;
     uint32_t cand = sentinel;
     uint32_t cur = isaac_r32(sentinel + 4u);
-    if (!isaac_fast_guest_range(cur, 0x14u)) return 0u;
+    if (cur == sentinel) return sentinel;
+    if (!fast_guest_ok(cur, 0x14u)) return 0u;
+    const uint32_t key = isaac_r32(key_ptr_va);
     if (*(const uint8_t *)isaac_g(cur + 0xdu) == 0u) {
-        const uint32_t key = isaac_r32(key_ptr_va);
         for (unsigned step = 0u; step < 256u; ++step) {
             if (isaac_r32(cur + 0x10u) < key) {
                 cur = isaac_r32(cur + 8u);
@@ -2022,13 +2070,14 @@ uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va) {
                 cand = cur;
                 cur = isaac_r32(cur);
             }
-            if (!isaac_fast_guest_range(cur, 0x14u)) return 0u;
+            if (cur == sentinel) break;
+            if (!fast_guest_ok(cur, 0x14u)) return 0u;
             if (*(const uint8_t *)isaac_g(cur + 0xdu) != 0u) break;
             if (step == 255u) return 0u;
         }
     }
-    if (*(const uint8_t *)isaac_g(cand + 0xdu) == 0u &&
-        isaac_r32(key_ptr_va) >= isaac_r32(cand + 0x10u)) {
+    if (cand != sentinel && *(const uint8_t *)isaac_g(cand + 0xdu) == 0u &&
+        key >= isaac_r32(cand + 0x10u)) {
         return cand;
     }
     return sentinel;
@@ -2140,15 +2189,32 @@ int isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
         if (valid_bits < 10) {
             /* Max 4 bytes needed to bring valid_bits from 0..9 to > 24. */
             if (bytes_in_seg < 4u || stream_rem < 4u) break;
-            if (valid_bits == 0) acc = 0u;
-            do {
-                uint32_t b = *sp++;
-                --stream_rem;
-                --bytes_in_seg;
-                ++total_bytes;
-                acc += b << (unsigned)valid_bits;
-                valid_bits += 8;
-            } while (valid_bits <= 24);
+            if (valid_bits == 0) {
+                uint32_t w;
+                memcpy(&w, sp, 4u);
+                acc = w;
+                sp += 4;
+                stream_rem -= 4u;
+                bytes_in_seg -= 4u;
+                total_bytes += 4u;
+                valid_bits = 32;
+            } else if (valid_bits <= 8) {
+                uint32_t b3 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8) | ((uint32_t)sp[2] << 16);
+                acc += b3 << (unsigned)valid_bits;
+                sp += 3;
+                stream_rem -= 3u;
+                bytes_in_seg -= 3u;
+                total_bytes += 3u;
+                valid_bits += 24;
+            } else {
+                uint32_t b2 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8);
+                acc += b2 << 9u;
+                sp += 2;
+                stream_rem -= 2u;
+                bytes_in_seg -= 2u;
+                total_bytes += 2u;
+                valid_bits = 25;
+            }
         }
         const int16_t z = fast_huff[acc & 0x3ffu];
         if (z < 0 || (uint32_t)z >= entries) break;
@@ -2169,26 +2235,36 @@ int isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
             }
         } else {
             int32_t i = 0;
+#define FAST_ADD_Z(dst_ref, v_bits) do { \
+                uint32_t _vb = (v_bits), _ob = (dst_ref); \
+                if (__builtin_expect(((_vb & 0x7f800000u) != 0x7f800000u) & ((_ob & 0x7f800000u) != 0x7f800000u), 1)) { \
+                    uint32_t _vn = (_vb == 0x80000000u) ? 0u : _vb, _rb; \
+                    float _fa, _fb, _fr; \
+                    memcpy(&_fa, &_vn, 4); memcpy(&_fb, &_ob, 4); \
+                    _fr = _fa + _fb; \
+                    memcpy(&_rb, &_fr, 4); \
+                    (dst_ref) = _rb; \
+                } else { \
+                    (dst_ref) = isaac_fast_pack_add32(isaac_fast_pack_add32(_vb, 0u), _ob); \
+                } \
+            } while (0)
             if (c_inter == 1) {
-                uint32_t val = isaac_fast_pack_add32(v[0], 0u);
-                out1[p_inter] = isaac_fast_pack_add32(val, out1[p_inter]);
+                FAST_ADD_Z(out1[p_inter], v[0]);
                 c_inter = 0;
                 ++p_inter;
                 i = 1;
             }
             for (; i + 1 < dims; i += 2) {
-                uint32_t v0 = isaac_fast_pack_add32(v[i], 0u);
-                out0[p_inter] = isaac_fast_pack_add32(v0, out0[p_inter]);
-                uint32_t v1 = isaac_fast_pack_add32(v[i + 1], 0u);
-                out1[p_inter] = isaac_fast_pack_add32(v1, out1[p_inter]);
+                FAST_ADD_Z(out0[p_inter], v[i]);
+                FAST_ADD_Z(out1[p_inter], v[i + 1]);
                 ++p_inter;
             }
             if (i < dims) {
-                uint32_t val = isaac_fast_pack_add32(v[i], 0u);
                 uint32_t *dst = (c_inter == 0 ? out0 : out1) + p_inter;
-                *dst = isaac_fast_pack_add32(val, *dst);
+                FAST_ADD_Z(*dst, v[i]);
                 if (++c_inter == 2) { c_inter = 0; ++p_inter; }
             }
+#undef FAST_ADD_Z
         }
         total_decode -= dims;
     }
@@ -2361,4 +2437,377 @@ int32_t isaac_fast_x87_trunc_i32(double d) {
     int64_t v = isaac_fast_x87_trunc_i64(d);
     if (v < (int64_t)INT32_MIN || v > (int64_t)INT32_MAX) return INT32_MIN;
     return (int32_t)v;
+}
+
+/* ========================================================================== *
+ *  Wave 2 Fastpaths (Release 30): HasCollectible, KAGE_alloc, GetRenderZ,
+ *  6a8120, SmartPointer Copy/Dtor, RoomDescriptor init loop.
+ * ========================================================================== */
+
+/* Entity_Player::HasCollectible(int id, bool ignoreModifiers) -- 0x007706e0.
+ * Returns 0 or 1 on exact fast path, or -1 to fall back to the lifted body. */
+int isaac_fast_has_collectible(uint32_t self, int32_t id, uint32_t ignore_mod) {
+    if (id <= 0 || !fast_guest_ok(self, 0x2f00u)) return -1;
+    const uint32_t mgr = isaac_r32(0x00c7169cu);
+    if (!fast_guest_ok(mgr, 0x2a410u)) return -1;
+    /* ItemConfig::GetCollectible(id) at mgr + 0x2a404 (id > 0) */
+    const uint32_t ic_b = isaac_r32(mgr + 0x2a404u), ic_e = isaac_r32(mgr + 0x2a408u);
+    if (ic_e < ic_b) return -1;
+    const int32_t ic_n = (int32_t)(ic_e - ic_b) >> 2;
+    if (id >= ic_n) return 0;
+    if (!fast_guest_ok(ic_b + (uint32_t)id * 4u, 4u)) return -1;
+    if (isaac_r32(ic_b + (uint32_t)id * 4u) == 0u) return 0;
+    /* Rare player modes/overrides stay lifted */
+    if (isaac_r32(self + 0x2cu) == 1u) return -1;
+    if (isaac_r8(self + 0x20a9u) != 0u) return -1;
+    if (isaac_r32(self + 0x2ef4u) == (uint32_t)id) return -1;
+    const uint32_t arr = isaac_r32(self + 0x16c8u), arr_e = isaac_r32(self + 0x16ccu);
+    if (!arr || arr_e <= arr || (uint32_t)id * 4u >= arr_e - arr
+        || !fast_guest_ok(arr + (uint32_t)id * 4u, 4u))
+        return -1;
+    const int32_t cnt = (int32_t)isaac_r32(arr + (uint32_t)id * 4u);
+    if (ignore_mod != 0u) return cnt > 0 ? 1 : 0;
+    /* 0x00770b45: disabled non-0x8000 items; 0x00770b0c: parent-player delegation
+     * (self+0x170 is m_InEntityList==1 for every active entity; delegation only
+     * runs when self+0x1e6c != NULL); 0x00770b70: Lemegeton wisp map. */
+    if (isaac_r8(self + 0x202cu) != 0u || isaac_r32(self + 0x1f84u) != 0u)
+        return -1;
+    if (isaac_r8(self + 0x170u) != 0u && isaac_r32(self + 0x1e6cu) != 0u)
+        return -1;
+    /* 0x00771200 only reads mgr+0x4b3d8 / returns true for these 8 characters. */
+    const uint32_t ptype = isaac_r32(self + 0x13c0u);
+    if (ptype <= 18u && ((1u << ptype) & ((1u << 2) | (1u << 5) | (1u << 6) | (1u << 8)
+                                         | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 18))))
+        return -1;
+    switch (id) {
+    case 0x003: case 0x009: case 0x03b: case 0x076: case 0x099: case 0x0b6:
+    case 0x0e0: case 0x0e7: case 0x101: case 0x131: case 0x139: case 0x147:
+    case 0x148: case 0x14a: case 0x23a: case 0x254:
+        return -1;
+    default: break;
+    }
+    /* 0x00770a7e -> 0x007db860 can only return > 8 when innate byte [0x8f] > 8. */
+    const uint32_t ib = isaac_r32(self + 0x1fd4u), ie = isaac_r32(self + 0x1fd8u);
+    if (ie > ib && (ie - ib) > 0x8fu) {
+        if (!fast_guest_ok(ib + 0x8fu, 1u) || isaac_r8(ib + 0x8fu) > 8u) return -1;
+    }
+    /* With self+0x202c==0, self+0x20a9==0, self+0x2ef4!=id, id!=0x14a, no
+     * remaining branch can clear a positive inventory count. */
+    if (cnt > 0) return 1;
+    if (id == (int32_t)isaac_r32(self + 0x1390u) || id == (int32_t)isaac_r32(self + 0x1388u))
+        return -1;
+    if ((int32_t)isaac_r32(self + 0x1fb8u) == id) return 1;
+    /* Innate items byte vector at self + 0x1fc8 (begin +0x1fd4, end +0x1fd8) */
+    if (ie > ib && (uint32_t)id < ie - ib) {
+        if (!fast_guest_ok(ib + (uint32_t)id, 1u)) return -1;
+        if (isaac_r8(ib + (uint32_t)id) > 0u) return 1;
+    }
+    /* Active item slots at self + 0x1580, stride 0x20 (4 slots) */
+    if ((int32_t)isaac_r32(self + 0x1580u) == id || (int32_t)isaac_r32(self + 0x15a0u) == id
+        || (int32_t)isaac_r32(self + 0x15c0u) == id || (int32_t)isaac_r32(self + 0x15e0u) == id)
+        return 1;
+    /* TemporaryEffects at self + 0x1508 (disabled byte +0x1519, list [+0x150c..+0x1510) stride 16) */
+    if (isaac_r8(self + 0x1519u) == 0u) {
+        const uint32_t tp = isaac_r32(self + 0x150cu), te = isaac_r32(self + 0x1510u);
+        if (te > tp) {
+            if (((te - tp) & 15u) != 0u || !fast_guest_ok(tp, te - tp)) return -1;
+            for (uint32_t p = tp; p < te; p += 16u) {
+                const uint32_t cfg = isaac_r32(p);
+                if (!fast_guest_ok(cfg, 8u)) return -1;
+                const uint32_t ty = isaac_r32(cfg);
+                if ((ty == 1u || ty == 3u || ty == 4u) && (int32_t)isaac_r32(cfg + 4u) == id)
+                    return -1; /* let 0x7307b0 / lifted decide */
+            }
+        }
+    }
+    return 0;
+}
+
+/* 0x006a8120: float Y -> integer render Z base (floorf(x*100 + 10030 + 0.5), maxss 10000). */
+int isaac_fast_6a8120(float x, uint32_t *out) {
+    float t = x * 100.0f;
+    t += 10030.0f;
+    t += 0.5f;
+    t = (float)floor((double)t);
+    if (!(t > 10000.0f)) t = 10000.0f; /* exact maxss(t, 10000.0f) incl. NaN */
+    if (t >= 4294967296.0f) return 0;
+    *out = (uint32_t)t;
+    return 1;
+}
+
+/* Entity::GetRenderZ (0x006b1000): thiscall, plain ret, EAX = render Z. */
+int isaac_fast_get_render_z(uint32_t self, uint32_t *out) {
+    if (!fast_guest_ok(self, 0x360u)) return 0;
+    const uint32_t mode = isaac_r32(self + 0x35cu);
+    if (mode == 0u) {
+        int32_t a = (int32_t)isaac_r32(self + 0x354u) + 0x64 + (int32_t)(isaac_r32(self + 0x20u) & 0x3ffu);
+        int32_t c = a < 0x1387 ? a : 0x1387;
+        *out = (uint32_t)(c > 0 ? c : 0);
+        return 1;
+    }
+    if (mode == 1u) {
+        int32_t a = (int32_t)isaac_r32(self + 0x354u) + 0x13ec + (int32_t)(isaac_r32(self + 0x20u) & 0x3ffu);
+        int32_t c = a < 0x270f ? a : 0x270f;
+        *out = (uint32_t)(c > 0x1388 ? c : 0x1388);
+        return 1;
+    }
+    const uint32_t game = isaac_r32(0x00c71678u);
+    if (!fast_guest_ok(game + 0x18300u, 4u)) return 0;
+    const uint32_t room = isaac_r32(game + 0x18300u);
+    if (!fast_guest_ok(room + 8u, 4u)) return 0;
+    if (isaac_r32(room + 8u) == 0x10u) {
+        int32_t c = (int32_t)isaac_r32(self + 0x354u) + 0x272e + (int32_t)(isaac_r32(self + 0x20u) & 0x3ffu);
+        *out = (uint32_t)(c > 0x2710 ? c : 0x2710);
+        return 1;
+    }
+    float a, b;
+    memcpy(&a, isaac_g(self + 0x358u), 4);
+    memcpy(&b, isaac_g(self + 0x340u), 4);
+    uint32_t z = 0u;
+    if (!isaac_fast_6a8120(a + b, &z)) return 0;
+    int32_t c = (int32_t)(isaac_r32(self + 0x354u) + z);
+    *out = (uint32_t)(c > 0x2710 ? c : 0x2710);
+    return 1;
+}
+
+/* KAGE SmartPointer copy-construct (0x0040c550): ECX = dst, [esp+4] = src, ret 4. */
+int isaac_fast_sp_copy(uint32_t dst, uint32_t src) {
+    if (!fast_guest_ok(dst, 8u) || !fast_guest_ok(src, 8u)) return 0;
+    const uint32_t ptr = isaac_r32(src), h = isaac_r32(src + 4u);
+    if (h == 0u) {
+        isaac_w32(dst, 0u);
+        isaac_w32(dst + 4u, 0u);
+        return 1;
+    }
+    if (dst == h || (dst + 8u > h && h + 0x18u > dst)) return 0;
+    if (!fast_guest_ok(h, 0x18u)) return 0;
+    const uint32_t vt = isaac_r32(h);
+    if (!fast_guest_ok(vt, 0x10u) || isaac_r32(vt + 4u) != 0x0040c6b0u) return 0;
+    if (!isaac_fast_mutex_std(h + 8u)) return 0;
+    const uint16_t cnt = isaac_r16(h + 4u);
+    if (cnt != 0u && isaac_r32(vt + 8u) != 0x0040c690u) return 0;
+    isaac_w32(dst, 0u);
+    isaac_w32(dst + 4u, 0u);
+    isaac_fast_mutex_take(h + 8u);
+    isaac_fast_mutex_drop(h + 8u);
+    if (cnt != 0u) {
+        isaac_fast_mutex_take(h + 8u);
+        isaac_w16(h + 4u, (uint16_t)(isaac_r16(h + 4u) + 1u));
+        isaac_fast_mutex_drop(h + 8u);
+        isaac_w32(dst + 4u, h);
+        isaac_w32(dst, ptr);
+    }
+    return 1;
+}
+
+/* KAGE SmartPointer destructor (0x0040c440): ECX = self, plain ret. */
+int isaac_fast_sp_dtor(uint32_t self) {
+    if (!fast_guest_ok(self, 8u)) return 0;
+    const uint32_t h = isaac_r32(self + 4u);
+    if (h == 0u) return 1;
+    if (!fast_guest_ok(h, 0x18u)) return 0;
+    const uint32_t vt = isaac_r32(h);
+    if (!fast_guest_ok(vt, 0x10u) || isaac_r32(vt + 0xcu) != 0x0040c630u) return 0;
+    if (!isaac_fast_mutex_std(h + 8u)) return 0;
+    const uint16_t cnt = isaac_r16(h + 4u);
+    if (cnt <= 2u) return 0; /* cnt==1 destroys; cnt==2 leaves 1 -> owner check may fire */
+    const uint32_t cb = isaac_r32(0x00c7163cu);
+    if (cb != 0u && cb != 0x00a12240u) return 0;
+    isaac_fast_mutex_take(h + 8u);
+    isaac_w16(h + 4u, (uint16_t)(cnt - 1u));
+    isaac_fast_mutex_drop(h + 8u);
+    if (cb == 0x00a12240u) {
+        isaac_fast_mutex_take(h + 8u);
+        isaac_fast_mutex_drop(h + 8u);
+    }
+    return 1;
+}
+
+/* RoomDescriptor ctor init loop (0x006ef660..0x006ef69a): 448 x 32-byte entries. */
+int isaac_fast_roomdesc_init(uint32_t ptr, uint32_t count) {
+    if (!count || count > 0x10000u || !fast_guest_ok(ptr, count * 0x20u)) return 0;
+    uint8_t *p = (uint8_t *)isaac_g(ptr);
+    for (uint32_t i = 0; i < count; ++i, p += 0x20u) {
+        const uint32_t z = 0u, seed = 0x16a9de81u;
+        memcpy(p + 0x00u, &z, 4);
+        memcpy(p + 0x04u, &z, 4);
+        memcpy(p + 0x08u, &z, 4);
+        memcpy(p + 0x0cu, &z, 4);
+        memcpy(p + 0x10u, &seed, 4);
+        memcpy(p + 0x14u, &z, 4);
+        p[0x18u] = 0u;
+        memcpy(p + 0x1cu, &seed, 4);
+    }
+    return 1;
+}
+
+/* ========================================================================== *
+ *  Wave 3 Fastpaths (Release 30): ANM2::GetTexture (0x00408590),
+ *  ANM2::RenderLayer early-skip (0x00409120), quad pixel-snap (0x00a6758a),
+ *  EntityList::Add render-Z scan (0x004185a6), stb_vorbis copy_samples
+ *  (0x00aa7e80).
+ * ========================================================================== */
+
+/* ANM2::SpriteSheet::GetTexture (0x00408590): thiscall(self, out), ret 4.
+ * When filter/wrap modes already match (99.99% of calls), copies SmartPointer
+ * directly via isaac_fast_sp_copy. */
+int isaac_fast_anm2_get_tex(uint32_t self, uint32_t out) {
+    if (!fast_guest_ok(self, 0xa0u)) return 0;
+    const uint32_t tex = isaac_r32(self + 0x98u);
+    if (tex != 0u) {
+        if (!fast_guest_ok(tex, 0x40u)) return 0;
+        if (isaac_r32(tex + 0x30u) != isaac_r32(self + 0x20u) ||
+            isaac_r32(tex + 0x34u) != isaac_r32(self + 0x24u) ||
+            isaac_r32(tex + 0x38u) != isaac_r32(self + 0x28u) ||
+            isaac_r32(tex + 0x3cu) != isaac_r32(self + 0x2cu))
+            return 0;
+    }
+    return isaac_fast_sp_copy(out, self + 0x98u);
+}
+
+/* ANM2::RenderLayer early exit (0x00409120): returns 1 iff the layer exits
+ * immediately at 0x00409878 with zero observable side effects. */
+int isaac_fast_anm2_render_layer_skip(uint32_t layer, uint32_t frame, uint32_t anm2) {
+    if (!fast_guest_ok(layer, 0x10u)) return 0;
+    if (isaac_r8(layer + 0xcu) == 0u) return 1;
+    const int32_t fr = (int32_t)frame;
+    if (fr < 0 || fr >= (int32_t)isaac_r32(layer + 8u)) return 1;
+    const uint32_t fptr = isaac_r32(layer + 4u) + (uint32_t)fr * 0x6cu;
+    if (!fast_guest_ok(fptr, 0x30u)) return 0;
+    if (isaac_r8(fptr + 0x2cu) == 0u) return 1;
+    if (!fast_guest_ok(anm2, 0x114u)) return 0;
+    const uint32_t sidx = isaac_r32(layer);
+    if (sidx >= 0x10000u) return 0;
+    const uint32_t sheet = isaac_r32(anm2 + 0x7cu) + sidx * 0xa0u;
+    if (!fast_guest_ok(sheet, 0xa0u)) return 0;
+    if (isaac_r8(sheet + 0x74u) == 0u) return 1;
+    const uint32_t tex = isaac_r32(sheet + 0x98u);
+    const uint32_t h = isaac_r32(sheet + 0x9cu);
+    if (tex == 0u && h == 0u) return 1;
+    if (tex != 0u &&
+        (((isaac_r32(anm2 + 0x110u) | isaac_r32(sheet + 0x8cu)) & 4u) != 0u) &&
+        isaac_r8(0x00c7977eu) == 0u) {
+        /* 0x00408590 + 0x0040c440 before the flag-4 check leave state untouched
+         * when filter/wrap already match and handle refcount >= 2 (or h == 0). */
+        if (!fast_guest_ok(tex, 0x40u)) return 0;
+        if (isaac_r32(tex + 0x30u) != isaac_r32(sheet + 0x20u) ||
+            isaac_r32(tex + 0x34u) != isaac_r32(sheet + 0x24u) ||
+            isaac_r32(tex + 0x38u) != isaac_r32(sheet + 0x28u) ||
+            isaac_r32(tex + 0x3cu) != isaac_r32(sheet + 0x2cu))
+            return 0;
+        if (h != 0u) {
+            if (!fast_guest_ok(h, 0x18u)) return 0;
+            const uint32_t vt = isaac_r32(h);
+            if (!fast_guest_ok(vt, 0x10u) ||
+                isaac_r32(vt + 4u) != 0x0040c6b0u ||
+                isaac_r32(vt + 8u) != 0x0040c690u ||
+                isaac_r32(vt + 0xcu) != 0x0040c630u ||
+                !isaac_fast_mutex_std(h + 8u) ||
+                isaac_r16(h + 4u) < 2u)
+                return 0;
+            const uint32_t cb = isaac_r32(0x00c7163cu);
+            if (cb != 0u && cb != 0x00a12240u) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Vertex packer pixel-snap (0x00a6758a..0x00a676f3 inside 0x00a671b0):
+ * replaces 4-8 indirect roundf calls + x87 fdiv/fstp with native C roundf. */
+void isaac_fast_entity_quad_snap(uint32_t quad_va, uint32_t s1_bits, uint32_t s2_bits) {
+    float q[8];
+    memcpy(q, isaac_g(quad_va), 32);
+    if (q[0] == q[4]) {
+        float s1, s2;
+        memcpy(&s1, &s1_bits, 4);
+        memcpy(&s2, &s2_bits, 4);
+        const float v0 = roundf(q[0] * s1) / s2;
+        const float v1 = roundf(q[1] * s1) / s2;
+        const float v2 = roundf(q[6] * s1) / s2;
+        const float v3 = roundf(q[7] * s1) / s2;
+        q[0] = v0; q[4] = v0;
+        q[1] = v1; q[3] = v1;
+        q[2] = v2; q[6] = v2;
+        q[5] = v3; q[7] = v3;
+        memcpy(isaac_g(quad_va), q, 32);
+    }
+}
+
+/* EntityList::Add render-Z sorted insertion scan (0x004185a6..0x004185d4):
+ * hoists new_ent->GetRenderZ() out of the O(N) loop and calls
+ * isaac_fast_get_render_z directly. Returns 0 without side effects if any
+ * entity overrides vtable+0x34 != 0x006b1000. */
+int isaac_fast_entitylist_find_z_slot(uint32_t list_va, uint32_t ent_va, uint32_t *out_idx) {
+    if (!fast_guest_ok(list_va, 0x60u) || !fast_guest_ok(ent_va, 4u)) return 0;
+    const uint32_t n = isaac_r32(list_va + 0x5cu);
+    if (n == 0u) { *out_idx = 0u; return 1; }
+    const uint32_t arr = isaac_r32(list_va + 0x54u);
+    if (n > 0x100000u || !fast_guest_ok(arr, n * 4u)) return 0;
+    const uint32_t nvt = isaac_r32(ent_va);
+    if (!fast_guest_ok(nvt + 0x34u, 4u) || isaac_r32(nvt + 0x34u) != 0x006b1000u) return 0;
+    uint32_t new_z = 0u;
+    if (!isaac_fast_get_render_z(ent_va, &new_z)) return 0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t cur = isaac_r32(arr + i * 4u);
+        if (!fast_guest_ok(cur, 4u)) return 0;
+        const uint32_t cvt = isaac_r32(cur);
+        if (!fast_guest_ok(cvt + 0x34u, 4u) || isaac_r32(cvt + 0x34u) != 0x006b1000u) return 0;
+        uint32_t cur_z = 0u;
+        if (!isaac_fast_get_render_z(cur, &cur_z)) return 0;
+        if (new_z <= cur_z) { *out_idx = i; return 1; }
+    }
+    *out_idx = n;
+    return 1;
+}
+
+/* stb_vorbis copy_samples (0x00aa7e80): exact bit-for-bit float->int16 bias
+ * trick (+384.0f, +0xbc400000, clamp [-32768..32767]) and channel interleave
+ * for the direct path (channels == num_c || channels > 2 || num_c > 6). */
+int isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_c,
+                                 uint32_t data_pp, int32_t d_offset, int32_t len) {
+    if (channels != num_c && channels <= 2 && num_c <= 6) return 0;
+    if (len <= 0) return 1;
+    if (channels <= 0 || channels > 8 || num_c < 0 || num_c > 8 || d_offset < 0) return 0;
+    const int32_t n = num_c < channels ? num_c : channels;
+    const uint64_t out_bytes = (uint64_t)(uint32_t)len * (uint64_t)(uint32_t)channels * 2ull;
+    if (out_bytes > 0x4000000u || !fast_guest_ok(buf_va, (uint32_t)out_bytes)) return 0;
+    if (n > 0 && !fast_guest_ok(data_pp, (uint32_t)n * 4u)) return 0;
+    const float *ch[8];
+    const uint64_t need_floats = (uint64_t)(uint32_t)d_offset + (uint64_t)(uint32_t)len;
+    if (need_floats > 0x1000000u) return 0;
+    for (int32_t c = 0; c < n; ++c) {
+        const uint32_t pva = isaac_r32(data_pp + (uint32_t)c * 4u);
+        if (!fast_guest_ok(pva, (uint32_t)(need_floats * 4ull))) return 0;
+        ch[c] = (const float *)isaac_g(pva) + d_offset;
+    }
+    int16_t *dst = (int16_t *)isaac_g(buf_va);
+    if (n == 2 && channels == 2) {
+        const float *c0 = ch[0], *c1 = ch[1];
+        for (int32_t j = 0; j < len; ++j) {
+            float v0 = c0[j] + 384.0f, v1 = c1[j] + 384.0f;
+            int32_t b0, b1;
+            memcpy(&b0, &v0, 4); memcpy(&b1, &v1, 4);
+            int32_t s0 = (int32_t)((uint32_t)b0 + 0xbc400000u);
+            int32_t s1 = (int32_t)((uint32_t)b1 + 0xbc400000u);
+            if ((uint32_t)(s0 + 0x8000) > 0xffffu) s0 = ((s0 >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+            if ((uint32_t)(s1 + 0x8000) > 0xffffu) s1 = ((s1 >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+            dst[0] = (int16_t)s0;
+            dst[1] = (int16_t)s1;
+            dst += 2;
+        }
+        return 1;
+    }
+    for (int32_t j = 0; j < len; ++j) {
+        for (int32_t c = 0; c < n; ++c) {
+            float v = ch[c][j] + 384.0f;
+            int32_t b;
+            memcpy(&b, &v, 4);
+            int32_t s = (int32_t)((uint32_t)b + 0xbc400000u);
+            if ((uint32_t)(s + 0x8000) > 0xffffu) s = ((s >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+            *dst++ = (int16_t)s;
+        }
+        for (int32_t c = n; c < channels; ++c) *dst++ = 0;
+    }
+    return 1;
 }

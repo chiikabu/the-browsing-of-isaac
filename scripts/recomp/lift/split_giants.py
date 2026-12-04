@@ -41,10 +41,10 @@ import re
 import sys
 from pathlib import Path
 
-SPLIT_MIN_LINES = 60000
-SPLIT_PART_LINES = 25000
+SPLIT_MIN_LINES = 18000
+SPLIT_PART_LINES = 9000
 MARK = "/* LIFT-SPLIT"
-VERSION = "v2"           # v2: a part ends with a jump to the next part (fall-through), parts are noinline
+VERSION = "v3"           # v3: lower thresholds (18k/9k) to kill first-call V8 Liftoff compile freezes; preserves __lifted wrappers on re-split
 
 RE_FN = re.compile(r"^void (sub_[0-9a-f]{8}[A-Za-z0-9_]*)\(CpuState \*restrict s\) \{$")
 RE_ROOT = re.compile(r"^  (uint(?:8|16|32|64)_t) ([A-Za-z_]\w*) = s->\2;$")
@@ -59,10 +59,11 @@ class SplitSkip(Exception):
     pass
 
 
-def split_function(name, lines, part_lines):
+def split_function(name, lines, part_lines, sym_prefix=None):
     """lines: the function's lines from the header to the closing brace (no line endings).
     Returns the replacement lines, or raises SplitSkip."""
     assert RE_FN.match(lines[0]) and lines[-1] == "}"
+    pfx = sym_prefix or name
     start = int(name[4:12], 16)
     i = 1
     roots, others = [], []          # (type, name) ; other decl lines verbatim with their identifier
@@ -124,7 +125,7 @@ def split_function(name, lines, part_lines):
     spill = "".join("s->%s = %s; " % (r, r) for _, r in roots)
     out = []
     out.append("extern uint32_t g_reentry_eip;")
-    out.append("static uint32_t %s__pend, %s__next;" % (name, name))
+    out.append("static uint32_t %s__pend, %s__next;" % (pfx, pfx))
     for pi, p in enumerate(parts):
         text = "\n".join(p)
         used = set(RE_IDENT.findall(text))
@@ -139,9 +140,9 @@ def split_function(name, lines, part_lines):
                     return m.group(0)
                 if tgt.startswith("P_"):
                     raise SplitSkip("a sub-label jump crosses a cut (%s)" % tgt)
-                return "{ %s%s__next = 0x%su; %s__pend = 1u; return; }" % (spill, name, tgt[2:], name)
+                return "{ %s%s__next = 0x%su; %s__pend = 1u; return; }" % (spill, pfx, tgt[2:], pfx)
             rewritten.append(RE_GOTO.sub(rep, l))
-        out.append("static void __attribute__((noinline)) %s__p%d(CpuState *restrict s, uint32_t nb) {" % (name, pi))
+        out.append("static void __attribute__((noinline)) %s__p%d(CpuState *restrict s, uint32_t nb) {" % (pfx, pi))
         for t, r in roots:
             out.append("  %s %s = s->%s;" % (t, r, r))
         for ident, decl in others:
@@ -160,23 +161,25 @@ def split_function(name, lines, part_lines):
             # the next one without a goto; a cut between them must not fall off
             # the part, so the part ends with a jump to the next part's first label
             first = next(RE_LBL.match(l).group(1) for l in parts[pi + 1] if RE_LBL.match(l))
-            out.append("  { %s%s__next = 0x%su; %s__pend = 1u; return; }   /* fall-through across the cut */" % (spill, name, first, name))
+            out.append("  { %s%s__next = 0x%su; %s__pend = 1u; return; }   /* fall-through across the cut */" % (spill, pfx, first, pfx))
         out.append("}")
+    if name != pfx:
+        out.append("void %s(CpuState *restrict s);" % name)
     out.append("void %s(CpuState *restrict s) {   %s %s %s: %d parts, %d lines */" % (name, MARK, VERSION, name, len(parts), len(body)))
     out.append("  uint32_t nb = 0x%08xu;" % start)
     out.append("  if (g_reentry_eip != 0u) { nb = g_reentry_eip; g_reentry_eip = 0u; }")
     out.append("  for (;;) {")
-    out.append("    %s__pend = 0u;" % name)
+    out.append("    %s__pend = 0u;" % pfx)
     out.append("    switch (nb) {")
     for pi, p in enumerate(parts):
         cases = ["case 0x%su:" % RE_LBL.match(l).group(1) for l in p if RE_LBL.match(l)]
         for k in range(0, len(cases), 8):
             out.append("    " + " ".join(cases[k:k + 8]))
-        out.append("      %s__p%d(s, nb); break;" % (name, pi))
+        out.append("      %s__p%d(s, nb); break;" % (pfx, pi))
     out.append("    default: recomp_unreachable(s, nb); return;")
     out.append("    }")
-    out.append("    if (!%s__pend) return;" % name)
-    out.append("    nb = %s__next;" % name)
+    out.append("    if (!%s__pend) return;" % pfx)
+    out.append("    nb = %s__next;" % pfx)
     out.append("  }")
     out.append("}")
     return out
@@ -185,14 +188,15 @@ def split_function(name, lines, part_lines):
 RE_PEND = re.compile(r"^static uint32_t (sub_[0-9a-f]{8}[A-Za-z0-9_]*)__pend, \1__next;$")
 
 
-def unsplit_function(name, region):
+def unsplit_function(name, region, tramp_name=None):
     """The inverse of split_function on a region (from the __pend line to the
     trampoline's closing brace): the function as the lifter left it, minus the
     re-entry guard (the trampoline's job now) -- the input for a re-split."""
+    tname = tramp_name or name
     roots, others, seen, body = [], [], set(), []
     xpart = re.compile(r"\{ (?:s->\w+ = \w+; )+%s__next = 0x([0-9a-f]{8})u; %s__pend = 1u; return; \}" % (name, name))
     i = 1
-    while i < len(region) and not region[i].startswith("void %s(CpuState *restrict s) {" % name):
+    while i < len(region) and not region[i].startswith("void %s(CpuState *restrict s) {" % tname):
         if region[i].startswith("static void") and ("%s__p" % name) in region[i]:
             i += 1
             while i < len(region) and (RE_ROOT.match(region[i]) or RE_UNIQ.match(region[i]) or RE_BIG.match(region[i])):
@@ -220,7 +224,7 @@ def unsplit_function(name, region):
             i += 1
     if not roots:
         raise SplitSkip("no parts to unsplit")
-    fn = ["void %s(CpuState *restrict s) {" % name]
+    fn = ["void %s(CpuState *restrict s) {" % tname]
     fn += ["  %s %s = s->%s;" % (t, r, r) for t, r in roots]
     fn += others
     fn.append("  (void)0;")
@@ -262,9 +266,10 @@ def split_text(text, min_lines, part_lines, log=None):
                 if out and out[-1] == "extern uint32_t g_reentry_eip;":
                     out.pop()
                 try:
-                    fn = unsplit_function(name, lines[i:k + 1])
-                    rep = split_function(name, fn, part_lines)
-                    done.append((name, sum(1 for l in rep if l.startswith("static void") and ("%s__p" % name) in l), len(fn)))
+                    tramp_name = ("%s__lifted" % name) if lines[j].startswith("void %s__lifted(" % name) else name
+                    fn = unsplit_function(name, lines[i:k + 1], tramp_name=tramp_name)
+                    rep = split_function(tramp_name, fn, part_lines, sym_prefix=name)
+                    done.append((tramp_name, sum(1 for l in rep if l.startswith("static void") and ("%s__p" % name) in l), len(fn)))
                     out.extend(rep)
                 except SplitSkip as e:
                     skipped.append((name, "re-split: " + str(e)))

@@ -77,7 +77,7 @@ test('a giant becomes parts and a trampoline; gotos across the cut spill, set th
   assert.ok(!out.includes('if (g_reentry_eip != 0u) {\r\n    uint32_t _rva'), 'the re-entry guard is gone');
   assert.ok(!out.includes('the entry block is not the lowest address'), 'the entry-first goto is gone');
   const tr = out.slice(out.indexOf('void sub_00400100(CpuState'), out.indexOf('void sub_00400200('));
-  assert.ok(tr.includes('/* LIFT-SPLIT v2 sub_00400100: 2 parts'), 'the trampoline is marked with the version');
+  assert.ok(tr.includes('/* LIFT-SPLIT v3 sub_00400100: 2 parts'), 'the trampoline is marked with the version');
   assert.ok(p0.includes('  { s->EAX = EAX; s->ESP = ESP; s->ZF = ZF; sub_00400100__next = 0x00400130u; sub_00400100__pend = 1u; return; }   /* fall-through across the cut */'),
     'a part ends with a jump to the next part: a block that falls through into the next one must not fall off the part');
   assert.ok(!p1.includes('fall-through across the cut'), 'the last part has no tail');
@@ -110,7 +110,7 @@ test('an earlier version of a split is unsplit and redone; the current version i
   run(dir, ['--min', '20', '--part', '8']);
   const v2 = readFileSync(join(dir, 'lifted_000.c'), 'utf8');
   // forge an older version: drop the tails and the noinline, change the marker
-  const v1 = v2.replace(/  \{ [^\n]*fall-through across the cut \*\/\r\n/g, '').replace(/__attribute__\(\(noinline\)\) /g, '').replace('LIFT-SPLIT v2 ', 'LIFT-SPLIT ');
+  const v1 = v2.replace(/  \{ [^\n]*fall-through across the cut \*\/\r\n/g, '').replace(/__attribute__\(\(noinline\)\) /g, '').replace('LIFT-SPLIT v3 ', 'LIFT-SPLIT ');
   assert.notEqual(v1, v2);
   writeFileSync(join(dir, 'lifted_000.c'), v1);
   const report = run(dir, ['--min', '20', '--part', '8']);

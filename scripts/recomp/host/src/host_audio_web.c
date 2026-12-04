@@ -120,6 +120,11 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       node.buffer = e.ab;
       node.playbackRate.value = s.rate;
       node.connect(s.gain);
+      node.onended = function () {
+        node.onended = null;
+        try { node.disconnect(); } catch (x) {}
+        if (e.node === node) e.node = null;
+      };
       var off = offset > 0 && offset < e.ab.duration ? offset : 0;
       node.start(at, off);
       e.node = node; e.at = at; e.dur = (e.ab.duration - off) / s.rate;
@@ -134,8 +139,13 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       for (var i = 0; i < s.entries.length; i++) {
         var e = s.entries[i];
         if (!e.node) continue;
-        if (e.at > now) { try { e.node.stop(); } catch (x) {} e.node = null; e.done = true; n++; }
-        else if (e.at + e.dur > end) end = e.at + e.dur;
+        if (e.at > now) {
+          var tn = e.node;
+          e.node = null; e.done = true; n++;
+          tn.onended = null;
+          try { tn.stop(); } catch (x) {}
+          try { tn.disconnect(); } catch (x) {}
+        } else if (e.at + e.dur > end) end = e.at + e.dur;
       }
       s.next = end;
       A.trimmed += n;
@@ -144,10 +154,20 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
     /* silence a source: every live node, the chain's clock */
     A.silence = function (s) {
       var n = 0;
-      if (s.node) { try { s.node.stop(); } catch (x) {} s.node = null; n++; }
+      if (s.node) {
+        var sn = s.node; s.node = null; n++;
+        sn.onended = null;
+        try { sn.stop(); } catch (x) {}
+        try { sn.disconnect(); } catch (x) {}
+      }
       for (var i = 0; i < s.entries.length; i++) {
         var e = s.entries[i];
-        if (e.node) { try { e.node.stop(); } catch (x) {} e.node = null; n++; }
+        if (e.node) {
+          var en = e.node; e.node = null; n++;
+          en.onended = null;
+          try { en.stop(); } catch (x) {}
+          try { en.disconnect(); } catch (x) {}
+        }
       }
       s.playing = false;
       s.next = 0;
@@ -260,6 +280,11 @@ EM_JS(void, isaac_audio_js_play, (uint32_t src, uint32_t buffer, float gain, flo
     node.loop = !!looping;
     node.playbackRate.value = s.rate;
     node.connect(s.gain);
+    node.onended = function () {
+      node.onended = null;
+      try { node.disconnect(); } catch (x) {}
+      if (s.node === node) s.node = null;
+    };
     node.start(0, offset_sec > 0 ? offset_sec : 0);
     s.node = node;
     A.played++;

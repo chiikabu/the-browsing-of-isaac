@@ -65,12 +65,24 @@ function tintAtlas(img, ink) {
 // ---- the shared half: the game's own art, font and sounds -------------------
 // Both menus below draw with these. opts: { assetsUrl, readAsset(name), log,
 // audioContext() }. readAsset (round 70) is how a build with no server hands
-// over its own files.
-function menuAssets(opts) {
-  const { assetsUrl, readAsset } = opts;
-  const log = opts.log || (() => {});
+// over its own files. Callers sharing the same asset source share one decoded
+// copy of the sheets, tinted canvases and sounds instead of decoding four sets.
+const menuAssetsByUrl = new Map();
+const menuAssetsByReader = new WeakMap();
+function sharedMenuPool(assetsUrl, readAsset) {
+  const key = String(assetsUrl || '');
+  if (typeof readAsset === 'function') {
+    let byUrl = menuAssetsByReader.get(readAsset);
+    if (!byUrl) { byUrl = new Map(); menuAssetsByReader.set(readAsset, byUrl); }
+    if (!byUrl.has(key)) byUrl.set(key, createMenuAssetPool(assetsUrl, readAsset));
+    return byUrl.get(key);
+  }
+  if (!menuAssetsByUrl.has(key)) menuAssetsByUrl.set(key, createMenuAssetPool(assetsUrl, null));
+  return menuAssetsByUrl.get(key);
+}
+function createMenuAssetPool(assetsUrl, readAsset) {
   const A = { menu: null, sheet: null, paper: null, cursor: null, font: null, atlas: null, sounds: new Map() };
-  const st = { ready: false, loading: null };
+  const st = { ready: false, loading: null, soundsLoading: null };
 
   const fetchAsset = async (name, kind) => {
     let blob = null;
@@ -88,39 +100,43 @@ function menuAssets(opts) {
       if (kind === 'buffer') return r.arrayBuffer();
       blob = await r.blob();
     }
+    const url = URL.createObjectURL(blob);
     const img = new Image();
-    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = URL.createObjectURL(blob); });
+    try {
+      await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = url; });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
     return img;
   };
-  const load = () => {
-    if (st.loading) return st.loading;
-    st.loading = (async () => {
-      A.menu = await fetchAsset('menu.json', 'json');
-      [A.sheet, A.paper, A.cursor, A.atlasImg] = await Promise.all([
-        fetchAsset(A.menu.sheet, 'image'), fetchAsset(A.menu.paper, 'image'), fetchAsset(A.menu.cursor, 'image'), fetchAsset(A.menu.font.png, 'image')]);
-      A.font = parseBmfont(await fetchAsset(A.menu.font.fnt, 'buffer'));
-      A.atlas = tintAtlas(A.atlasImg, A.menu.colours.ink);
-      A.atlasLight = tintAtlas(A.atlasImg, [140, 120, 120]);
-      A.atlasWhite = tintAtlas(A.atlasImg, [255, 255, 255]);
-      // the hint papers' blank sheet (a build without it simply has no tags)
-      if (A.menu.widget) { try { A.widget = await fetchAsset(A.menu.widget, 'image'); } catch (e) { log(`[menu] ${e.message}`); } }
-      st.ready = true;
-      // the sounds decode lazily on the first open (the AudioContext exists once the engine runs)
-      const ctx = opts.audioContext && opts.audioContext();
-      if (ctx) {
-        for (const [role, file] of Object.entries(A.menu.sounds)) {
-          try { A.sounds.set(role, await ctx.decodeAudioData(await fetchAsset(file, 'buffer'))); } catch (e) { log(`[menu] sound ${file}: ${e.message}`); }
-        }
+  const loadSounds = (audioContext, log) => {
+    if (!A.menu || !A.menu.sounds || A.sounds.size > 0 || st.soundsLoading) return st.soundsLoading || Promise.resolve();
+    const ctx = audioContext && audioContext();
+    if (!ctx) return Promise.resolve();
+    st.soundsLoading = (async () => {
+      for (const [role, file] of Object.entries(A.menu.sounds)) {
+        try { A.sounds.set(role, await ctx.decodeAudioData(await fetchAsset(file, 'buffer'))); } catch (e) { log(`[menu] sound ${file}: ${e.message}`); }
       }
-    })().catch((e) => { log(`[menu] assets: ${e.message}`); st.loading = null; throw e; });
-    return st.loading;
+    })().finally(() => { st.soundsLoading = null; });
+    return st.soundsLoading;
   };
-  const play = (role) => {
-    try {
-      const ctx = opts.audioContext && opts.audioContext(), buf = A.sounds.get(role);
-      if (!ctx || !buf) return;
-      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination); src.start();
-    } catch (e) { /* sound is decoration */ }
+  const load = (audioContext, log) => {
+    if (!st.loading) {
+      st.loading = (async () => {
+        A.menu = await fetchAsset('menu.json', 'json');
+        [A.sheet, A.paper, A.cursor, A.atlasImg] = await Promise.all([
+          fetchAsset(A.menu.sheet, 'image'), fetchAsset(A.menu.paper, 'image'), fetchAsset(A.menu.cursor, 'image'), fetchAsset(A.menu.font.png, 'image')]);
+        A.font = parseBmfont(await fetchAsset(A.menu.font.fnt, 'buffer'));
+        A.atlas = tintAtlas(A.atlasImg, A.menu.colours.ink);
+        A.atlasLight = tintAtlas(A.atlasImg, [140, 120, 120]);
+        A.atlasWhite = tintAtlas(A.atlasImg, [255, 255, 255]);
+        // the hint papers' blank sheet (a build without it simply has no tags)
+        if (A.menu.widget) { try { A.widget = await fetchAsset(A.menu.widget, 'image'); } catch (e) { log(`[menu] ${e.message}`); } }
+        st.ready = true;
+      })().catch((e) => { log(`[menu] assets: ${e.message}`); st.loading = null; throw e; });
+    }
+    // the sounds decode lazily on the first open (the AudioContext exists once the engine runs)
+    return st.loading.then(() => loadSounds(audioContext, log));
   };
   // text in the font at game scale: returns the width drawn (game px)
   const measure = (text) => { let w = 0, prev = null; for (const ch of text) { const c = A.font.chars.get(ch.codePointAt(0)); if (!c) { w += 6; prev = null; continue; } if (prev !== null) w += A.font.kern.get(prev * 4294967296 + ch.codePointAt(0)) || 0; w += c.xa; prev = ch.codePointAt(0); } return w; };
@@ -152,6 +168,24 @@ function menuAssets(opts) {
     const ctx = el.getContext('2d');
     ctx.imageSmoothingEnabled = false;
     return { el, ctx };
+  };
+  return { A, st, load, loadSounds, measure, drawText, clip, surface };
+}
+function menuAssets(opts) {
+  const log = opts.log || (() => {});
+  const pool = sharedMenuPool(opts.assetsUrl, opts.readAsset);
+  const { A, st, measure, drawText, clip, surface } = pool;
+  const load = () => pool.load(opts.audioContext, log);
+  const play = (role) => {
+    try {
+      const ctx = opts.audioContext && opts.audioContext();
+      if (!ctx) return;
+      const buf = A.sounds.get(role);
+      if (!buf) { if (st.ready) pool.loadSounds(opts.audioContext, log); return; }
+      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+      src.onended = () => { try { src.disconnect(); } catch {} };
+      src.start();
+    } catch (e) { /* sound is decoration */ }
   };
   return { A, load, play, measure, drawText, clip, surface, isReady: () => st.ready };
 }

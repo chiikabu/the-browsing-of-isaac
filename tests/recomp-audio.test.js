@@ -1298,3 +1298,35 @@ test('touch state routes paper menus without blocking and blocks the saves dialo
   assert.equal(state.running, false);
   assert.equal(state.blocked, true);
 });
+
+test('Release 30: AudioBufferSourceNode onended, trim, and silence disconnect finished nodes without leaking refs', () => {
+  const api = backend();
+  const A = api.Module.isaacAudio;
+  stereoChunk(api, 1, 1024, 4800);
+  // Static playback: onended disconnects from source gain and clears s.node
+  api.play(10, 1, 1, 1, 0, 0, 0, 0);
+  const sStatic = A.sources.get(10);
+  assert.ok(sStatic.node, 'static source has an active node');
+  assert.equal(sStatic.gain.inputs.size, 1, 'static node connected to source gain');
+  assert.equal(typeof sStatic.node.onended, 'function', 'onended handler attached');
+  sStatic.node.onended();
+  assert.equal(sStatic.node, null, 'onended clears s.node ref');
+  assert.equal(sStatic.gain.inputs.size, 0, 'onended disconnects node from source gain');
+
+  // Streamed playback: onended clears entry node & disconnects; silence disconnects remaining nodes
+  stereoChunk(api, 2, 1024, 4800);
+  stereoChunk(api, 3, 1024, 4800);
+  api.queue(20, 2);
+  api.queue(20, 3);
+  api.play(20, 0, 1, 1, 0, 1, 0, 0);
+  const sStream = A.sources.get(20);
+  assert.equal(sStream.gain.inputs.size, 2, 'both queued stream nodes connected');
+  const firstNode = sStream.entries[0].node;
+  assert.equal(typeof firstNode.onended, 'function');
+  firstNode.onended();
+  assert.equal(sStream.entries[0].node, null, 'stream onended clears e.node');
+  assert.equal(sStream.gain.inputs.size, 1, 'stream onended disconnects finished chunk');
+  api.stop(20);
+  assert.equal(sStream.entries[1].node, null, 'silence clears remaining stream node');
+  assert.equal(sStream.gain.inputs.size, 0, 'silence disconnects remaining stream node');
+});

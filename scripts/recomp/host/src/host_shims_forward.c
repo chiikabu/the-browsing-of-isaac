@@ -439,6 +439,21 @@ void imp_kernel32__QueryPerformanceFrequency(CpuState *restrict cpu) {
     }
 }
 
+/* KAGE::GetTimeNs (0x00a68490) fastpath: exact same monotonic QPC tick scaled
+ * to nanoseconds (10 MHz -> 100 ns/tick), skipping QPF + 3 lifted CRT helpers. */
+uint64_t isaac_time_qpc_ns(void) {
+    ++g_qpc_queries;
+    uint64_t t;
+    if (g_time_mode == ISAAC_TIME_WALL) {
+        t = wall_ticks();
+        if (t <= g_qpc_ticks) t = g_qpc_ticks + 1;
+        g_qpc_ticks = t;
+    } else {
+        t = ++g_qpc_ticks;
+    }
+    return (uint64_t)(((double)t / (double)ISAAC_QPF_HZ) * 1000000000.0);
+}
+
 #ifdef ISAAC_WEB
 /* Interactive mode (round 25): the game's pacing Sleep becomes a real
  * wall-clock wait -- a JSPI suspension, so the run proceeds in real time and

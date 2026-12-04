@@ -375,6 +375,62 @@ do
   end
   T("POST_PICKUP_COLLISION ran when the player touched a coin (and took it)", seen.pcol and seen.pcol[1] == PickupVariant.PICKUP_COIN and seen.pcol[2] == EntityType.ENTITY_PLAYER,
     (seen.pcol and tostring(seen.pcol[2]) or "not fired") .. ", coins " .. coins .. "->" .. p:GetNumCoins())
+
+  -- Release 30 (issue #25): REPENTOGON table returns on MC_PRE_*_COLLISION.
+  -- CustomHealthAPI (Fiend Folio) returns `{}` on vanilla hearts; it must NOT
+  -- be coerced to truthy `ignore collision` by vanilla's lua_toboolean runner.
+  local dec = REPENTOGON.Extras and REPENTOGON.Extras.Misc and REPENTOGON.Extras.Misc.DecodePreCollision
+  if dec then
+    local function eq2(a1, a2, b1, b2) return a1 == b1 and a2 == b2 end
+    local s1, o1 = dec(nil)
+    local s2, o2 = dec(true)
+    local s3, o3 = dec(false)
+    local s4, o4 = dec({})
+    local s5, o5 = dec({ SkipCollisionEffects = true })
+    local s6, o6 = dec({ SkipCollisionEffects = true, Collide = false })
+    local s7, o7 = dec({ SkipCollisionEffects = true, Collide = true })
+    local s8, o8 = dec({ Collide = false })
+    local s9, o9 = dec({ Collide = true })
+    T("DecodePreCollision maps nil, booleans, and { Collide, SkipCollisionEffects } tables",
+      eq2(s1, o1, false, nil) and eq2(s2, o2, true, 1) and eq2(s3, o3, true, 0)
+      and eq2(s4, o4, false, nil) and eq2(s5, o5, true, 0) and eq2(s6, o6, true, 1)
+      and eq2(s7, o7, true, 0) and eq2(s8, o8, false, 1) and eq2(s9, o9, false, 0))
+  end
+
+  local empty_pre = function() return {} end
+  local post_heart = function(_, pickup, collider)
+    if collider and collider.Type == EntityType.ENTITY_PLAYER then seen.heart_post = true end
+  end
+  m:AddCallback(M.MC_PRE_PICKUP_COLLISION, empty_pre, PickupVariant.PICKUP_HEART)
+  m:AddCallback(M.MC_POST_PICKUP_COLLISION, post_heart, PickupVariant.PICKUP_HEART)
+  p:AddHearts(-2)
+  local hp0 = p:GetHearts()
+  seen.heart_post = false
+  local heart = Isaac.Spawn(EntityType.ENTITY_PICKUP, PickupVariant.PICKUP_HEART, HeartSubType.HEART_FULL, p.Position + Vector(4, 0), Vector(0, 0), nil)
+  for _ = 1, 90 do
+    if p:GetHearts() > hp0 then break end
+    wait(1)
+  end
+  T("MC_PRE_PICKUP_COLLISION returning {} still lets Isaac pick up a red heart and runs POST",
+    p:GetHearts() > hp0 and seen.heart_post == true,
+    "hearts " .. hp0 .. "->" .. p:GetHearts() .. ", post=" .. tostring(seen.heart_post))
+  if heart:Exists() then heart:Remove() end
+  m:RemoveCallback(M.MC_PRE_PICKUP_COLLISION, empty_pre)
+
+  local skip_pre = function() return { SkipCollisionEffects = true, Collide = false } end
+  m:AddCallback(M.MC_PRE_PICKUP_COLLISION, skip_pre, PickupVariant.PICKUP_HEART)
+  p:AddHearts(-2)
+  local hp1 = p:GetHearts()
+  seen.heart_post = false
+  local heart2 = Isaac.Spawn(EntityType.ENTITY_PICKUP, PickupVariant.PICKUP_HEART, HeartSubType.HEART_FULL, p.Position, Vector(0, 0), nil)
+  wait(15)
+  T("MC_PRE_PICKUP_COLLISION returning { SkipCollisionEffects = true, Collide = false } skips pickup and POST",
+    p:GetHearts() == hp1 and seen.heart_post == false,
+    "hearts " .. hp1 .. "->" .. p:GetHearts() .. ", post=" .. tostring(seen.heart_post))
+  if heart2:Exists() then heart2:Remove() end
+  m:RemoveCallback(M.MC_PRE_PICKUP_COLLISION, skip_pre)
+  m:RemoveCallback(M.MC_POST_PICKUP_COLLISION, post_heart)
+  p:AddHearts(2)
 end
 
 -- the mods have loaded, and the layer said so once

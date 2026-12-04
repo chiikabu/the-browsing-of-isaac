@@ -238,6 +238,24 @@ int isaac_lua_index_fast(lua_State *L, lua_CFunction *getter_fn, void **getter_u
     return 3;
 }
 
+/* Direct lookup in main.lua EndClass() newMeta table (upvalue 1 of
+ * lb_endclass_index_native). Matches Lua's `newMeta[k] or oldIndex(self, k)`:
+ * pushes the value and returns 1 when truthy (not nil/false), else 0. */
+int isaac_lua_endclass_lookup(lua_State *L) {
+    const CallInfo *ci = L->ci;
+    if (!ttisCclosure(ci->func)) return 0;
+    CClosure *cl = clCvalue(ci->func);
+    if (cl->nupvalues < 1 || !ttistable(&cl->upvalue[0])) return 0;
+    if (L->top - (ci->func + 1) < 2 || L->stack_last - L->top < 1) return 0;
+    Table *t = hvalue(&cl->upvalue[0]);
+    const TValue *key = ci->func + 2;
+    const TValue *v = ttisshrstring(key) ? luaH_getshortstr(t, tsvalue(key)) : luaH_get(t, key);
+    if (l_isfalse(v)) return 0;
+    setobj2s(L, L->top, v);
+    L->top++;
+    return 1;
+}
+
 /* Direct read-only luabridge __newindex lookup (0x0085cf30).
  * Returns 1 with the setter pushed on top of L's stack; 0 to fall back to
  * the lifted function (missing metatable, non-table __propset, or missing

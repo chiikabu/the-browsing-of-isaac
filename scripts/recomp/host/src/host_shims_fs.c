@@ -124,6 +124,17 @@ static uint32_t g_file_used[FS_FILE_RG];       /* 0 = free */
 static uint32_t g_file_idx[FS_FILE_RG];
 static uint64_t g_file_pos[FS_FILE_RG];
 static uint8_t  g_file_w[FS_FILE_RG], g_file_app[FS_FILE_RG];
+/* Per-open-handle transient read-ahead buffer for ranged packed-mod files:
+ * .stb/.anm2/.xml parsers read 2-4 bytes per fread() (2M+ JSPI pread calls
+ * for 15 MB on Fiend Folio world entry). A 64 KB buffer allocated on demand
+ * and freed on fclose() cuts those crossings by ~1000x with 0 persistent RAM. */
+#define FS_RANGED_BUF 65536u
+static uint8_t *g_file_rbuf[FS_FILE_RG];
+static uint32_t g_file_roff[FS_FILE_RG], g_file_rlen[FS_FILE_RG], g_file_rseq[FS_FILE_RG];
+static void fs_file_rbuf_drop(uint32_t fi) {
+    if (g_file_rbuf[fi]) { free(g_file_rbuf[fi]); g_file_rbuf[fi] = NULL; }
+    g_file_roff[fi] = g_file_rlen[fi] = g_file_rseq[fi] = 0u;
+}
 /* find snapshots */
 static uint32_t g_find_used[FS_FIND_RG];
 static uint32_t g_find_dir[FS_FIND_RG];        /* entry index */
@@ -619,6 +630,50 @@ static uint32_t fs_ranged_read(fs_entry *e, uint64_t pos, uint32_t want, uint8_t
     ++g_ranged_reads; g_ranged_bytes += (uint32_t)n;
     return (uint32_t)n;
 }
+static int fs_key_is_wav(const char *key) {
+    size_t n = strlen(key);
+    return n >= 4u && memcmp(key + n - 4u, ".wav", 4u) == 0;
+}
+/* Buffered read for an open read-only ranged handle `fi`. Skips .wav entries
+ * (so boot WAV header probes never read past mod.heads and trigger WAV pack
+ * loads) and lets the first 2 reads per open pass through directly (preserving
+ * 1-2 read probes verbatim). Subsequent small reads fill a transient 64 KB
+ * buffer freed on fclose(). */
+static uint32_t fs_ranged_read_fd(uint32_t fi, fs_entry *e, uint64_t pos, uint32_t want, uint8_t *dst) {
+    if (!want || pos >= e->size) return 0;
+    if (pos + want > e->size) want = (uint32_t)(e->size - pos);
+    if (g_file_rbuf[fi] && pos >= g_file_roff[fi] && pos + want <= (uint64_t)g_file_roff[fi] + g_file_rlen[fi]) {
+        memcpy(dst, g_file_rbuf[fi] + (uint32_t)(pos - g_file_roff[fi]), want);
+        return want;
+    }
+    if (want >= FS_RANGED_BUF || fs_key_is_wav(e->key))
+        return fs_ranged_read(e, pos, want, dst);
+    if (g_file_rseq[fi] < 2u) {
+        ++g_file_rseq[fi];
+        return fs_ranged_read(e, pos, want, dst);
+    }
+    uint32_t done = 0;
+    while (done < want) {
+        uint64_t p = pos + done;
+        if (p >= e->size) break;
+        if (g_file_rbuf[fi] && p >= g_file_roff[fi] && p < (uint64_t)g_file_roff[fi] + g_file_rlen[fi]) {
+            uint32_t o = (uint32_t)(p - g_file_roff[fi]);
+            uint32_t chunk = g_file_rlen[fi] - o;
+            if (chunk > want - done) chunk = want - done;
+            memcpy(dst + done, g_file_rbuf[fi] + o, chunk);
+            done += chunk;
+            continue;
+        }
+        if (!g_file_rbuf[fi]) g_file_rbuf[fi] = (uint8_t *)malloc(FS_RANGED_BUF);
+        if (!g_file_rbuf[fi]) return done + fs_ranged_read(e, p, want - done, dst + done);
+        uint32_t fill = (uint32_t)((e->size - p) < FS_RANGED_BUF ? (e->size - p) : FS_RANGED_BUF);
+        uint32_t got = fs_ranged_read(e, p, fill, g_file_rbuf[fi]);
+        g_file_roff[fi] = (uint32_t)p;
+        g_file_rlen[fi] = got;
+        if (!got) break;
+    }
+    return done;
+}
 /* a ranged entry's bytes, read whole into the host heap: it becomes an ordinary file */
 static int fs_ranged_copy_in(fs_entry *e) {
     if (!e->ranged) return 1;
@@ -747,6 +802,9 @@ static fs_entry *fs_seed_entry(const char *path) {
 }
 
 static void fs_seed_replace(fs_entry *e, uint8_t *data, uint32_t len) {
+    uint32_t slot = (uint32_t)(e - g_fs);
+    for (unsigned i = 0; i < FS_FILE_RG; ++i)
+        if (g_file_used[i] && g_file_idx[i] == slot) g_file_rlen[i] = 0u;
     if (e->data) free(e->data);
     if (e->src) { free(e->src); e->src = NULL; }
     fs_window_drop(e);
@@ -868,6 +926,27 @@ void isaac_fs_plain_path_arg(CpuState *restrict cpu) {
     if (sep && n + 1 < sizeof out) out[n++] = '/';     /* a directory keeps its trailing separator */
     if (!n) return;
     out[n] = 0;
+    /* Release 30: HasModData (0x00871980) and RemoveModData (0x00871c10) call
+     * 0x00a17180 with "//data/<mod>/saveN.dat". 0x00a17180 only calls _access()
+     * on disk when the path carries a Windows drive prefix ("X:/" or "X:\\");
+     * relative "data/..." falls through to the boot-time ResourceManager mount
+     * index, which never holds data/ files, so HasModData always returned false.
+     * Keep "//mods/..." relative (matched in the mount index) and give "//data"
+     * / "//data/..." the virtual cwd prefix so direct disk checks and fs_key()
+     * agree on "c:/isaac/data/...". */
+    if (n >= 4u &&
+        tolower((unsigned char)out[0]) == 'd' &&
+        tolower((unsigned char)out[1]) == 'a' &&
+        tolower((unsigned char)out[2]) == 't' &&
+        tolower((unsigned char)out[3]) == 'a' &&
+        (out[4] == '/' || out[4] == '\0')) {
+        static const char pfx[] = "c:/isaac/";
+        const size_t pfx_len = sizeof pfx - 1u;
+        if (n + pfx_len >= sizeof out) return;
+        memmove(out + pfx_len, out, n + 1u);
+        memcpy(out, pfx, pfx_len);
+        n += pfx_len;
+    }
     unsigned k = next++ & 3u;
     if (!ring[k]) ring[k] = isaac_guest_alloc(sizeof out);
     if (!ring[k]) return;
@@ -1215,6 +1294,7 @@ void imp_api_ms_win_crt_stdio__fopen(CpuState *restrict cpu) {
     g_file_pos[fi] = append ? e->size : 0;
     g_file_w[fi] = (uint8_t)(writing ? 1 : 0);
     g_file_app[fi] = (uint8_t)(append ? 1 : 0);
+    fs_file_rbuf_drop(fi);
     uint32_t fp = fs_iobuf_alloc(FILE_TOKEN(fi));
     if (!fp) { g_file_used[fi] = 0; isaac_w32(ERRNO_CELL_VA, 12u); cpu->EAX = 0; return; }
     cpu->EAX = fp;
@@ -1227,6 +1307,7 @@ void imp_api_ms_win_crt_stdio__fclose(CpuState *restrict cpu) {
     uint32_t fi = fs_tok_to_idx(tok);
     if (fi != 0xFFFFFFFFu) {
         if (g_file_w[fi]) fs_persist(fs_file_entry(fi));   /* round 31: a written file reaches the host store */
+        fs_file_rbuf_drop(fi);
         g_file_used[fi] = 0;
     }
     isaac_guest_free(fp);
@@ -1252,7 +1333,7 @@ void imp_api_ms_win_crt_stdio__fread(CpuState *restrict cpu) {
         got = (uint32_t)(avail < want ? avail : want);
         if (got) {
             if (e->windowed) got = fs_window_read(e, pos, got, (uint8_t *)isaac_g(dst));
-            else if (e->ranged) got = fs_ranged_read(e, pos, got, (uint8_t *)isaac_g(dst));
+            else if (e->ranged) got = fs_ranged_read_fd(fi, e, pos, got, (uint8_t *)isaac_g(dst));
             else memcpy(isaac_g(dst), e->data + (size_t)pos, got);
             g_file_pos[fi] = pos + got;
         }
@@ -1317,7 +1398,7 @@ void imp_api_ms_win_crt_stdio__fgetc(CpuState *restrict cpu) {
                 c = fs_window_read(e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
             } else if (e->ranged) {
                 uint8_t b = 0;
-                c = fs_ranged_read(e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
+                c = fs_ranged_read_fd(fi, e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
             } else {
                 c = e->data[(size_t)g_file_pos[fi]];
             }
@@ -1466,10 +1547,15 @@ void imp_kernel32__MoveFileExA(CpuState *restrict cpu) {
     fs_entry *d = fs_find(kb);
     if (d == e) { fs_err_set(0); cpu->EAX = 1; return; }   /* same file */
     if (d) fs_free_entry(d);
+    fs_unpersist(e);
     fs_hash_remove((uint32_t)(e - g_fs));    /* re-index under the new key */
     strncpy(e->key, kb, sizeof e->key - 1);
     e->key[sizeof e->key - 1] = 0;
     fs_hash_insert((uint32_t)(e - g_fs));
+    if (!e->is_dir && !e->windowed && !e->lazy && !e->ranged) {
+        if (e->src) { free(e->src); e->src = NULL; }
+        fs_persist(e);
+    }
     ++g_fs_gen;
     fs_err_set(0);
     cpu->EAX = 1;

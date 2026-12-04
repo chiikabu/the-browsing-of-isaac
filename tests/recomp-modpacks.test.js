@@ -12,7 +12,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createPackStore, createPackedMods, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
+import { createPackStore, createPackedMods, packedBudget, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
          seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET,
          createPackDownloader, packedWords } from '../scripts/recomp/web/mods.mjs';
 import { deflateRawSync } from 'node:zlib';
@@ -296,7 +296,8 @@ test('round 107: the page routes a packed mod\'s reads, and only those, to the p
   assert.ok(b.includes("cfg.isaacLazyRanged = (src) => packedMods.owns(src);"), 'the engine is told which files are read in place');
   assert.ok(b.includes('if (packedMods && packedMods.owns(src)) {'), 'reads of them go to the pack reader');
   assert.ok(/stageOk\('register packed mods'/.test(b) && b.indexOf("stageOk('register packed mods'") > b.indexOf("stageOk('seed mods'"), 'registered after the seeded mods');
-  assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods) packedMods.release();'), 'the eager lane is let go once the boot is over');
+  assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods)') && b.includes('packedMods.unpin();'), 'the eager lane is unpinned once the boot is over without wiping decoded files');
+  assert.ok(b.includes('packedBudget()') && b.includes('packedMods.warm('), 'desktop budgets and background cache warming are wired');
   // a failed read says it the way the error panel listens for (play.mjs)
   assert.ok(b.includes('(e) => failRead(src, off, len, e.message)'));
   assert.ok(/lazy \(read\|pread\) FAILED/.test(src('play.mjs')));
@@ -744,4 +745,102 @@ test('mods.mjs perf: lua() bypasses decoded LRU, held() tracks O(1) bytes, and s
   pm.release();
   assert.equal(pm.held().files, 0);
   assert.equal(pm.held().fileBytes, 0);
+});
+
+test('Release 30 packedMods: unpin keeps decoded, WAVs bypass decoded LRU via 1-slot stream, concurrent body dedupes, warm is cache-only', async () => {
+  const hashName = (buf) => `${createHash('sha256').update(buf).digest('hex').slice(0, 24)}.bin`;
+  const anm = Buffer.from('<AnimatedActor version="1"/>'.repeat(200));
+  const anmZ = deflateRawSync(anm);
+  const stb = Buffer.from('STB_ROOM_DATA_'.repeat(300));
+  const stbZ = deflateRawSync(stb);
+  const wavBuf = wav(7, 8000);
+  const wavZ = deflateRawSync(wavBuf);
+
+  const hdr = Buffer.from([0x49, 0x4d, 0x50, 0x4b, 1, 0, 0, 0]);
+  const eagerPack = new Uint8Array(Buffer.concat([hdr, anmZ]));
+  const stbPack = new Uint8Array(Buffer.concat([hdr, stbZ]));
+  const wavPack = new Uint8Array(Buffer.concat([hdr, wavZ]));
+  const eagerName = hashName(eagerPack), stbName = hashName(stbPack), wavName = hashName(wavPack);
+  const byName = new Map([[eagerName, eagerPack], [stbName, stbPack], [wavName, wavPack]]);
+
+  const ix = {
+    v: 1,
+    packs: [
+      [eagerName, eagerPack.length, 'eager'],
+      [stbName, stbPack.length, 'lazy'],
+      [wavName, wavPack.length, 'wav'],
+    ],
+    f: [
+      ['resources/gfx/boss.anm2', anm.length, 0, 8, anmZ.length, 1, '', 0],
+      ['resources/rooms/01.basement.stb', stb.length, 1, 8, stbZ.length, 1, '', 0],
+      ['resources/sfx/hit.wav', wavBuf.length, 2, 8, wavZ.length, 1, '', 0],
+    ],
+  };
+
+  // Pre-seed stbPack in Cache API ONLY (so warm() loads it with zero network fetches)
+  const caches = cacheApi();
+  const c = await caches.open(PACK_CACHE);
+  await c.put('https://modpacks.isaac.invalid/' + stbName, new Response(stbPack));
+
+  const fetched = [];
+  const store = createPackStore({
+    caches,
+    fetch: async (url) => {
+      const nm = url.split('/').pop();
+      fetched.push(nm);
+      return new Response(byName.get(nm), { status: 200 });
+    },
+    ...quick,
+  });
+
+  // File cache fits boss.anm2 only (tiny cap so any WAV insertion would have evicted boss.anm2!)
+  const pm = createPackedMods({ store, holdBytes: 1 << 20, fileBytes: anm.length + 100 });
+  await pm.add('ff', 'https://cdn.example/pk', parseIndex(JSON.stringify(ix)));
+  assert.deepEqual(fetched, [eagerName]);
+
+  // 1. Concurrent preads of the same deflated asset deduplicate body() decode
+  const [r1, r2] = await Promise.all([
+    settle(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 32)),
+    settle(pm.pread('mods/ff/resources/gfx/boss.anm2', 32, 32)),
+  ]);
+  assert.deepEqual(Buffer.from(r1), anm.subarray(0, 32));
+  assert.deepEqual(Buffer.from(r2), anm.subarray(32, 64));
+  assert.equal(pm.held().files, 1);
+
+  // 2. unpin() keeps hot decoded files (unlike release())
+  pm.unpin();
+  assert.equal(pm.held().files, 1, 'unpin preserves decoded LRU');
+  assert.equal(pm.held().fileBytes, anm.length);
+  assert.ok(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 16) instanceof Uint8Array, 'still sync hit after unpin');
+
+  // 3. Deflated WAV bypasses decoded LRU (boss.anm2 is NOT evicted!), serves sequential chunks synchronously, drops at EOF
+  const waitedBefore = pm.stats.waited, heldBefore = pm.stats.held;
+  const w1 = await settle(pm.pread('mods/ff/resources/sfx/hit.wav', 0, 4096));
+  assert.deepEqual(Buffer.from(w1), wavBuf.subarray(0, 4096));
+  assert.equal(pm.stats.waited, waitedBefore + 1);
+  assert.equal(pm.held().files, 1, 'WAV did not pollute or evict decoded LRU');
+  const w2 = pm.pread('mods/ff/resources/sfx/hit.wav', 4096, 4096);
+  assert.ok(w2 instanceof Uint8Array, 'second WAV chunk hits 1-slot stream buffer synchronously');
+  assert.deepEqual(Buffer.from(w2), wavBuf.subarray(4096, 8192));
+  assert.equal(pm.stats.held, heldBefore + 1);
+  const w3 = pm.pread('mods/ff/resources/sfx/hit.wav', 8192, wavBuf.length - 8192);
+  assert.ok(w3 instanceof Uint8Array, 'final WAV chunk hits synchronously and drops stream at EOF');
+  assert.deepEqual(Buffer.from(w3), wavBuf.subarray(8192));
+  assert.equal(pm.readNow('mods/ff/resources/sfx/hit.wav'), null, 'stream buffer released once EOF is read');
+  assert.ok(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 16) instanceof Uint8Array, 'boss.anm2 survived WAV playback');
+
+  // 4. warm() loads cached .stb pack from Cache API with ZERO network fetches
+  const fetchedBeforeWarm = fetched.length;
+  const warmed = await pm.warm({ maxBytes: 1 << 20 });
+  assert.equal(warmed.packs, 1, 'warmed cached .stb lazy pack');
+  assert.equal(warmed.bytes, stbPack.length);
+  assert.equal(fetched.length, fetchedBeforeWarm, 'warm never fetches from network');
+  const stbGot = await settle(pm.pread('mods/ff/resources/rooms/01.basement.stb', 0, stb.length));
+  assert.deepEqual(Buffer.from(stbGot), stb);
+  assert.equal(fetched.length, fetchedBeforeWarm, 'reading warmed .stb pack hits RAM with zero network fetches');
+
+  // 5. packedBudget scales by deviceMemory
+  assert.deepEqual(packedBudget(8), { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 32 << 20 });
+  assert.deepEqual(packedBudget(4), { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 });
+  assert.deepEqual(packedBudget(2), { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 });
 });

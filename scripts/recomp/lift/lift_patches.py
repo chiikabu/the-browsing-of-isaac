@@ -176,6 +176,26 @@ L_00aa27b0: ;
     ("0x00aa27f6",
      "  RECOMP_VA(0xaa27f6u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n",
      "L_00aa27f6: ;\n  /* LIFT-PATCH 0x00aa27f6: pair-loop join, before the original register reloads. */\n  RECOMP_VA(0xaa27f6u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n"),
+    # Release 30 Wave 2: RoomDescriptor constructor 448-iteration init loop (0x006ef660..0x006ef69a).
+    ("0x006ef660",
+     "  RECOMP_VA(0x6ef660u);\nL_006ef660: ;\n",
+     """  RECOMP_VA(0x6ef660u);
+  /* LIFT-PATCH 0x006ef660: RoomDescriptor 32-byte array init loop in C (host_fastpath.c). */
+  {
+    extern int isaac_fast_roomdesc_init(uint32_t, uint32_t);
+    if (isaac_fastpath_mode() == 1 && isaac_fast_roomdesc_init(EAX, ECX)) {
+      EAX = (uint32_t)(EAX + ECX * 0x20u);
+      ECX = 0u;
+      CF = OF = SF = 0u;
+      ZF = PF = 1u;
+      goto L_006ef69c;
+    }
+  }
+L_006ef660: ;
+"""),
+    ("0x006ef69c",
+     "  RECOMP_VA(0x6ef69cu);\n  u3300_4 = (uint32_t)(EDI + ((uint32_t)0x6cu));\n",
+     "L_006ef69c: ;\n  /* LIFT-PATCH 0x006ef69c: RoomDescriptor init-loop exit landing pad. */\n  RECOMP_VA(0x6ef69cu);\n  u3300_4 = (uint32_t)(EDI + ((uint32_t)0x6cu));\n"),
     # Read the post-allocation layout once the original offsets are selected.
     # The guard precedes the label: rejected backedges must not retry it.
     ("0x00a678d1",
@@ -594,6 +614,132 @@ L_00a2b5c8: ;
     MEMW32((uint32_t)(EBP + ((uint32_t)0xfffffffcu)), 0u);
   }
   u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffffcu));
+"""),
+    # ---- Release 30 Wave 3 block patches ------------------------------------
+    # Vertex packer pixel-snap (0x00a6758a..0x00a676f3 inside 0x00a671b0):
+    # replaces 4-8 indirect roundf calls + x87 fdiv/fstp with native C roundf.
+    ("0x00a6758a",
+     "  RECOMP_VA(0xa6758au);\nL_00a6758a: ;\n  u5280_4 = MEMR32(ESI);\n",
+     """  RECOMP_VA(0xa6758au);
+L_00a6758a: ;
+  /* LIFT-PATCH 0x00a6758a (R30 Wave 3): native C quad pixel-snap (host_fastpath.c). */
+  if (isaac_fastpath_mode() == 1) {
+    extern void isaac_fast_entity_quad_snap(uint32_t, uint32_t, uint32_t);
+    isaac_fast_entity_quad_snap(ESI, MEMR32((uint32_t)(EBP - 0x14u)), MEMR32((uint32_t)(EBP - 0x18u)));
+    goto L_00a676f3;
+  }
+  u5280_4 = MEMR32(ESI);
+"""),
+    # EntityList::Add render-Z sorted insertion scan (0x004185a6..0x004185d4):
+    # hoists new_ent->GetRenderZ() out of the O(N) loop and calls C directly.
+    ("0x004185a6",
+     "  RECOMP_VA(0x4185a6u);\n  u3300_4 = (uint32_t)(ESI + ((uint32_t)0x5cu));\n",
+     """  RECOMP_VA(0x4185a6u);
+  /* LIFT-PATCH 0x004185a6 (R30 Wave 3): C render-Z insertion scan (host_fastpath.c). */
+  if (isaac_fastpath_mode() == 1) {
+    extern int isaac_fast_entitylist_find_z_slot(uint32_t, uint32_t, uint32_t *);
+    uint32_t zslot_ = 0u;
+    if (isaac_fast_entitylist_find_z_slot(ESI, EBX, &zslot_)) {
+      EDI = zslot_;
+      MEMW32((uint32_t)(EBP + 8u), zslot_);
+      goto L_004185d4;
+    }
+  }
+  u3300_4 = (uint32_t)(ESI + ((uint32_t)0x5cu));
+"""),
+    # EntityList::QueryRadius (0x0041a790) & QueryType (0x0041af60) dead debug
+    # profiler timer (accumulates into 0x00c79c48, only printed in ~EntityList).
+    ("0x0041a855",
+     "  RECOMP_VA(0x41a855u);\n  CF = ((uint8_t)0x0u);\n",
+     """L_0041a855: ;
+  /* LIFT-PATCH 0x0041a855 (R30 Wave 3): landing pad after QueryRadius start timer. */
+  RECOMP_VA(0x41a855u);
+  CF = ((uint8_t)0x0u);
+"""),
+    ("0x0041a7ce",
+     "  RECOMP_VA(0x41a7ceu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41a7d3u));\n",
+     """  RECOMP_VA(0x41a7ceu);
+  /* LIFT-PATCH 0x0041a7ce (R30 Wave 3): skip QueryRadius start debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    uint32_t r_ = MEMR32((uint32_t)(EBP - 0x14u));
+    EBX = MEMR32((uint32_t)(EBP - 0x28u));
+    ESI = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(EBP - 0x2cu), r_);
+    MEMW32((uint32_t)(EBP - 0x28u), r_);
+    MEMW32((uint32_t)(EBX + 0x7cu), 0u);
+    EDI = (uint32_t)(EBX + 0x70u);
+    EAX = MEMR32((uint32_t)(EBP + 0x10u));
+    goto L_0041a855;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41a7d3u));
+"""),
+    ("0x0041ab37",
+     "  RECOMP_VA(0x41ab37u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n",
+     """L_0041ab37: ;
+  /* LIFT-PATCH 0x0041ab37 (R30 Wave 3): landing pad after QueryRadius end timer. */
+  RECOMP_VA(0x41ab37u);
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));
+"""),
+    ("0x0041aabe",
+     "  RECOMP_VA(0x41aabeu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41aac3u));\n",
+     """  RECOMP_VA(0x41aabeu);
+  /* LIFT-PATCH 0x0041aabe (R30 Wave 3): skip QueryRadius end debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    EAX = MEMR32((uint32_t)(EBP + 8u));
+    goto L_0041ab37;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41aac3u));
+"""),
+    ("0x0041b142",
+     "  RECOMP_VA(0x41b142u);\n  if (ZF) {\n",
+     """L_0041b142: ;
+  /* LIFT-PATCH 0x0041b142 (R30 Wave 3): landing pad after QueryType start timer. */
+  RECOMP_VA(0x41b142u);
+  if (ZF) {
+"""),
+    ("0x0041b0b9",
+     "  RECOMP_VA(0x41b0b9u);\nL_0041b0b9: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41b0beu));\n",
+     """  RECOMP_VA(0x41b0b9u);
+L_0041b0b9: ;
+  /* LIFT-PATCH 0x0041b0b9 (R30 Wave 3): skip QueryType start debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    EDX = MEMR32((uint32_t)(EBP + 0x10u));
+    MEMW32((uint32_t)(EBP - 0x40u), EDX);
+    EBX = MEMR32((uint32_t)(EBP + 0x14u));
+    ECX = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(EBP - 0x44u), ECX);
+    MEMW32((uint32_t)(EBP - 0x3cu), EBX);
+    ZF = (uint8_t)(MEMR8((uint32_t)(EBP + 0x18u)) == 0u);
+    goto L_0041b142;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41b0beu));
+"""),
+    ("0x0041b4a3",
+     "  RECOMP_VA(0x41b4a3u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffd8u));\n",
+     """L_0041b4a3: ;
+  /* LIFT-PATCH 0x0041b4a3 (R30 Wave 3): landing pad after QueryType end timer. */
+  RECOMP_VA(0x41b4a3u);
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffd8u));
+"""),
+    ("0x0041b418",
+     "  RECOMP_VA(0x41b418u);\nL_0041b418: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41b41du));\n",
+     """  RECOMP_VA(0x41b418u);
+L_0041b418: ;
+  /* LIFT-PATCH 0x0041b418 (R30 Wave 3): skip QueryType end debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    ESI = MEMR32((uint32_t)(EBP + 8u));
+    MEMW8(ESI, 1u);
+    MEMW32((uint32_t)(ESI + 8u), MEMR32((uint32_t)(EBP - 0x20u)));
+    EAX = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(ESI + 0xcu), EAX);
+    ECX = MEMR32((uint32_t)(EBP - 0x24u));
+    goto L_0041b4a3;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41b41du));
 """),
 ]
 
@@ -1475,6 +1621,295 @@ WRAP_PATCHES: dict[int, str] = {
   sub_00aa2580__lifted(s);
 }
 """,
+    # ---- Release 30 Wave 2 fastpaths ----------------------------------------
+    # Entity_Player::HasCollectible(int id, bool ignoreModifiers): thiscall, ret 8.
+    0x007706e0: """void sub_007706e0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x007706e0: host Entity_Player::HasCollectible (host_fastpath.c) */
+  extern int isaac_fast_has_collectible(uint32_t, int32_t, uint32_t);
+  RECOMP_VA(0x7706e0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0x7706e0u, 1); sub_007706e0__lifted(s); return; }
+  int32_t id = (int32_t)MEMR32(s->ESP + 4u);
+  uint32_t ign = MEMR8(s->ESP + 8u);
+  int r = isaac_fast_has_collectible(s->ECX, id, ign);
+  if (r < 0) { isaac_fastpath_count(0x7706e0u, 1); sub_007706e0__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_007706e0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x7706e0u, 2);
+    if ((s->EAX & 0xffu) != (uint32_t)r || s->ESP != esp0 + 12u)
+      isaac_fastpath_mismatch("has_collectible", (uint32_t)id, ((s->EAX & 0xffu) << 8) | (uint32_t)r);
+    return;
+  }
+  s->EAX = (s->EAX & ~0xffu) | (uint32_t)r;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 12u;
+}
+""",
+    # KAGE allocator helper (0x00a648b0): CL=0 alloc, CL=1 free, CL=2 transfer; plain ret.
+    0x00a648b0: """void sub_00a648b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a648b0: host KAGE_alloc (host_shims_heap.c) */
+  extern int isaac_fast_kage_alloc(CpuState *);
+  RECOMP_VA(0xa648b0u);
+  if (isaac_fastpath_mode() == 1 && isaac_fast_kage_alloc(s)) return;
+  isaac_fastpath_count(0xa648b0u, 1);
+  sub_00a648b0__lifted(s);
+}
+""",
+    # Render Z float->u32 helper (0x006a8120): XMM0 in, EAX out, plain ret.
+    0x006a8120: """void sub_006a8120(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x006a8120: host render-Z floor+clamp (host_fastpath.c) */
+  extern int isaac_fast_6a8120(float, uint32_t *);
+  RECOMP_VA(0x6a8120u);
+  int mode = isaac_fastpath_mode();
+  uint32_t xb = recomp_rd32(&s->ZMM0[0]), z = 0u;
+  float x; memcpy(&x, &xb, 4);
+  if (mode == 0 || !isaac_fast_6a8120(x, &z)) { isaac_fastpath_count(0x6a8120u, 1); sub_006a8120__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_006a8120__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x6a8120u, 2);
+    if (s->EAX != z || s->ESP != esp0 + 4u)
+      isaac_fastpath_mismatch("6a8120", s->EAX, z);
+    return;
+  }
+  s->EAX = z;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 4u;
+}
+""",
+    # Entity::GetRenderZ (0x006b1000): thiscall, plain ret, EAX out.
+    0x006b1000: """void sub_006b1000(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x006b1000: host Entity::GetRenderZ (host_fastpath.c) */
+  extern int isaac_fast_get_render_z(uint32_t, uint32_t *);
+  RECOMP_VA(0x6b1000u);
+  int mode = isaac_fastpath_mode();
+  uint32_t z = 0u;
+  if (mode == 0 || !isaac_fast_get_render_z(s->ECX, &z)) { isaac_fastpath_count(0x6b1000u, 1); sub_006b1000__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_006b1000__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x6b1000u, 2);
+    if (s->EAX != z || s->ESP != esp0 + 4u)
+      isaac_fastpath_mismatch("get_render_z", s->EAX, z);
+    return;
+  }
+  s->EAX = z;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 4u;
+}
+""",
+    # KAGE SmartPointer copy-construct (0x0040c550): ECX = dst, [esp+4] = src, ret 4.
+    0x0040c550: """void sub_0040c550(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c550: host SmartPointer copy (host_fastpath.c) */
+  extern int isaac_fast_sp_copy(uint32_t, uint32_t);
+  RECOMP_VA(0x40c550u);
+  int mode = isaac_fastpath_mode();
+  uint32_t dst = s->ECX, src = MEMR32(s->ESP + 4u);
+  if (mode == 0) { isaac_fastpath_count(0x40c550u, 1); sub_0040c550__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t d0 = 0, d1 = 0, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(dst, 8u) && isaac_fast_guest_range(src, 8u);
+    if (can_snap) {
+      d0 = MEMR32(dst); d1 = MEMR32(dst + 4u); h = MEMR32(src + 4u);
+      if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u);
+    }
+    int ok = can_snap ? isaac_fast_sp_copy(dst, src) : 0;
+    uint32_t hd0 = ok ? MEMR32(dst) : 0, hd1 = ok ? MEMR32(dst + 4u) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok) { MEMW32(dst, d0); MEMW32(dst + 4u, d1); if (h) MEMW16(h + 4u, cnt0); }
+    sub_0040c550__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c550u, 2);
+      if (s->EAX != dst || s->ESP != esp0 + 8u || MEMR32(dst) != hd0 || MEMR32(dst + 4u) != hd1
+          || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("sp_copy", MEMR32(dst + 4u), hd1);
+    } else {
+      isaac_fastpath_count(0x40c550u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_copy(dst, src)) {
+    s->EAX = dst;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x40c550u, 1);
+  sub_0040c550__lifted(s);
+}
+""",
+    # KAGE SmartPointer dtor (0x0040c440): ECX = self, plain ret.
+    0x0040c440: """void sub_0040c440(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c440: host SmartPointer dtor (host_fastpath.c) */
+  extern int isaac_fast_sp_dtor(uint32_t);
+  RECOMP_VA(0x40c440u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX;
+  if (mode == 0) { isaac_fastpath_count(0x40c440u, 1); sub_0040c440__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(self, 8u);
+    if (can_snap) { h = MEMR32(self + 4u); if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u); }
+    int ok = can_snap ? isaac_fast_sp_dtor(self) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok && h) MEMW16(h + 4u, cnt0);
+    sub_0040c440__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c440u, 2);
+      if (s->ESP != esp0 + 4u || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("sp_dtor", h ? MEMR16(h + 4u) : 0u, hcnt);
+    } else {
+      isaac_fastpath_count(0x40c440u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_dtor(self)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0x40c440u, 1);
+  sub_0040c440__lifted(s);
+}
+""",
+    # KAGE::GetTimeNs (0x00a68490): plain ret, EDX:EAX = nanoseconds.
+    0x00a68490: """void sub_00a68490(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a68490: host KAGE::GetTimeNs (host_shims_forward.c) */
+  extern uint64_t isaac_time_qpc_ns(void);
+  RECOMP_VA(0xa68490u);
+  if (isaac_fastpath_mode() == 1) {
+    uint64_t ns = isaac_time_qpc_ns();
+    s->EAX = (uint32_t)ns;
+    s->EDX = (uint32_t)(ns >> 32);
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xa68490u, 1);
+  sub_00a68490__lifted(s);
+}
+""",
+    # ---- Release 30 Wave 3 fastpaths ----------------------------------------
+    # ANM2::SpriteSheet::GetTexture (0x00408590): ECX = self, [esp+4] = out, ret 4.
+    0x00408590: """void sub_00408590(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00408590: host ANM2::GetTexture (host_fastpath.c) */
+  extern int isaac_fast_anm2_get_tex(uint32_t, uint32_t);
+  RECOMP_VA(0x408590u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX, out = MEMR32(s->ESP + 4u);
+  if (mode == 0) { isaac_fastpath_count(0x408590u, 1); sub_00408590__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, d0 = 0, d1 = 0, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(out, 8u) && isaac_fast_guest_range(self, 0xa0u);
+    if (can_snap) {
+      d0 = MEMR32(out); d1 = MEMR32(out + 4u); h = MEMR32(self + 0x9cu);
+      if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u);
+    }
+    int ok = can_snap ? isaac_fast_anm2_get_tex(self, out) : 0;
+    uint32_t hd0 = ok ? MEMR32(out) : 0, hd1 = ok ? MEMR32(out + 4u) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok) { MEMW32(out, d0); MEMW32(out + 4u, d1); if (h) MEMW16(h + 4u, cnt0); }
+    sub_00408590__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x408590u, 2);
+      if (s->EAX != out || s->ESP != esp0 + 8u || MEMR32(out) != hd0 || MEMR32(out + 4u) != hd1
+          || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("anm2_get_tex", MEMR32(out), hd0);
+    } else {
+      isaac_fastpath_count(0x408590u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_anm2_get_tex(self, out)) {
+    s->EAX = out;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x408590u, 1);
+  sub_00408590__lifted(s);
+}
+""",
+    # ANM2::RenderLayer early exit (0x00409120): ECX = layer, 5 args, ret 0x14.
+    0x00409120: """void sub_00409120(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00409120: host ANM2::RenderLayer early skip (host_fastpath.c) */
+  extern int isaac_fast_anm2_render_layer_skip(uint32_t, uint32_t, uint32_t);
+  RECOMP_VA(0x409120u);
+  int mode = isaac_fastpath_mode();
+  if (mode != 0 && !g_reentry_eip) {
+    uint32_t layer = s->ECX, frame = MEMR32(s->ESP + 8u), anm2 = MEMR32(s->ESP + 0x14u);
+    if (isaac_fast_anm2_render_layer_skip(layer, frame, anm2)) {
+      if (mode == 1) {
+        s->EIP = MEMR32(s->ESP);
+        s->ESP += 0x18u;
+        return;
+      }
+      uint32_t esp0 = s->ESP;
+      sub_00409120__lifted(s);
+      if (recomp_jmp_pending) recomp_run_pending(s);
+      isaac_fastpath_count(0x409120u, 2);
+      if (s->ESP != esp0 + 0x18u)
+        isaac_fastpath_mismatch("anm2_render_skip", s->ESP - esp0, 0x18u);
+      return;
+    }
+  }
+  isaac_fastpath_count(0x409120u, 1);
+  sub_00409120__lifted(s);
+}
+""",
+    # stb_vorbis copy_samples (0x00aa7e80): fastcall(ECX=channels, EDX=buf), cdecl stack, plain ret.
+    0x00aa7e80: """void sub_00aa7e80(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa7e80: host stb_vorbis copy_samples (host_fastpath.c) */
+  extern int isaac_fast_vorbis_interleave(int32_t, uint32_t, int32_t, uint32_t, int32_t, int32_t);
+  RECOMP_VA(0xaa7e80u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0xaa7e80u, 1); sub_00aa7e80__lifted(s); return; }
+  int32_t ch = (int32_t)s->ECX, num_c = (int32_t)MEMR32(s->ESP + 4u);
+  uint32_t buf = s->EDX, data_pp = MEMR32(s->ESP + 8u);
+  int32_t doff = (int32_t)MEMR32(s->ESP + 12u), len = (int32_t)MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t nbytes = (len > 0 && ch > 0 && ch <= 8) ? (uint32_t)len * (uint32_t)ch * 2u : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    if (nbytes && nbytes <= 0x100000u && isaac_fast_guest_range(buf, nbytes)) {
+      snap = (uint8_t *)malloc(nbytes);
+      host = (uint8_t *)malloc(nbytes);
+      if (snap && host) memcpy(snap, RECOMP_PTR(buf), nbytes);
+    }
+    int ok = isaac_fast_vorbis_interleave(ch, buf, num_c, data_pp, doff, len);
+    if (ok && host && nbytes) {
+      memcpy(host, RECOMP_PTR(buf), nbytes);
+      memcpy(RECOMP_PTR(buf), snap, nbytes);
+    }
+    sub_00aa7e80__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa7e80u, 2);
+      if (s->ESP != esp0 + 4u || (host && nbytes && !isaac_fast_verify_equal(host, buf, nbytes)))
+        isaac_fastpath_mismatch("vorbis_interleave", (uint32_t)len, (uint32_t)ch);
+    } else {
+      isaac_fastpath_count(0xaa7e80u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_interleave(ch, buf, num_c, data_pp, doff, len)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa7e80u, 1);
+  sub_00aa7e80__lifted(s);
+}
+""",
 }
 
 
@@ -2087,61 +2522,57 @@ def apply_wrap_patches(lift_dir: Path, check_only: bool = False) -> list[Path]:
     stale wrapper in the tree)."""
     touched: list[Path] = []
     tus = sorted(lift_dir.glob("lifted_*.c"))
-    for va, body in list(WRAP_PATCHES.items()) + list(PROBE_PATCHES.items()):
-        name = "sub_%08x" % va
-        for tu in tus:
-            text = tu.read_text(encoding="utf-8")
+    all_wraps = list(WRAP_PATCHES.items()) + list(PROBE_PATCHES.items())
+    wrap_map = dict(all_wraps)
+    live = set(wrap_map)
+    found_vas: set[int] = set()
+    fn_re = re.compile(r"^void (sub_([0-9a-f]{8}))(__lifted)?\(CpuState \*restrict s\) \{", re.M)
+    for tu in tus:
+        text = tu.read_text(encoding="utf-8")
+        present_lifted: set[int] = set()
+        present_plain: set[int] = set()
+        for m in fn_re.finditer(text):
+            va = int(m.group(2), 16)
+            if m.group(3):
+                present_lifted.add(va)
+            else:
+                present_plain.add(va)
+        tu_vas = present_lifted | present_plain
+        changed = False
+        for va in sorted(tu_vas & live):
+            found_vas.add(va)
+            name = "sub_%08x" % va
+            body = wrap_map[va]
             if ("void %s__lifted(CpuState *restrict s) {" % name) in text:
                 cur = find_function(text, name)         # already wrapped: is the wrapper current?
                 if cur is None:
                     raise SystemExit("wrap-patch %s: lifted body renamed but no wrapper found in %s" % (name, tu.name))
                 if text[cur[0]:cur[1]] != body:
                     if not check_only:
-                        tu.write_text(text[:cur[0]] + body + text[cur[1]:], encoding="utf-8")
-                        _drop_objects(tu)
+                        text = text[:cur[0]] + body + text[cur[1]:]
                         print("wrap-patch %s: wrapper text changed, replaced in %s" % (name, tu.name))
-                    touched.append(tu)
-                break
+                    changed = True
+                continue
             span = find_function(text, name, split_too=True)
             if span is None:
                 continue
             if check_only:
-                touched.append(tu)
-                break
+                changed = True
+                continue
             start, end = span
             lifted = text[start:end].replace("void %s(CpuState *restrict s) {" % name,
                                              "void %s__lifted(CpuState *restrict s) {" % name, 1)
             decl = "void %s__lifted(CpuState *restrict s);\n" % name
             text = text[:start] + decl + lifted + "\n" + body + text[end:]
-            tu.write_text(text, encoding="utf-8")
-            obj = tu.with_suffix(".o")
-            if obj.exists():
-                obj.unlink()
-            for fast in tu.parent.glob(tu.stem + ".fast.o"):
-                fast.unlink()
-            touched.append(tu)
+            changed = True
             print("wrap-patch %s: lifted body kept as %s__lifted, host wrapper installed in %s"
                   % (name, name, tu.name))
-            break
-        else:
-            # No TU has the function. A lift of part of the image has only some
-            # of them, so this is not an error by itself -- but it is said, and
-            # the REPENTOGON layer's hooks are checked against the lift
-            # afterwards (scripts/recomp/rgon/tools/hook_table.py --lift).
-            if tus:
-                print("wrap-patch %s: NOT INSTALLED, no such function in %s" % (name, lift_dir))
-    # a retired wrapper (round 51): a TU still holding sub_X__lifted for an X
-    # no longer in WRAP_PATCHES / PROBE_PATCHES gets its lifted body back under
-    # its own name; the wrapper and its forward declaration go (the retired
-    # wrapper's host function went with it, and the TU would not compile)
-    live = set(WRAP_PATCHES) | set(PROBE_PATCHES)
-    for tu in tus:
-        text = tu.read_text(encoding="utf-8")
-        changed = False
-        for m in list(re.finditer(r"void (sub_([0-9a-f]{8}))__lifted\(CpuState \*restrict s\) \{", text)):
-            name, va = m.group(1), int(m.group(2), 16)
-            if va in live:
-                continue
+        # a retired wrapper (round 51): a TU still holding sub_X__lifted for an X
+        # no longer in WRAP_PATCHES / PROBE_PATCHES gets its lifted body back under
+        # its own name; the wrapper and its forward declaration go (the retired
+        # wrapper's host function went with it, and the TU would not compile)
+        for va in sorted(present_lifted - live):
+            name = "sub_%08x" % va
             span = find_function(text, name)
             if span is None:
                 raise SystemExit("wrap-patch %s: retired, but its wrapper was not found in %s" % (name, tu.name))
@@ -2156,6 +2587,10 @@ def apply_wrap_patches(lift_dir: Path, check_only: bool = False) -> list[Path]:
             if not check_only:
                 tu.write_text(text, encoding="utf-8")
                 _drop_objects(tu)
+    if tus:
+        for va, _ in all_wraps:
+            if va not in found_vas:
+                print("wrap-patch sub_%08x: NOT INSTALLED, no such function in %s" % (va, lift_dir))
     return touched
 
 

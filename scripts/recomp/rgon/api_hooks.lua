@@ -47,7 +47,7 @@ local function sync_slot(slot)
   local any, set = false, {}
   for i = 1, #f.ids do
     local id = f.ids[i]
-    if listening[id] then
+    if id ~= T.ALWAYS and listening[id] then
       local list = GetCallbacks(id)
       for j = 1, #list do
         local p = list[j].Param
@@ -56,6 +56,10 @@ local function sync_slot(slot)
       end
       if any then break end
     end
+  end
+  if not any and f.extra then
+    if f.extra.all then any = true
+    else for p in pairs(f.extra.params) do set[p] = true end end
   end
   B.hook_filter(slot, f.off, any, set)
 end
@@ -139,7 +143,7 @@ local function install()
         B.hook_post_if_kept(slot, true)
       end
       if opts.filter_off ~= nil and cbfilter_on then
-        slot_filter[slot] = { off = opts.filter_off, ids = c.ids }
+        slot_filter[slot] = { off = opts.filter_off, ids = c.ids, extra = opts.extra_filter }
         for _, id in ipairs(c.ids) do
           local sl = id_to_slots[id]
           if not sl then sl = {} id_to_slots[id] = sl end
@@ -244,29 +248,49 @@ end)
 -- Render(Vector* offset), ret 4:  PRE_x_RENDER(entity, offset) -> false: not drawn; a Vector: added to the offset
 -- HandleCollision(Entity* collider, bool low), ret 8:  POST_x_COLLISION(entity, collider, low), after the game's own
 local CLASSES = {
-  -- zhl class,         Lua class,          update, render, collision, the param: offset of what callbacks filter on
-  { "Entity_Player",     "EntityPlayer",     M.MC_PRE_PLAYER_UPDATE,     M.MC_PRE_PLAYER_RENDER,     M.MC_POST_PLAYER_COLLISION,     E_VARIANT },
-  { "Entity_Tear",       "EntityTear",       M.MC_PRE_TEAR_UPDATE,       M.MC_PRE_TEAR_RENDER,       M.MC_POST_TEAR_COLLISION,       E_VARIANT },
-  { "Entity_Familiar",   "EntityFamiliar",   M.MC_PRE_FAMILIAR_UPDATE,   M.MC_PRE_FAMILIAR_RENDER,   M.MC_POST_FAMILIAR_COLLISION,   E_VARIANT },
-  { "Entity_Bomb",       "EntityBomb",       M.MC_PRE_BOMB_UPDATE,       M.MC_PRE_BOMB_RENDER,       M.MC_POST_BOMB_COLLISION,       E_VARIANT },
-  { "Entity_Pickup",     "EntityPickup",     M.MC_PRE_PICKUP_UPDATE,     M.MC_PRE_PICKUP_RENDER,     M.MC_POST_PICKUP_COLLISION,     E_VARIANT },
-  { "Entity_Knife",      "EntityKnife",      M.MC_PRE_KNIFE_UPDATE,      M.MC_PRE_KNIFE_RENDER,      M.MC_POST_KNIFE_COLLISION,      E_VARIANT, update_param = E_SUBTYPE },
-  { "Entity_Projectile", "EntityProjectile", M.MC_PRE_PROJECTILE_UPDATE, M.MC_PRE_PROJECTILE_RENDER, M.MC_POST_PROJECTILE_COLLISION, E_VARIANT },
+  -- zhl class,         Lua class,          update, render, post-collision, param offset, pre-collision
+  { "Entity_Player",     "EntityPlayer",     M.MC_PRE_PLAYER_UPDATE,     M.MC_PRE_PLAYER_RENDER,     M.MC_POST_PLAYER_COLLISION,     E_VARIANT, M.MC_PRE_PLAYER_COLLISION },
+  { "Entity_Tear",       "EntityTear",       M.MC_PRE_TEAR_UPDATE,       M.MC_PRE_TEAR_RENDER,       M.MC_POST_TEAR_COLLISION,       E_VARIANT, M.MC_PRE_TEAR_COLLISION },
+  { "Entity_Familiar",   "EntityFamiliar",   M.MC_PRE_FAMILIAR_UPDATE,   M.MC_PRE_FAMILIAR_RENDER,   M.MC_POST_FAMILIAR_COLLISION,   E_VARIANT, M.MC_PRE_FAMILIAR_COLLISION },
+  { "Entity_Bomb",       "EntityBomb",       M.MC_PRE_BOMB_UPDATE,       M.MC_PRE_BOMB_RENDER,       M.MC_POST_BOMB_COLLISION,       E_VARIANT, M.MC_PRE_BOMB_COLLISION },
+  { "Entity_Pickup",     "EntityPickup",     M.MC_PRE_PICKUP_UPDATE,     M.MC_PRE_PICKUP_RENDER,     M.MC_POST_PICKUP_COLLISION,     E_VARIANT, M.MC_PRE_PICKUP_COLLISION },
+  { "Entity_Knife",      "EntityKnife",      M.MC_PRE_KNIFE_UPDATE,      M.MC_PRE_KNIFE_RENDER,      M.MC_POST_KNIFE_COLLISION,      E_VARIANT, M.MC_PRE_KNIFE_COLLISION, update_param = E_SUBTYPE },
+  { "Entity_Projectile", "EntityProjectile", M.MC_PRE_PROJECTILE_UPDATE, M.MC_PRE_PROJECTILE_RENDER, M.MC_POST_PROJECTILE_COLLISION, E_VARIANT, M.MC_PRE_PROJECTILE_COLLISION },
   { "Entity_Laser",      "EntityLaser",      M.MC_PRE_LASER_UPDATE,      nil,                        nil,                            E_VARIANT },
   { "Entity_Effect",     "EntityEffect",     M.MC_PRE_EFFECT_UPDATE,     M.MC_PRE_EFFECT_RENDER,     nil,                            E_VARIANT },
-  { "Entity_NPC",        "EntityNPC",        nil,                        M.MC_PRE_NPC_RENDER,        M.MC_POST_NPC_COLLISION,        E_TYPE },
+  { "Entity_NPC",        "EntityNPC",        nil,                        M.MC_PRE_NPC_RENDER,        M.MC_POST_NPC_COLLISION,        E_TYPE,    M.MC_PRE_NPC_COLLISION },
 }
--- The game's own PRE_x_COLLISION callbacks can skip the collision; POST must
--- then not run. What the last one answered is noted at the end of this file.
-local pre_collision_answered = false
-local PRE_COLLISION = {}
-for _, name in ipairs({ "MC_PRE_PLAYER_COLLISION", "MC_PRE_TEAR_COLLISION", "MC_PRE_FAMILIAR_COLLISION", "MC_PRE_BOMB_COLLISION",
-                        "MC_PRE_PICKUP_COLLISION", "MC_PRE_KNIFE_COLLISION", "MC_PRE_PROJECTILE_COLLISION", "MC_PRE_NPC_COLLISION" }) do
-  if M[name] then PRE_COLLISION[M[name]] = true end
+-- REPENTOGON PRE_x_COLLISION return decoding:
+--   nil     -> skip = false, override = nil (vanilla effects + vanilla physics)
+--   boolean -> skip = true,  override = (res and 1 or 0) (true = ignore, false = collide)
+--   table   -> { Collide = bool|nil, SkipCollisionEffects = bool|nil }:
+--              Collide=true -> override 0 (collide), Collide=false -> override 1 (ignore);
+--              SkipCollisionEffects=true skips vanilla effects & POST_x_COLLISION (defaulting
+--              physical collision to 0 = collide when Collide is omitted); {} or
+--              SkipCollisionEffects=false runs vanilla effects & POST_x_COLLISION normally.
+local function decode_pre_collision(res)
+  if res == nil then return false, nil end
+  local tr = type(res)
+  if tr == "boolean" then return true, res and 1 or 0 end
+  if tr == "table" then
+    local ov
+    if type(res.Collide) == "boolean" then ov = res.Collide and 0 or 1 end
+    if res.SkipCollisionEffects == true then return true, ov or 0 end
+    return false, ov
+  end
+  return false, nil
 end
+R.Extras.Misc.DecodePreCollision = decode_pre_collision
+
+-- Per-call stack for active HandleCollision frames (re-entrancy safe for nested
+-- ForceCollide / secondary collisions). Filled by HandleCollision's before-hook
+-- and updated by T.engine_callback for the matching (pre-id, self).
+local col_depth = 0
+local col_self, col_pre, col_answered, col_override = {}, {}, {}, {}
+local PRE_COLLISION = {}
 
 for _, c in ipairs(CLASSES) do
-  local zhl, cls, up, rd, col, pat = c[1], c[2], c[3], c[4], c[5], c[6]
+  local zhl, cls, up, rd, col, pat, pre = c[1], c[2], c[3], c[4], c[5], c[6], c[7]
   local upat = c.update_param or pat
   if up then
     on(zhl .. "::Update", { up }, function(self)
@@ -293,15 +317,41 @@ for _, c in ipairs(CLASSES) do
     end, { filter_off = pat, post_if_kept = true })
   end
   if col then
+    local hs = SLOTS[zhl .. "::HandleCollision"]
+    if type(hs) == "string" then hs = SLOTS[hs] end
+    local info = {
+      slot = hs and hs[1] or nil,
+      all = false,
+      params = {},
+      armed = false,
+      any_param = (pre == M.MC_PRE_KNIFE_COLLISION),
+    }
+    if pre then PRE_COLLISION[pre] = info end
     on(zhl .. "::HandleCollision", { col }, function(self, esp)
-      pre_collision_answered = false
-      if not wants(col, r32(self + pat)) then return end
-      return { r32(esp + 4), bool_at(esp + 8) }
+      local param = r32(self + pat)
+      local want_post = wants(col, param)
+      local want_ov = info.armed and (info.all or info.params[param] == true)
+      if not want_post and not want_ov then return end
+      local d = col_depth + 1
+      col_depth = d
+      col_self[d], col_pre[d], col_answered[d], col_override[d] = self, pre, false, nil
+      if want_post then return { r32(esp + 4), bool_at(esp + 8) } end
+      return false
     end, function(self, esp, eax, a)
-      if not a or pre_collision_answered then return end
-      local collider = entity(a[1])
-      if collider then run(col, r32(self + pat), wrap(cls, self), collider, a[2]) end
-    end, { filter_off = pat, post_if_kept = true })
+      if a == nil then return end
+      local answered, ov = false, nil
+      local d = col_depth
+      while d > 0 and col_self[d] ~= self do d = d - 1 end
+      if d > 0 then
+        answered, ov = col_answered[d], col_override[d]
+        col_depth = d - 1
+      end
+      if not answered and type(a) == "table" then
+        local collider = entity(a[1])
+        if collider then run(col, r32(self + pat), wrap(cls, self), collider, a[2]) end
+      end
+      if ov ~= nil then return ov end
+    end, { filter_off = pat, post_if_kept = true, extra_filter = info })
   end
 end
 
@@ -545,22 +595,26 @@ if slot_obj then
     local v = r32(self + E_VARIANT)
     if k and wants(M.MC_POST_SLOT_RENDER, v) then run(M.MC_POST_SLOT_RENDER, v, slot_obj(self), k[1]) end
   end, { filter_off = E_VARIANT, post_if_kept = true })
-  -- MC_PRE_SLOT_COLLISION (1240): (slot, collider, low) -> true: no collision; false: collide, the slot's own
-  --   reaction is skipped (the function is answered for either way: true ignores, false collides)
+  -- MC_PRE_SLOT_COLLISION (1240): (slot, collider, low) -> boolean or { Collide, SkipCollisionEffects }
   -- MC_POST_SLOT_COLLISION (1241): (slot, collider, low)
   on("Entity_Slot::HandleCollision", { M.MC_PRE_SLOT_COLLISION, M.MC_POST_SLOT_COLLISION }, function(self, esp)
     local v = r32(self + E_VARIANT)
     local collider, low = entity(r32(esp + 4)), bool_at(esp + 8)
     if not collider then return end
+    local ov
     if wants(M.MC_PRE_SLOT_COLLISION, v) then
-      local res = run(M.MC_PRE_SLOT_COLLISION, v, slot_obj(self), collider, low)
-      if res == true then return true, 1 end
-      if res == false then return true, 0 end
+      local skip
+      skip, ov = decode_pre_collision(run(M.MC_PRE_SLOT_COLLISION, v, slot_obj(self), collider, low))
+      if skip then return true, ov end
     end
-    return { collider, low }
+    if ov ~= nil or wants(M.MC_POST_SLOT_COLLISION, v) then
+      return { collider, low, ov }
+    end
   end, function(self, esp, eax, k)
+    if not k then return end
     local v = r32(self + E_VARIANT)
-    if k and wants(M.MC_POST_SLOT_COLLISION, v) then run(M.MC_POST_SLOT_COLLISION, v, slot_obj(self), k[1], k[2]) end
+    if wants(M.MC_POST_SLOT_COLLISION, v) then run(M.MC_POST_SLOT_COLLISION, v, slot_obj(self), k[1], k[2]) end
+    if k[3] ~= nil then return k[3] end
   end, { filter_off = E_VARIANT, post_if_kept = true })
 end
 
@@ -1806,14 +1860,45 @@ if cbfilter_on then sync_all_filters() end
 ------------------------------------------------------------------------------
 -- what the game's own PRE_x_COLLISION callbacks answered
 ------------------------------------------------------------------------------
--- An answer from one of them (true or false) means the game skips its
--- collision code, and the POST handlers above must then stay quiet. The
--- engine's runner is watched for those eight callbacks (api_callbacks.lua).
+-- Vanilla C++ collision runners (0x008631b0 et al.) only understand nil/boolean
+-- returns (via lua_toboolean, where any table — including CustomHealthAPI's `{}`
+-- — becomes truthy = ignore collision!). Translate REPENTOGON boolean and
+-- `{ Collide, SkipCollisionEffects }` table returns here, suppress POST when
+-- effects are skipped, and apply physical-only `Collide` overrides in post.
 if T.engine_callback then
-  local function note(game_run, id, ...)
-    local res = game_run(id, ...)
-    if res ~= nil then pre_collision_answered = true end
-    return res
+  local function note(game_run, id, param, ent, ...)
+    local res = game_run(id, param, ent, ...)
+    local skip, ov = decode_pre_collision(res)
+    local ent_ptr = type(ent) == "userdata" and ptr(ent) or 0
+    local matched = col_depth > 0 and col_pre[col_depth] == id and col_self[col_depth] == ent_ptr
+    if skip then
+      if matched then col_answered[col_depth] = true end
+      return ov == 1
+    end
+    if ov ~= nil then
+      if matched then
+        col_override[col_depth] = ov
+      else
+        local info = PRE_COLLISION[id]
+        if info and info.slot then
+          local changed = false
+          if info.any_param or type(param) ~= "number" then
+            if not info.all then info.all = true changed = true end
+          elseif not info.params[param] then
+            info.params[param] = true changed = true
+          end
+          if not info.armed then
+            info.armed = true
+            local h = T.HOOKS[info.slot]
+            if h then h.ids[#h.ids + 1] = T.ALWAYS end
+            T.rearm()
+            changed = true
+          end
+          if changed and cbfilter_on then sync_slot(info.slot) end
+        end
+      end
+    end
+    return nil
   end
   for id in pairs(PRE_COLLISION) do T.engine_callback[id] = note end
 else
