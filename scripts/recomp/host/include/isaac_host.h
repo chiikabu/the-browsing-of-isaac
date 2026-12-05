@@ -506,6 +506,25 @@ int    isaac_lazy_tex_materialize(uint32_t name, isaac_lazy_upload_fn up);
 void   isaac_lazy_tex_stats(uint32_t *pending, uint32_t *deferred, uint32_t *materialized, uint32_t *refused,
                             uint64_t *held, uint64_t *raw_pending);
 void   isaac_lazy_tex_report(void);
+/* Release 32 (host_gl_lazy.c / host_preload.c / host_shims_fs.c): zero-wait
+ * opportunistic per-floor seed/stage preloader + idle GPU texture drip. */
+typedef struct isaac_lazy_drip_stats {
+    uint32_t floor_gen;
+    uint32_t drip_count;
+    uint32_t drip_skipped_busy;
+    uint32_t drip_skipped_lowram;
+    uint64_t drip_bytes;
+    double   drip_ms;
+} isaac_lazy_drip_stats;
+void   isaac_gl_lazy_on_floor(uint32_t floor_gen);
+int    isaac_gl_lazy_drip(double frame_budget_remaining_ms);
+void   isaac_gl_lazy_drip_stats(isaac_lazy_drip_stats *out);
+int    isaac_preload_tick(void);
+void   isaac_preload_reset(void);
+int    isaac_fs_archive_lookup(const char *rel_path, const char **src_out,
+                               uint32_t *off_out, uint32_t *size_out);
+uint32_t isaac_fs_archive_file_size(const char *src);
+int    isaac_fs_window_resident(const char *src, uint32_t win_off);
 /* round 118: an image the game's loader returned is kept past its last user (host_img_keep.c) */
 uint64_t isaac_gl_tex_image_bytes(void);
 void   isaac_img_keep_reset(uint64_t budget_bytes, double idle_ms);

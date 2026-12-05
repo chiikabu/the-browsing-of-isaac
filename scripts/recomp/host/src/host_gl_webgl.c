@@ -114,6 +114,15 @@ int  isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type);
 void isaac_gl_fast_report(void);
 int  isaac_web_gl_ready(void);
 static inline int gl_check_mode(void);
+/* Release 32: render-gate frame timing (host_shims_win.c) & lazy drip hooks (host_gl_lazy.c) */
+double isaac_render_gate_update_ms(void);
+double isaac_render_gate_render_ms(void);
+double isaac_render_gate_carry_ms(void);
+typedef int (*isaac_lazy_drip_exec_fn)(uint32_t name, double *elapsed_ms_out);
+typedef double (*isaac_lazy_devmem_fn)(void);
+void isaac_gl_lazy_set_drip_hooks(isaac_lazy_drip_exec_fn exec_fn, isaac_lazy_devmem_fn devmem_fn);
+void isaac_gl_lazy_set_settled(void);
+static int web_lazy_drip_exec(uint32_t name, double *elapsed_ms_out);
 /* the host-side GL cache (host_gl_cache.c, round 37) */
 void isaac_glc_rb_bind(uint32_t name);
 void isaac_glc_rb_storage(uint32_t fmt, uint32_t w, uint32_t h, uint32_t samples);
@@ -139,7 +148,7 @@ size_t isaac_gl_rgb_rows_to_rgba(const uint8_t *src, uint32_t w, uint32_t rows, 
 
 static uint32_t g_gl_calls, g_gl_errors;
 static uint32_t g_present_count;
-static uint32_t g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach;   /* round 97: where kept textures got their pixels */
+static uint32_t g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach, g_lazy_at_drip; /* round 97 + R32 */
 static uint32_t g_rgb_widened;                                        /* round 124: RGB rows widened for an RGBA texture */
 static uint32_t g_rp_throttled;                                       /* Release 31: 1x1 PBO re-issues skipped while fresh or in-flight */
 
@@ -356,23 +365,24 @@ EM_JS(int, isaac_wants_frame_js, (unsigned n), {
     if (typeof Module.isaacWantsFrame !== "function") return 1;
     try { return Module.isaacWantsFrame(n) ? 1 : 0; } catch (e) { return 1; }
 });
+/* Release 32: detect low-RAM devices (Chromebooks / phones with deviceMemory < 8 GB)
+ * so idle GPU texture drip auto-disables under strict memory budgets. Supports
+ * Module.isaacDeviceMemory or navigator.deviceMemory overrides for testing. */
+EM_JS(double, isaac_device_memory_gb_js, (void), {
+    if (typeof Module !== "undefined" && typeof Module.isaacDeviceMemory === "number")
+        return Module.isaacDeviceMemory;
+    if (typeof navigator !== "undefined" && typeof navigator.deviceMemory === "number")
+        return navigator.deviceMemory;
+    if (typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || ""))
+        return 4.0;
+    return -1.0;
+});
 static uint8_t *g_present_buf;
 static uint32_t g_present_cap;
-void isaac_web_present(void) {
-    if (!isaac_web_gl_ready()) return;
-    isaac_gl_flush_batch();
-    ++g_present_count;
-    /* Round 37: glGetError was 1% of a throttled frame. GL errors are sticky
-     * until read, so draining every 64th present still catches any (the
-     * count is a lower bound); ISAAC_GL_CHECK=1 drains every present. */
-    if (gl_check_mode() || (g_present_count & 63u) == 1u) {
-        GLenum err;
-        while ((err = glGetError()) != GL_NO_ERROR) {
-            ++g_gl_errors;
-            if (g_gl_errors <= 20)
-                isaac_log("[isaac][gl] GL error 0x%x pending at present #%u", err, g_present_count);
-        }
-    }
+static double   g_prev_present_ms;
+static uint32_t g_drip_idle_streak;
+static uint32_t g_drip_cooldown;
+static void web_present_readback(void) {
     if (!isaac_wants_frame_js(g_present_count)) return;   /* no PNG wanted: no readback */
     int w = 0, h = 0;
     emscripten_webgl_get_drawing_buffer_size(emscripten_webgl_get_current_context(), &w, &h);
@@ -390,6 +400,52 @@ void isaac_web_present(void) {
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_present_buf);
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
     isaac_present_js(g_present_buf, w, h);
+}
+void isaac_web_present(void) {
+    if (!isaac_web_gl_ready()) return;
+    isaac_gl_flush_batch();
+    ++g_present_count;
+    /* Round 37: glGetError was 1% of a throttled frame. GL errors are sticky
+     * until read, so draining every 64th present still catches any (the
+     * count is a lower bound); ISAAC_GL_CHECK=1 drains every present. */
+    if (gl_check_mode() || (g_present_count & 63u) == 1u) {
+        GLenum err;
+        while ((err = glGetError()) != GL_NO_ERROR) {
+            ++g_gl_errors;
+            if (g_gl_errors <= 20)
+                isaac_log("[isaac][gl] GL error 0x%x pending at present #%u", err, g_present_count);
+        }
+    }
+    /* Release 32: wire lazy drip hooks once, poll floor/seed preload context,
+     * promote any Level::Init textures into the new floor, run optional PNG
+     * readback, then drip at most 1 pending texture when the frame is idle. */
+    static int drip_hooks_wired;
+    if (!drip_hooks_wired) {
+        isaac_gl_lazy_set_drip_hooks(web_lazy_drip_exec, isaac_device_memory_gb_js);
+        drip_hooks_wired = 1;
+    }
+    double t_frame = emscripten_get_now();
+    double dt_ms = g_prev_present_ms > 0.0 ? (t_frame - g_prev_present_ms) : 999.0;
+    int idle_ok = isaac_preload_tick();
+    isaac_gl_lazy_set_settled();
+    web_present_readback();
+    g_prev_present_ms = emscripten_get_now();
+    {
+        double rg_work = isaac_render_gate_update_ms() + isaac_render_gate_render_ms();
+        double active_ms = (rg_work > 0.0) ? rg_work : dt_ms;
+        double carry_ms = isaac_render_gate_carry_ms();
+        int frame_idle = idle_ok && dt_ms < 20.0 && active_ms < 5.0 && carry_ms < 2.0;
+        if (frame_idle) ++g_drip_idle_streak;
+        else g_drip_idle_streak = 0u;
+        if (g_drip_cooldown > 0u) {
+            --g_drip_cooldown;
+        } else if (!frame_idle) {
+            isaac_gl_lazy_drip(0.0);
+        } else if (g_drip_idle_streak >= 2u) {
+            if (isaac_gl_lazy_drip(5.0 - active_ms))
+                g_drip_cooldown = 1u;
+        }
+    }
 }
 void isaac_web_gl_report(void) {
     isaac_log("[isaac][gl] web backend: %u GL calls, %u GL errors, %u frames presented",
@@ -410,9 +466,9 @@ void isaac_web_gl_report(void) {
         isaac_log("[isaac][gl] RGB rows widened to RGBA for an RGBA texture: %u glTexSubImage2D call(s)", g_rgb_widened);
     isaac_lazy_tex_report();
     isaac_img_keep_report();
-    if (g_lazy_at_draw + g_lazy_at_write + g_lazy_at_attach)
-        isaac_log("[isaac][gl] kept textures given their pixels at a draw %u, at a write %u, at an attachment %u",
-                  g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach);
+    if (g_lazy_at_draw + g_lazy_at_write + g_lazy_at_attach + g_lazy_at_drip)
+        isaac_log("[isaac][gl] kept textures given their pixels at a draw %u, at a write %u, at an attachment %u, at idle drip %u",
+                  g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach, g_lazy_at_drip);
 }
 
 /* ---- textures that reach the GPU when first used (round 97) -------------------
@@ -511,6 +567,21 @@ static void lazy_materialize_unbound(uint32_t name) {
     if (prev != name) glBindTexture(GL_TEXTURE_2D, name);
     isaac_lazy_tex_materialize(name, lazy_upload);
     if (prev != name) glBindTexture(GL_TEXTURE_2D, prev);
+}
+static int web_lazy_drip_exec(uint32_t name, double *elapsed_ms_out) {
+    double t0 = emscripten_get_now();
+    lazy_materialize_unbound(name);
+    lazy_set_tex_bits(name, 0);
+    if (gl_check_mode()) {
+        GLenum err;
+        while ((err = glGetError()) != GL_NO_ERROR) {
+            ++g_gl_errors;
+            if (g_gl_errors <= 50) isaac_log("[isaac][gl] isaac_gl_lazy_drip -> GL error 0x%x", err);
+        }
+    }
+    if (elapsed_ms_out) *elapsed_ms_out = emscripten_get_now() - t0;
+    ++g_lazy_at_drip;
+    return 1;
 }
 
 /* ---- RGB rows into an RGBA texture (round 124, issue 18) --------------------

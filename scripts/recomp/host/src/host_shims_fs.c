@@ -71,6 +71,9 @@ typedef struct {
  * Round 95: beside the table rather than in every slot -- their bookkeeping
  * was 532 of a slot's 696 bytes, for the dozen archives that are windowed. */
 typedef struct {
+    uint32_t h1, h2, off, size;
+} fs_arch_ent;
+typedef struct {
     uint8_t *win[FS_WIN_SLOTS];
     uint32_t win_off[FS_WIN_SLOTS], win_len[FS_WIN_SLOTS], win_tick[FS_WIN_SLOTS];
     uint8_t  win_last;        /* the slot used last */
@@ -79,6 +82,17 @@ typedef struct {
      * its entry, block count, the blob's size when attached, each block's data offset */
     uint32_t ovl_slot, ovl_n, ovl_size;
     uint32_t *ovl_at;
+    /* Release 32: passive KAGE "ARCH000" entry-table index captured as the
+     * engine mounts windowed archives (zero extra I/O) for floor preloading. */
+    uint32_t     entry_slot;        /* 1 + g_fs slot index */
+    uint32_t     arch_table_off;    /* header entry-table byte offset */
+    uint32_t     arch_cov_lo;       /* contiguous bytes captured from table start */
+    uint32_t     arch_cov_hi;       /* lowest offset captured back from table end */
+    uint16_t     arch_count;        /* header entry count (<= 32768) */
+    uint8_t      arch_state;        /* 0=unseen, 1=have header, 2=parsed, 3=ignored */
+    uint8_t      arch_prio;         /* DLC override priority (higher wins) */
+    uint8_t     *arch_raw;          /* temp assembly buffer if table spans 2 windows */
+    fs_arch_ent *arch_ents;         /* parsed & sorted by (h1, h2) */
 } fs_wincache;
 #define FS_WIN_FILES 64u
 static fs_wincache g_wc[FS_WIN_FILES];
@@ -501,6 +515,187 @@ static uint32_t fs_overlay_read(fs_wincache *w, uint64_t p, uint32_t n, uint8_t 
     return n;
 }
 
+/* ---- Release 32: passive KAGE "ARCH000" archive entry-table indexing ------ */
+static uint8_t fs_arch_priority(const char *key) {
+    if (!key) return 10u;
+    if (strstr(key, "repentance.a") || strstr(key, "resources-dlc3/")) return 50u;
+    if (strstr(key, "afterbirthp.a")) return 40u;
+    if (strstr(key, "afterbirth.a")) return 30u;
+    return 20u;
+}
+static int fs_arch_ent_cmp(const void *pa, const void *pb) {
+    const fs_arch_ent *a = (const fs_arch_ent *)pa;
+    const fs_arch_ent *b = (const fs_arch_ent *)pb;
+    if (a->h1 != b->h1) return (a->h1 < b->h1) ? -1 : 1;
+    if (a->h2 != b->h2) return (a->h2 < b->h2) ? -1 : 1;
+    return 0;
+}
+static void fs_arch_parse_table(fs_wincache *w, const uint8_t *raw) {
+    uint32_t n = w->arch_count;
+    fs_arch_ent *ents = (fs_arch_ent *)malloc((size_t)n * sizeof *ents);
+    if (!ents) {
+        free(w->arch_raw); w->arch_raw = NULL;
+        w->arch_state = 3u;
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t *rec = raw + (size_t)i * 20u;
+        ents[i].h1   = fs_u32le(rec + 0u);
+        ents[i].h2   = fs_u32le(rec + 4u);
+        ents[i].off  = fs_u32le(rec + 8u);
+        ents[i].size = fs_u32le(rec + 12u);
+    }
+    qsort(ents, n, sizeof *ents, fs_arch_ent_cmp);
+    w->arch_ents = ents;
+    free(w->arch_raw); w->arch_raw = NULL;
+    w->arch_state = 2u;
+}
+static void fs_arch_feed_window(fs_wincache *w, uint32_t win_off, uint32_t win_len, const uint8_t *buf) {
+    if (w->arch_state != 1u || !win_len || !buf) return;
+    uint64_t t_start = (uint64_t)w->arch_table_off;
+    uint64_t t_bytes = (uint64_t)w->arch_count * 20u;
+    uint64_t t_end   = t_start + t_bytes;
+    uint64_t w_start = (uint64_t)win_off;
+    uint64_t w_end   = w_start + (uint64_t)win_len;
+    uint64_t ov_lo   = w_start > t_start ? w_start : t_start;
+    uint64_t ov_hi   = w_end < t_end ? w_end : t_end;
+    if (ov_lo >= ov_hi) return;
+    if (ov_lo == t_start && ov_hi == t_end) {
+        fs_arch_parse_table(w, buf + (uint32_t)(ov_lo - w_start));
+        return;
+    }
+    if (!w->arch_raw) {
+        w->arch_raw = (uint8_t *)malloc((size_t)t_bytes);
+        if (!w->arch_raw) { w->arch_state = 3u; return; }
+    }
+    uint32_t rel_lo = (uint32_t)(ov_lo - t_start);
+    uint32_t rel_hi = (uint32_t)(ov_hi - t_start);
+    memcpy(w->arch_raw + rel_lo, buf + (uint32_t)(ov_lo - w_start), (size_t)(rel_hi - rel_lo));
+    if (rel_lo <= w->arch_cov_lo && rel_hi > w->arch_cov_lo) w->arch_cov_lo = rel_hi;
+    if (rel_hi >= w->arch_cov_hi && rel_lo < w->arch_cov_hi) w->arch_cov_hi = rel_lo;
+    if (w->arch_cov_lo >= w->arch_cov_hi) fs_arch_parse_table(w, w->arch_raw);
+}
+static void fs_arch_observe(const fs_entry *e, fs_wincache *w, uint32_t win_off, uint32_t win_len, const uint8_t *buf) {
+    if (w->arch_state >= 2u || !buf) return;
+    if (w->arch_state == 0u && win_off == 0u && win_len >= 14u) {
+        if (memcmp(buf, "ARCH000", 7) != 0) { w->arch_state = 3u; return; }
+        uint32_t toff = fs_u32le(buf + 8u);
+        uint16_t cnt  = (uint16_t)((uint16_t)buf[12] | ((uint16_t)buf[13] << 8));
+        if (!cnt || cnt > 32768u || (uint64_t)toff + (uint64_t)cnt * 20u > (uint64_t)e->size) {
+            w->arch_state = 3u;
+            return;
+        }
+        w->arch_table_off = toff;
+        w->arch_count = cnt;
+        w->arch_cov_lo = 0u;
+        w->arch_cov_hi = (uint32_t)cnt * 20u;
+        w->arch_state = 1u;
+        for (unsigned j = 0; j < FS_WIN_SLOTS && w->arch_state == 1u; ++j) {
+            if (w->win[j] && w->win_len[j])
+                fs_arch_feed_window(w, w->win_off[j], w->win_len[j], w->win[j]);
+        }
+        return;
+    }
+    if (w->arch_state == 1u) fs_arch_feed_window(w, win_off, win_len, buf);
+}
+static uint8_t fs_arch_fold_byte(uint8_t c) {
+    if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+    if (c == '\\') c = '/';
+    return c;
+}
+static void fs_arch_hash_path(const char *rel_path, uint32_t *h1_out, uint32_t *h2_out) {
+    const char *p = rel_path;
+    while (*p) {
+        if (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) { p += 2; continue; }
+        if (p[0] == '/' || p[0] == '\\') { ++p; continue; }
+        break;
+    }
+    static const char pfx[] = "resources/";
+    int has_pfx = 1;
+    for (unsigned i = 0; i < 10u; ++i) {
+        if (!p[i] || fs_arch_fold_byte((uint8_t)p[i]) != (uint8_t)pfx[i]) { has_pfx = 0; break; }
+    }
+    uint32_t h1 = 0x1505u;
+    uint32_t h2 = 0x5bb2220eu;
+    if (!has_pfx) {
+        for (unsigned i = 0; i < 10u; ++i) {
+            uint8_t c = (uint8_t)pfx[i];
+            h1 = h1 * 33u + c;
+            h2 = (h2 ^ c) * 0x01000193u;
+        }
+    }
+    for (; *p; ++p) {
+        uint8_t c = fs_arch_fold_byte((uint8_t)*p);
+        h1 = h1 * 33u + c;
+        h2 = (h2 ^ c) * 0x01000193u;
+    }
+    *h1_out = h1;
+    *h2_out = h2;
+}
+int isaac_fs_archive_lookup(const char *rel_path, const char **src_out,
+                            uint32_t *off_out, uint32_t *size_out) {
+    if (!rel_path || !*rel_path) return 0;
+    uint32_t h1 = 0u, h2 = 0u;
+    fs_arch_hash_path(rel_path, &h1, &h2);
+    const char *best_src = NULL;
+    uint32_t best_off = 0u, best_size = 0u;
+    uint8_t best_prio = 0u;
+    for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
+        const fs_wincache *w = &g_wc[i];
+        if (!w->used || w->arch_state != 2u || !w->entry_slot || !w->arch_ents || !w->arch_count)
+            continue;
+        if (best_src && w->arch_prio <= best_prio) continue;
+        const fs_entry *e = &g_fs[w->entry_slot - 1u];
+        if (!e->live || !e->windowed || e->wc != i + 1u) continue;
+        uint32_t lo = 0u, hi = w->arch_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            const fs_arch_ent *m = &w->arch_ents[mid];
+            if (m->h1 < h1 || (m->h1 == h1 && m->h2 < h2)) lo = mid + 1u;
+            else hi = mid;
+        }
+        if (lo < w->arch_count && w->arch_ents[lo].h1 == h1 && w->arch_ents[lo].h2 == h2) {
+            best_src = e->src ? e->src : e->key;
+            best_off = w->arch_ents[lo].off;
+            best_size = w->arch_ents[lo].size;
+            best_prio = w->arch_prio;
+        }
+    }
+    if (!best_src) return 0;
+    if (src_out) *src_out = best_src;
+    if (off_out) *off_out = best_off;
+    if (size_out) *size_out = best_size;
+    return 1;
+}
+uint32_t isaac_fs_archive_file_size(const char *src) {
+    if (!src) return 0u;
+    for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
+        const fs_wincache *w = &g_wc[i];
+        if (!w->used || !w->entry_slot) continue;
+        const fs_entry *e = &g_fs[w->entry_slot - 1u];
+        if (!e->live || !e->windowed || e->wc != i + 1u) continue;
+        const char *s = e->src ? e->src : e->key;
+        if (s == src || strcmp(s, src) == 0) return e->size;
+    }
+    return 0u;
+}
+int isaac_fs_window_resident(const char *src, uint32_t win_off) {
+    if (!src) return 0;
+    for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
+        const fs_wincache *w = &g_wc[i];
+        if (!w->used || !w->entry_slot) continue;
+        const fs_entry *e = &g_fs[w->entry_slot - 1u];
+        if (!e->live || !e->windowed || e->wc != i + 1u) continue;
+        const char *s = e->src ? e->src : e->key;
+        if (s != src && strcmp(s, src) != 0) continue;
+        for (unsigned k = 0; k < FS_WIN_SLOTS; ++k) {
+            if (w->win[k] && w->win_len[k] && w->win_off[k] == win_off) return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static uint32_t fs_window_read(fs_entry *e, uint64_t pos, uint32_t want, uint8_t *dst) {
     uint32_t done = 0;
     if (!e->wc) return 0;
@@ -542,6 +737,7 @@ static uint32_t fs_window_read(fs_entry *e, uint64_t pos, uint32_t want, uint8_t
                 break;
             }
             w->win_off[k] = (uint32_t)start; w->win_len[k] = (uint32_t)n;
+            fs_arch_observe(e, w, w->win_off[k], w->win_len[k], w->win[k]);
             if (p >= (uint64_t)w->win_off[k] + w->win_len[k]) break;
             hit = k;
         } else ++g_win_hits;
@@ -562,6 +758,8 @@ static void fs_window_drop(fs_entry *e) {
         fs_wincache *w = &g_wc[e->wc - 1u];
         for (unsigned k = 0; k < FS_WIN_SLOTS; ++k) if (w->win[k]) free(w->win[k]);
         free(w->ovl_at);
+        free(w->arch_raw);
+        free(w->arch_ents);
         memset(w, 0, sizeof *w);              /* and free for the next windowed entry */
         e->wc = 0;
     }
@@ -725,6 +923,8 @@ static int fs_materialise(fs_entry *e) {
         g_wc[wc].used = 1;
         e->wc = (uint8_t)(wc + 1u);
         e->lazy = 0; e->windowed = 1;
+        g_wc[wc].entry_slot = (uint32_t)(e - g_fs) + 1u;
+        g_wc[wc].arch_prio = fs_arch_priority(e->key);
         ++g_lazy_windowed;
         isaac_log("[isaac][fs] '%s' (%u bytes) is served through a %u KB window, never loaded whole",
                   e->src ? e->src : e->key, e->size, FS_WIN >> 10);

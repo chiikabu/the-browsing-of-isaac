@@ -760,6 +760,291 @@ export function packedBudget(memGb) {
   return { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 };
 }
 
+// Release 32: device-memory guarded budgets for per-floor opportunistic preloading.
+// Desktop (>= 8 GB): up to 24 MiB Worker prefetch (parallel=1, <= 6 first-visit windows) + <= 8 MiB (<= 4 .stb packs) mod warm.
+// Low-RAM / Chromebook (< 8 GB): strictly <= 8 MiB Worker prefetch (parallel=1) + <= 4 MiB (4 GB) or 0 (< 4 GB) mod warm.
+export function stagePrefetchBudget(memGb, mobile) {
+  const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
+  if (m >= 8) return { budgetBytes: 24 << 20, maxWindows: 24, firstVisitMax: 6, parallel: 1, modWarmBytes: 8 << 20, modWarmMaxPacks: 4 };
+  if (m > 0 && m < 8) return { budgetBytes: 8 << 20, maxWindows: 8, firstVisitMax: 6, parallel: 1, modWarmBytes: m >= 4 ? (4 << 20) : 0, modWarmMaxPacks: 4 };
+  const isMobile = mobile == null ? smallDevice() : !!mobile;
+  if (isMobile) return { budgetBytes: 8 << 20, maxWindows: 8, firstVisitMax: 6, parallel: 1, modWarmBytes: 0, modWarmMaxPacks: 0 };
+  return { budgetBytes: 16 << 20, maxWindows: 16, firstVisitMax: 6, parallel: 1, modWarmBytes: 8 << 20, modWarmMaxPacks: 4 };
+}
+
+// Release 32: per-stage lazy .a archive window trail recorder & persistence
+// (localStorage 'isaac-stage-trails'). Captures exact [src, off, len] 1 MiB
+// windows touched on each `${stage}:${stageType}` floor and merges them with
+// host_preload.c's explicit first-visit lookup windows on future floor entries.
+export const STAGE_TRAILS_KEY = 'isaac-stage-trails';
+export function createStageTrails(storage, opts) {
+  const o = opts || {};
+  const key = o.key || STAGE_TRAILS_KEY;
+  const maxPerStage = o.maxPerStage == null ? 32 : o.maxPerStage;
+  const maxStages = o.maxStages == null ? 40 : o.maxStages;
+  const store = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null);
+  const stages = new Map();                 // stageKey -> [[src, off, len], ...] (MRU order)
+  const seenByStage = new Map();            // stageKey -> Set(`${src}@${off}@${len}`)
+  let currentKey = null, dirty = false, recordedThisSession = 0;
+
+  // Load persisted stage trails safely
+  if (store && typeof store.getItem === 'function') {
+    try {
+      const raw = JSON.parse(store.getItem(key) || 'null');
+      const entries = raw && raw.v === 1 && raw.stages && typeof raw.stages === 'object' ? Object.entries(raw.stages) : [];
+      for (const [sk, list] of entries) {
+        if (!sk || !Array.isArray(list)) continue;
+        const clean = [], seen = new Set();
+        for (const w of list) {
+          if (!Array.isArray(w) || w.length !== 3) continue;
+          const src = String(w[0] || ''), off = Number(w[1]), len = Number(w[2]);
+          if (!src || !(off >= 0) || !(len > 0)) continue;
+          const k = `${src}@${off}@${len}`;
+          if (seen.has(k) || clean.length >= maxPerStage) continue;
+          seen.add(k); clean.push([src, off, len]);
+        }
+        if (clean.length) { stages.set(sk, clean); seenByStage.set(sk, seen); }
+      }
+      while (stages.size > maxStages) {
+        const oldest = stages.keys().next().value;
+        stages.delete(oldest); seenByStage.delete(oldest);
+      }
+    } catch { /* corrupt or blocked storage: start fresh */ }
+  }
+
+  function touchStage(sk) {
+    if (!stages.has(sk)) return;
+    const v = stages.get(sk);
+    stages.delete(sk); stages.set(sk, v);
+  }
+  function flush() {
+    if (!dirty || !store || typeof store.setItem !== 'function') return false;
+    dirty = false;
+    try {
+      const obj = {};
+      for (const [sk, list] of stages) if (list.length) obj[sk] = list;
+      store.setItem(key, JSON.stringify({ v: 1, stages: obj }));
+      return true;
+    } catch { return false; }
+  }
+  function enter(stageKey, enterOpts) {
+    if (dirty && !(enterOpts && enterOpts.deferFlush)) flush();
+    const sk = stageKey ? String(stageKey) : null;
+    currentKey = sk;
+    if (!sk) return [];
+    touchStage(sk);
+    const list = stages.get(sk);
+    return list ? list.map((w) => w.slice()) : [];
+  }
+  function record(src, off, len) {
+    if (!currentKey || !src || !String(src).endsWith('.a') || !(off >= 0) || !(len > 0)) return false;
+    let list = stages.get(currentKey), seen = seenByStage.get(currentKey);
+    if (!list) {
+      list = []; seen = new Set();
+      stages.set(currentKey, list); seenByStage.set(currentKey, seen);
+      while (stages.size > maxStages) {
+        const oldest = stages.keys().next().value;
+        if (oldest === currentKey) break;
+        stages.delete(oldest); seenByStage.delete(oldest);
+      }
+    } else touchStage(currentKey);
+    const wk = `${src}@${off}@${len}`;
+    if (seen.has(wk) || list.length >= maxPerStage) return false;
+    seen.add(wk);
+    list.push([String(src), off | 0, len | 0]);
+    recordedThisSession += 1;
+    dirty = true;
+    return true;
+  }
+  // Always prioritize recorded empirical stageTrails FIRST: when a stage already
+  // has recorded windows, skip speculative first-visit hints completely so repeat
+  // visits achieve ~100% precision with zero wasted bandwidth. On a brand-new cold
+  // first visit (no trail yet), cap speculative hints to `firstVisitMax` (<= 6).
+  function mergePlan(stageKey, explicitWindows, maxWindows = maxPerStage, firstVisitMax = 6) {
+    const out = [], seen = new Set();
+    const cap = Math.max(0, maxWindows | 0);
+    const add = (w, limit) => {
+      if (!Array.isArray(w) || w.length !== 3 || out.length >= limit) return;
+      const src = String(w[0] || ''), off = Number(w[1]), len = Number(w[2]);
+      if (!src || !(off >= 0) || !(len > 0)) return;
+      const wk = `${src}@${off}@${len}`;
+      if (seen.has(wk)) return;
+      seen.add(wk); out.push([src, off, len]);
+    };
+    const stored = stageKey ? stages.get(String(stageKey)) : null;
+    if (stored && stored.length) {
+      for (const w of stored) add(w, cap);
+      return out;
+    }
+    const coldCap = Math.min(cap, Math.max(0, firstVisitMax | 0));
+    if (Array.isArray(explicitWindows)) for (const w of explicitWindows) add(w, coldCap);
+    return out;
+  }
+  function stats() {
+    let totalWindows = 0;
+    for (const list of stages.values()) totalWindows += list.length;
+    return { stages: stages.size, totalWindows, currentKey, recordedThisSession };
+  }
+  return { enter, record, mergePlan, flush, stats, get: (sk) => (stages.get(String(sk)) || []).map((w) => w.slice()) };
+}
+
+// Canonical stage room .stb & name tokens keyed by `${chapter}:${stageType}`
+// (floors 2/4/6/8 map to chapters 1/3/5/7).
+const STAGE_MOD_TOKENS = {
+  '1:0': ['01.basement', 'basement'], '1:1': ['02.cellar', 'cellar'], '1:2': ['03.burning basement', 'burning_basement'],
+  '1:4': ['27.downpour', 'downpour'], '1:5': ['28.dross', 'dross'],
+  '3:0': ['04.caves', 'caves'], '3:1': ['05.catacombs', 'catacombs'], '3:2': ['06.flooded caves', 'flooded_caves'],
+  '3:4': ['29.mines', 'mines'], '3:5': ['30.ashpit', 'ashpit'],
+  '5:0': ['07.depths', 'depths'], '5:1': ['08.necropolis', 'necropolis'], '5:2': ['09.dank depths', 'dank_depths'],
+  '5:4': ['31.mausoleum', 'mausoleum'], '5:5': ['32.gehenna', 'gehenna'],
+  '7:0': ['10.womb', 'womb'], '7:1': ['11.utero', 'utero'], '7:2': ['12.scarred womb', 'scarred_womb'],
+  '7:4': ['33.corpse', 'corpse'], '7:5': ['34.mortis', 'mortis'],
+  '9:0': ['13.blue womb', 'blue_womb'],
+  '10:0': ['14.sheol', 'sheol'], '10:1': ['15.cathedral', 'cathedral'],
+  '11:0': ['16.dark room', 'darkroom'], '11:1': ['17.chest', 'chest'],
+  '12:0': ['26.the void', 'void'], '13:0': ['35.home', 'home'],
+};
+
+// Release 32: pre-build an O(1) inverted token -> pack-score index ONCE per
+// packed mod (at add() time, or lazily) so matchFloorPacks() never scans 17,000+
+// mod paths on a floor transition. Tiny .stb room rows (~30-100 files) keep exact
+// substring matching while .anm2/.png/.xml/.wav use O(1) token lookups.
+export function buildFloorIndex(mod) {
+  if (!mod || !mod.index || !Array.isArray(mod.index.packs) || !Array.isArray(mod.index.f)) return null;
+  if (mod._floorIdx && mod._floorIdx.len === mod.index.f.length) return mod._floorIdx;
+  const packsArr = mod.index.packs;
+  const stbRows = [];
+  const tokens = new Map();                 // token -> Map(packIdx -> weight)
+  const addHit = (tok, pi, w) => {
+    if (!tok || tok.length < 3) return;
+    let m = tokens.get(tok);
+    if (!m) { m = new Map(); tokens.set(tok, m); }
+    m.set(pi, (m.get(pi) || 0) + w);
+  };
+  const indexRowTokens = (path, p, w) => {
+    const slash = path.lastIndexOf('/');
+    const base = slash >= 0 ? path.slice(slash + 1) : path;
+    const dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    const parts = path.split(/[^a-z0-9]+/).filter(Boolean);
+    const seen = new Set();
+    const emit = (tok) => {
+      if (!tok || tok.length < 3 || seen.has(tok)) return;
+      seen.add(tok);
+      if (Array.isArray(p)) {
+        for (let j = 0; j < p.length; j++) {
+          const pi = p[j];
+          if (pi >= 0 && pi < packsArr.length && packsArr[pi][2] !== 'eager') addHit(tok, pi, w);
+        }
+      } else if (p >= 0 && p < packsArr.length && packsArr[p][2] !== 'eager') {
+        addHit(tok, p, w);
+      }
+    };
+    emit(stem);
+    if (/^\d{3}\.\d{3}/.test(stem)) emit(stem.slice(0, 7));
+    for (let i = 0; i < parts.length; i++) {
+      emit(parts[i]);
+      if (i + 1 < parts.length) {
+        emit(`${parts[i]}_${parts[i + 1]}`);
+        emit(`${parts[i]}.${parts[i + 1]}`);
+      }
+    }
+  };
+  for (let i = 0; i < mod.index.f.length; i++) {
+    const row = mod.index.f[i];
+    const path = String(row[0] || '').toLowerCase();
+    const p = row[2];
+    if (path.endsWith('.stb')) {
+      stbRows.push({ path, p });
+      continue;
+    }
+    const w = path.endsWith('.anm2') ? 120
+      : path.endsWith('.png') ? 80
+      : path.endsWith('.xml') ? 60
+      : (path.endsWith('.wav') || path.endsWith('.ogg')) ? 20 : 10;
+    indexRowTokens(path, p, w);
+  }
+  mod._floorIdx = { len: mod.index.f.length, stbRows, tokens };
+  return mod._floorIdx;
+}
+
+// Release 32: match a Module.isaacFloorHint payload against loaded packed mods'
+// pre-built O(1) floor indexes (rooms .stb > .anm2 > .png > .xml > .wav).
+// Returns { all, lazy, stb }: `all` for packDownloader.prioritize(), `lazy`
+// excluding wav-lane packs, and `stb` (top <= 4 .stb room packs) for warmFloor().
+export function matchFloorPacks(modsList, hint, maxPacks = 24) {
+  if (!Array.isArray(modsList) || !modsList.length || !hint || typeof hint !== 'object') {
+    return { all: [], lazy: [], stb: [] };
+  }
+  const tokens = [];
+  const seenTok = new Set();
+  const addTok = (t) => {
+    const s = String(t || '').trim().toLowerCase();
+    if (s.length < 3 || seenTok.has(s)) return;
+    seenTok.add(s); tokens.push(s);
+    const norm = s.replace(/[\s-]+/g, '_');
+    if (norm !== s && !seenTok.has(norm)) { seenTok.add(norm); tokens.push(norm); }
+  };
+  if (Array.isArray(hint.modHints)) for (const t of hint.modHints) addTok(t);
+  const stage = Number(hint.stage) | 0, stType = Number(hint.stageType) | 0;
+  const chap = (stage >= 1 && stage <= 8) ? (stage % 2 === 0 ? stage - 1 : stage) : stage;
+  const stageToks = STAGE_MOD_TOKENS[`${chap}:${stType}`];
+  if (stageToks) for (const t of stageToks) addTok(t);
+  addTok('00.special rooms');
+  if (Array.isArray(hint.entities)) {
+    for (const pair of hint.entities) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const ty = Number(pair[0]) | 0, va = Number(pair[1]) | 0;
+      if (ty > 0) addTok(`${String(ty).padStart(3, '0')}.${String(Math.max(0, va)).padStart(3, '0')}`);
+    }
+  }
+  if (!tokens.length) return { all: [], lazy: [], stb: [] };
+
+  const scored = new Map();                 // packName -> { name, lane, size, score, hasStb }
+  for (const mod of modsList) {
+    const idx = buildFloorIndex(mod);
+    if (!idx) continue;
+    const packsArr = mod.index.packs;
+    const scores = new Int32Array(packsArr.length);
+    const stbFlag = new Uint8Array(packsArr.length);
+    // Exact substring match on tiny .stb list
+    for (let i = 0; i < idx.stbRows.length; i++) {
+      const { path, p } = idx.stbRows[i];
+      let hit = false;
+      for (let k = 0; k < tokens.length; k++) {
+        if (path.indexOf(tokens[k]) >= 0) { hit = true; break; }
+      }
+      if (!hit) continue;
+      if (Array.isArray(p)) {
+        for (let j = 0; j < p.length; j++) if (p[j] >= 0 && p[j] < scores.length) { scores[p[j]] += 1000; stbFlag[p[j]] = 1; }
+      } else if (p >= 0 && p < scores.length) { scores[p] += 1000; stbFlag[p] = 1; }
+    }
+    // O(1) inverted lookup for all non-.stb assets
+    for (let k = 0; k < tokens.length; k++) {
+      const hits = idx.tokens.get(tokens[k]);
+      if (!hits) continue;
+      for (const [pi, w] of hits) scores[pi] += w;
+    }
+    for (let pi = 0; pi < packsArr.length; pi++) {
+      const sc = scores[pi];
+      if (!(sc > 0)) continue;
+      const [name, size, lane] = packsArr[pi];
+      if (lane === 'eager') continue;
+      const prev = scored.get(name);
+      const hasStb = !!stbFlag[pi] || !!(prev && prev.hasStb);
+      if (!prev || sc > prev.score) scored.set(name, { name, lane: lane || 'lazy', size: size || 0, score: sc, hasStb });
+      else if (hasStb) prev.hasStb = true;
+    }
+  }
+  const ranked = [...scored.values()].sort((a, b) =>
+    ((a.lane === 'wav') - (b.lane === 'wav')) || (b.score - a.score) || (a.size - b.size)
+  );
+  const all = ranked.slice(0, maxPacks).map((x) => x.name);
+  const lazy = ranked.filter((x) => x.lane !== 'wav').slice(0, maxPacks).map((x) => x.name);
+  const stb = ranked.filter((x) => x.lane !== 'wav' && x.hasStb).slice(0, 4).map((x) => x.name);
+  return { all, lazy, stb };
+}
+
 // The packed mods of one boot: which engine paths are theirs, and the bytes of a
 // read. `pread` answers a Uint8Array when it can at once (a WAV header out of the
 // header blob, a file decoded already, a raw file in a pack held) and a Promise
@@ -774,7 +1059,8 @@ export function createPackedMods(opts) {
   const clock = o.now || (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
   const files = new Map();                 // engine path -> { mod, row, i }
   const mods = new Map();                  // id -> { id, base, index, heads, headAt }
-  const packs = new Map(), pinned = new Set(), decoded = new Map(), loading = new Map(), decoding = new Map(), cameFrom = new Map();
+  const packs = new Map(), pinned = new Set(), floorWarmed = new Set(), decoded = new Map(), loading = new Map(), decoding = new Map(), cameFrom = new Map();
+  let warmFloorGen = 0;
   // Streamed-once audio (.wav): decoded once and copied into OpenAL/WebAudio, so
   // keeping multi-MB WAVs in `decoded` only evicts hot .anm2/.xml/.stb/.png files.
   // A 1-slot buffer serves sequential chunked preads synchronously and clears at EOF.
@@ -787,6 +1073,7 @@ export function createPackedMods(opts) {
   const waitKind = () => ({ n: 0, ms: 0, max: 0 });
   const stats = { heads: 0, held: 0, waited: 0, packLoads: 0, bytes: 0, pending: 0, failed: 0,
                   waitMs: 0, waitMax: 0, waitOver50: 0, waitBy: { net: waitKind(), cache: waitKind(), decode: waitKind() } };
+  const floorStats = { runs: 0, packs: 0, bytes: 0, evicted: 0, evictedBytes: 0, bailedUrgent: 0, bailedBudget: 0, cancelled: 0, matched: 0 };
   function waitedFor(kind, ms) {
     stats.waitMs += ms; if (ms > stats.waitMax) stats.waitMax = ms; if (ms > 50) stats.waitOver50 += 1;
     const k = stats.waitBy[kind];
@@ -795,7 +1082,7 @@ export function createPackedMods(opts) {
   const lru = (map, k) => { const v = map.get(k); if (v !== undefined) { map.delete(k); map.set(k, v); } return v; };
   let packBytes = 0, decodedBytes = 0;
   const putPack = (k, b) => { const prev = packs.get(k); if (prev) packBytes -= prev.length; packs.set(k, b); packBytes += b.length; };
-  const delPack = (k) => { const prev = packs.get(k); if (!prev) return; packs.delete(k); packBytes -= prev.length; };
+  const delPack = (k) => { const prev = packs.get(k); if (!prev) return; packs.delete(k); floorWarmed.delete(k); packBytes -= prev.length; };
   const putDecoded = (k, b) => { const prev = decoded.get(k); if (prev) decodedBytes -= prev.length; decoded.set(k, b); decodedBytes += b.length; };
   const delDecoded = (k) => { const prev = decoded.get(k); if (!prev) return; decoded.delete(k); decodedBytes -= prev.length; };
   function trim() {
@@ -839,6 +1126,8 @@ export function createPackedMods(opts) {
     mods.set(id, mod);
     index.f.forEach((row, i) => files.set(`mods/${id}/${row[0]}`, { mod, row, i }));
     for (const [path, i] of index.alias || []) files.set(`mods/${id}/${path}`, { mod, row: index.f[i], i });
+    // Pre-build O(1) inverted token index once during boot loading screen
+    buildFloorIndex(mod);
     return mod;
   }
   function remove(id) {
@@ -995,9 +1284,82 @@ export function createPackedMods(opts) {
     }
     return { packs: loaded, bytes };
   }
+  // Release 32: strictly cache-only per-floor pack warmer. Evicts prior-floor
+  // warmed packs first (Chromebook memcap=660 safety), cancels any previous
+  // in-flight floor warm, spaces Cache API reads by 80 ms, and bails immediately
+  // if the game has a pending/urgent read. Never touches the network.
+  async function warmFloor(packNames, warmOpts) {
+    const wo = warmOpts || {};
+    const gen = ++warmFloorGen;
+    floorStats.runs += 1;
+    const list = Array.isArray(packNames) ? packNames.filter(Boolean) : [];
+    const wantSet = new Set(list);
+    let evictedNow = 0;
+    for (const prev of [...floorWarmed]) {
+      if (wantSet.has(prev) || pinned.has(prev)) continue;
+      const b = packs.get(prev);
+      if (b) { floorStats.evicted += 1; floorStats.evictedBytes += b.length; evictedNow += 1; delPack(prev); }
+      else floorWarmed.delete(prev);
+    }
+    const budget = wo.maxBytes == null ? Math.min(8 << 20, Math.floor(holdBytes / 3)) : wo.maxBytes;
+    const maxPacks = wo.maxPacks == null ? 4 : Math.max(0, wo.maxPacks | 0);
+    const delayMs = wo.delayMs == null ? 150 : wo.delayMs;
+    if (!list.length || !(budget > 0) || !(maxPacks > 0) || !store || typeof store.getCached !== 'function') {
+      return { packs: 0, bytes: 0, evicted: evictedNow };
+    }
+    if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) {
+      floorStats.bailedUrgent += 1;
+      return { packs: 0, bytes: 0, evicted: evictedNow, bailed: 'urgent' };
+    }
+    const includeWav = !!wo.includeWav;
+    const byName = new Map();
+    for (const mod of mods.values()) {
+      mod.index.packs.forEach(([name, size, lane], pi) => {
+        if (!byName.has(name) && (includeWav || lane !== 'wav')) byName.set(name, { mod, pi, size, lane });
+      });
+    }
+    const kept = typeof store.names === 'function' ? await store.names() : null;
+    if (gen !== warmFloorGen) { floorStats.cancelled += 1; return { packs: 0, bytes: 0, evicted: evictedNow, bailed: 'cancelled' }; }
+    if (kept && kept.size === 0) return { packs: 0, bytes: 0, evicted: evictedNow };
+    let loaded = 0, bytes = 0;
+    for (const name of list) {
+      if (loaded >= maxPacks) break;
+      if (gen !== warmFloorGen) { floorStats.cancelled += 1; return { packs: loaded, bytes, evicted: evictedNow, bailed: 'cancelled' }; }
+      const info = byName.get(name);
+      if (!info || packs.has(name) || loading.has(name) || (kept && !kept.has(name))) continue;
+      if (bytes + info.size > budget || packBytes + info.size > holdBytes) { floorStats.bailedBudget += 1; continue; }
+      if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) {
+        floorStats.bailedUrgent += 1;
+        return { packs: loaded, bytes, evicted: evictedNow, bailed: 'urgent' };
+      }
+      if (loaded > 0 && delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (gen !== warmFloorGen) { floorStats.cancelled += 1; return { packs: loaded, bytes, evicted: evictedNow, bailed: 'cancelled' }; }
+        if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) {
+          floorStats.bailedUrgent += 1;
+          return { packs: loaded, bytes, evicted: evictedNow, bailed: 'urgent' };
+        }
+      }
+      try {
+        if (await packCached(info.mod, info.pi)) {
+          if (gen !== warmFloorGen) {
+            if (!pinned.has(name)) delPack(name);
+            floorStats.cancelled += 1;
+            return { packs: loaded, bytes, evicted: evictedNow, bailed: 'cancelled' };
+          }
+          if (!pinned.has(name)) floorWarmed.add(name);
+          loaded += 1; bytes += info.size;
+          floorStats.packs += 1; floorStats.bytes += info.size;
+        }
+      } catch { /* best effort */ }
+    }
+    return { packs: loaded, bytes, evicted: evictedNow };
+  }
   function unpin() { pinned.clear(); trim(); }
-  function release() { pinned.clear(); decoded.clear(); decodedBytes = 0; lastStream = null; trim(); }
-  return { add, remove, paths, pread, readNow, lua, warm, unpin, release, owns: (src) => files.has(src), stats,
+  function release() { warmFloorGen += 1; pinned.clear(); floorWarmed.clear(); decoded.clear(); decodedBytes = 0; lastStream = null; trim(); }
+  return { add, remove, paths, pread, readNow, lua, warm, warmFloor, unpin, release, owns: (src) => files.has(src), stats,
+           floorStats: () => Object.assign({}, floorStats, { heldWarmed: floorWarmed.size }),
+           modsList: () => [...mods.values()],
            held: () => ({ packs: packs.size, packBytes, files: decoded.size, fileBytes: decodedBytes }) };
 }
 
@@ -1085,8 +1447,10 @@ export function createPackDownloader(opts) {
   const events = o.events !== undefined ? o.events : (typeof window !== 'undefined' ? window : null);
   const listeners = new Set();
   const st = { state: 'idle', packs: 0, packsHave: 0, bytes: 0, bytesHave: 0, fetched: 0, fetchedBytes: 0, fromGame: 0,
-               failures: 0, refused403: 0, pauses: 0, gaveUp: 0, calledOff: 0, active: 0, startedAt: null, ms: null, need: null, free: null, lastError: null };
+               failures: 0, refused403: 0, pauses: 0, gaveUp: 0, calledOff: 0, active: 0, startedAt: null, ms: null, need: null, free: null, lastError: null,
+               prioritized: 0, priorityCalls: 0 };
   let jobs = [];                            // { name, base, size, lane, mods: [rec], tries, notBefore, active }
+  let priorityNames = [];                   // Release 32: current floor's prioritized pack names
   let recs = new Map();                     // mod id -> { id, name, total, have, packs, packsHave }
   let where = new Map();                    // pack name -> { mod, i, lane }: its place in its mod's index
   const done = new Set(), forgotten = new Set();
@@ -1154,6 +1518,7 @@ export function createPackDownloader(opts) {
       }
     }
     jobs = [...byName.values()].map((j, i) => [j, i]).sort((a, b) => ((order[a[0].lane] ?? 1) - (order[b[0].lane] ?? 1)) || a[1] - b[1]).map(([j]) => j);
+    if (priorityNames.length) applyPriority(priorityNames);
     st.packs = 0; st.packsHave = 0; st.bytes = 0; st.bytesHave = 0;
     for (const r of recs.values()) { st.packs += r.packs; st.packsHave += r.packsHave; st.bytes += r.total; st.bytesHave += r.have; }
   }
@@ -1266,12 +1631,38 @@ export function createPackDownloader(opts) {
     done.clear();                           // its packs leave the cache: the next plan asks the cache again
     changed();
   }
+  function applyPriority(names) {
+    if (!names || !names.length || !jobs.length) return 0;
+    const rank = new Map();
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i];
+      if (n && !rank.has(n)) rank.set(n, i);
+    }
+    if (!rank.size) return 0;
+    const front = [], rest = [];
+    for (const j of jobs) {
+      if (!j.active && rank.has(j.name)) front.push(j);
+      else rest.push(j);
+    }
+    if (!front.length) return 0;
+    front.sort((a, b) => rank.get(a.name) - rank.get(b.name));
+    jobs = front.concat(rest);
+    return front.length;
+  }
+  function prioritize(packNames) {
+    const list = Array.isArray(packNames) ? packNames.filter(Boolean) : [];
+    priorityNames = list;
+    st.priorityCalls += 1;
+    const moved = applyPriority(list);
+    if (moved) { st.prioritized += moved; changed(); wake(); }
+    return moved;
+  }
   function progress(id) {
     const r = recs.get(id);
     return r ? { have: r.have, total: r.total, packs: r.packs, packsHave: r.packsHave, state: r.have >= r.total ? 'complete' : st.state } : null;
   }
   return {
-    start, forget, progress,
+    start, forget, progress, prioritize,
     stop: () => { stopped = true; wake(); },
     // how many at a time from now on (0: `concurrency`); the boot asks for one while it loads
     pace: (n) => { limit = n > 0 ? n : concurrency; wake(); },

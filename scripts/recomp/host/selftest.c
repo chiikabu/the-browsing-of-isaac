@@ -983,6 +983,291 @@ static void test_lazy_detach(void) {
     isaac_snd_lazy_set_filler(NULL);
     isaac_snd_lazy_set_mode(0);
 }
+
+/* Release 32: passive KAGE archive index + floor preloader + idle GL drip tests. */
+static char     g_r32_last_json[8192];
+static uint32_t g_r32_hint_count;
+static double   g_r32_devmem_gb = 16.0;
+static void r32_hint_cb(const char *json) {
+    ++g_r32_hint_count;
+    snprintf(g_r32_last_json, sizeof g_r32_last_json, "%s", json ? json : "");
+}
+static double r32_devmem_cb(void) { return g_r32_devmem_gb; }
+static void r32_kage_hash(const char *full_path, uint32_t *h1_out, uint32_t *h2_out) {
+    uint32_t h1 = 0x1505u, h2 = 0x5bb2220eu;
+    for (const char *p = full_path; *p; ++p) {
+        uint8_t c = (uint8_t)*p;
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        if (c == '\\') c = '/';
+        h1 = h1 * 33u + c;
+        h2 = (h2 ^ c) * 0x01000193u;
+    }
+    *h1_out = h1; *h2_out = h2;
+}
+static void r32_put32(uint8_t *b, uint32_t off, uint32_t v) {
+    b[off + 0] = (uint8_t)(v & 0xffu);
+    b[off + 1] = (uint8_t)((v >> 8) & 0xffu);
+    b[off + 2] = (uint8_t)((v >> 16) & 0xffu);
+    b[off + 3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void r32_put_slice(uint8_t *dst, uint32_t win_off, uint32_t win_len,
+                          uint32_t at, const uint8_t *src, uint32_t n) {
+    uint64_t lo = (uint64_t)win_off > (uint64_t)at ? (uint64_t)win_off : (uint64_t)at;
+    uint64_t hi = (uint64_t)win_off + win_len < (uint64_t)at + n ? (uint64_t)win_off + win_len : (uint64_t)at + n;
+    if (lo < hi) memcpy(dst + (lo - win_off), src + (lo - at), (size_t)(hi - lo));
+}
+static int r32_arch_preader(const char *src, uint8_t *dst, uint32_t off, uint32_t len) {
+    memset(dst, 0, len);
+    if (strcmp(src, "resources/packed/r32_afterbirth.a") == 0) {
+        /* 2 MiB + 4096 B archive with 2-record table split across the 1 MiB boundary */
+        uint8_t hdr[14], tbl[40];
+        uint32_t toff = (1u << 20) - 20u;
+        memcpy(hdr, "ARCH000", 7); hdr[7] = 2u; r32_put32(hdr, 8u, toff); hdr[12] = 2u; hdr[13] = 0u;
+        uint32_t h1 = 0, h2 = 0;
+        r32_kage_hash("resources/gfx/backdrop/01_basement.png", &h1, &h2);
+        r32_put32(tbl, 0u, h1); r32_put32(tbl, 4u, h2); r32_put32(tbl, 8u, 0x1000u); r32_put32(tbl, 12u, 1234u); r32_put32(tbl, 16u, 0u);
+        r32_kage_hash("resources/music/diptera sonata(basement).ogg", &h1, &h2);
+        r32_put32(tbl, 20u, h1); r32_put32(tbl, 24u, h2); r32_put32(tbl, 28u, 0x100200u); r32_put32(tbl, 32u, 1500000u); r32_put32(tbl, 36u, 0u);
+        r32_put_slice(dst, off, len, 0u, hdr, sizeof hdr);
+        r32_put_slice(dst, off, len, toff, tbl, sizeof tbl);
+        return (int)len;
+    }
+    if (strcmp(src, "resources/packed/r32_afterbirthp.a") == 0) {
+        /* 2 MiB + 4096 B archive: table in window 1, downpour.ogg in un-resident window 2 */
+        uint8_t hdr[14], tbl[40];
+        uint32_t toff = (1u << 20) + 128u;
+        memcpy(hdr, "ARCH000", 7); hdr[7] = 2u; r32_put32(hdr, 8u, toff); hdr[12] = 2u; hdr[13] = 0u;
+        uint32_t h1 = 0, h2 = 0;
+        r32_kage_hash("resources/gfx/backdrop/01_basement.png", &h1, &h2);
+        r32_put32(tbl, 0u, h1); r32_put32(tbl, 4u, h2); r32_put32(tbl, 8u, 0x2000u); r32_put32(tbl, 12u, 5678u); r32_put32(tbl, 16u, 0u);
+        r32_kage_hash("resources/music/repentance/downpour.ogg", &h1, &h2);
+        r32_put32(tbl, 20u, h1); r32_put32(tbl, 24u, h2); r32_put32(tbl, 28u, (2u << 20) + 64u); r32_put32(tbl, 32u, 1024u); r32_put32(tbl, 36u, 0u);
+        r32_put_slice(dst, off, len, 0u, hdr, sizeof hdr);
+        r32_put_slice(dst, off, len, toff, tbl, sizeof tbl);
+        return (int)len;
+    }
+    return -1;
+}
+static void r32_read_win_at(const char *path, uint32_t off1, uint32_t off2) {
+    uint32_t scratch = isaac_guest_alloc(512u);
+    uint32_t pbuf = scratch, mbuf = scratch + 256u, rbuf = scratch + 320u;
+    memcpy(isaac_g(pbuf), path, strlen(path) + 1u);
+    memcpy(isaac_g(mbuf), "rb", 3u);
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+    isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, pbuf); isaac_w32(cpu.ESP + 8u, mbuf);
+    imp_api_ms_win_crt_stdio__fopen(&cpu);
+    uint32_t fh = cpu.EAX;
+    if (fh) {
+        uint32_t offs[2] = { off1, off2 };
+        for (unsigned i = 0; i < 2u; ++i) {
+            memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, fh);
+            isaac_w32(cpu.ESP + 8u, offs[i]); isaac_w32(cpu.ESP + 12u, 0u);
+            imp_api_ms_win_crt_stdio__fseek(&cpu);
+            memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, rbuf);
+            isaac_w32(cpu.ESP + 8u, 1u); isaac_w32(cpu.ESP + 12u, 16u); isaac_w32(cpu.ESP + 16u, fh);
+            imp_api_ms_win_crt_stdio__fread(&cpu);
+        }
+        memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+        isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, fh);
+        imp_api_ms_win_crt_stdio__fclose(&cpu);
+    }
+    isaac_guest_free(scratch);
+}
+static void test_r32_preload(void) {
+    extern void isaac_fs_set_lazy_preader(int (*fn)(const char *, uint8_t *, uint32_t, uint32_t));
+    extern void isaac_fs_set_window_min(uint32_t bytes);
+    extern void isaac_preload_set_hint_cb(void (*cb)(const char *json));
+    extern void isaac_gl_lazy_set_drip_hooks(int (*exec_fn)(uint32_t, double *), double (*devmem_fn)(void));
+    extern void isaac_gl_lazy_set_settled(void);
+    extern void isaac_gl_lazy_drip_reset(void);
+
+    /* 1. Passive KAGE archive index (split-window out-of-order + DLC priority) */
+    const uint32_t ab_sz  = (2u << 20) + 4096u;
+    const uint32_t abp_sz = (2u << 20) + 4096u;
+    isaac_fs_set_lazy_preader(r32_arch_preader);
+    isaac_fs_set_window_min(1u);
+    check(isaac_fs_seed_lazy("resources/packed/r32_afterbirth.a", ab_sz) == 1
+          && isaac_fs_seed_lazy("resources/packed/r32_afterbirthp.a", abp_sz) == 1,
+          "r32 arch: seeded two synthetic windowed KAGE archives");
+    /* Read window 1 BEFORE window 0 on afterbirth.a to verify split-table assembly */
+    r32_read_win_at("resources/packed/r32_afterbirth.a", (1u << 20), 0u);
+    const char *src = NULL; uint32_t off = 0u, sz = 0u;
+    check(isaac_fs_archive_lookup("GFX\\Backdrop\\01_Basement.PNG", &src, &off, &sz) == 1
+          && strcmp(src, "resources/packed/r32_afterbirth.a") == 0
+          && off == 0x1000u && sz == 1234u,
+          "r32 arch: split-window table indexed out-of-order with case/slash folding");
+    /* Now mount afterbirthp.a (higher DLC priority) and confirm override */
+    r32_read_win_at("resources/packed/r32_afterbirthp.a", 0u, (1u << 20) + 128u);
+    check(isaac_fs_archive_lookup("resources/gfx/backdrop/01_basement.png", &src, &off, &sz) == 1
+          && strcmp(src, "resources/packed/r32_afterbirthp.a") == 0
+          && off == 0x2000u && sz == 5678u
+          && isaac_fs_archive_file_size(src) == abp_sz,
+          "r32 arch: afterbirthp.a overrides afterbirth.a and reports exact archive size");
+    check(isaac_fs_archive_lookup("music/does_not_exist.ogg", &src, &off, &sz) == 0,
+          "r32 arch: missing path returns 0");
+
+    /* 2. Floor preloader tick (Game/Level/RoomDescriptor/Spawn walk + idle_ok guard) */
+    uint32_t saved_game = isaac_r32(0x00c71678u);
+    isaac_preload_reset();
+    isaac_gl_lazy_drip_reset();
+    g_r32_hint_count = 0u; g_r32_last_json[0] = '\0';
+    isaac_preload_set_hint_cb(r32_hint_cb);
+
+    isaac_w32(0x00c71678u, 0u);
+    check(isaac_preload_tick() == 0 && g_r32_hint_count == 0u,
+          "r32 preload: Game==0 is a safe no-op");
+
+    uint32_t game  = isaac_guest_alloc(0x26500u);
+    uint32_t room  = isaac_guest_alloc(0x01d20u);
+    uint32_t cfgs  = isaac_guest_alloc(0x400u);
+    memset(isaac_g(game), 0, 0x26500u);
+    memset(isaac_g(room), 0, 0x01d20u);
+    memset(isaac_g(cfgs), 0, 0x400u);
+
+    uint32_t cfg0 = cfgs, cfg1 = cfgs + 0x80u, cfg2 = cfgs + 0x100u, cfg2_ov = cfgs + 0x180u;
+    uint32_t sp0  = cfgs + 0x200u, ent0 = cfgs + 0x280u;
+    /* Room 0: start room (Type=1) */
+    isaac_w32(cfg0 + 0x8u, 1u);
+    /* Room 1: Boss room (Type=5, Subtype=20 Monstro) with 1 spawn: Monstro (20,0) + Pickup (5,10) */
+    isaac_w32(cfg1 + 0x8u, 5u);
+    isaac_w32(cfg1 + 0x10u, 20u);
+    isaac_w32(cfg1 + 0x40u, sp0);
+    isaac_w16(cfg1 + 0x44u, 1u);
+    isaac_w32(sp0 + 0x4u, ent0);
+    *(uint8_t *)isaac_g(sp0 + 0x8u) = 2u;
+    isaac_w32(ent0 + 0x0u, 20u); isaac_w16(ent0 + 0x4u, 0u);     /* enemy: kept */
+    isaac_w32(ent0 + 0xcu, 5u);  isaac_w16(ent0 + 0x10u, 10u);   /* pickup (<10): filtered */
+    /* Room 2: Data=Normal(1), OverrideData=Shop(2) */
+    isaac_w32(cfg2 + 0x8u, 1u);
+    isaac_w32(cfg2_ov + 0x8u, 2u);
+
+    isaac_w32(game + 0x0u, 1u);             /* Stage 1 (Basement I) */
+    isaac_w32(game + 0x4u, 0u);             /* StageType 0 */
+    isaac_w32(game + 0x14u + 0u * 0xb8u + 0x10u, cfg0);
+    isaac_w32(game + 0x14u + 1u * 0xb8u + 0x10u, cfg1);
+    isaac_w32(game + 0x14u + 2u * 0xb8u + 0x10u, cfg2);
+    isaac_w32(game + 0x14u + 2u * 0xb8u + 0x14u, cfg2_ov);
+    isaac_w32(game + 0x182ccu, 3u);         /* m_RoomCount = 3 */
+    isaac_w32(game + 0x18300u, room);       /* m_Room */
+    isaac_w32(game + 0x1b83cu, 0u);         /* RoomTransition idle */
+    isaac_w32(game + 0x1bb88u, 0x12345678u);/* StartSeed */
+    isaac_w32(room + 0x1264u, 10u);         /* EntityList.count = 10 */
+    isaac_w32(room + 0x1d18u, 1u);          /* Backdrop = 1 (Basement) */
+    isaac_w32(0x00c71678u, game);
+
+    int idle1 = isaac_preload_tick();
+    check(isaac_fs_window_resident("resources/packed/r32_afterbirthp.a", 0u) == 1
+          && isaac_fs_window_resident("resources/packed/r32_afterbirth.a", 2097152u) == 0,
+          "r32 arch: window residency accurately distinguishes resident vs un-resident windows");
+    check(g_r32_hint_count == 1u && idle1 == 0
+          && strstr(g_r32_last_json, "\"gen\":1") != NULL
+          && strstr(g_r32_last_json, "\"stageKey\":\"1:0:basement\"") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":true") != NULL
+          && strstr(g_r32_last_json, "\"bossIds\":[20]") != NULL
+          && strstr(g_r32_last_json, "\"entities\":[[20,0]]") != NULL
+          && strstr(g_r32_last_json, "\"shop\"") != NULL
+          && strstr(g_r32_last_json, "\"boss_20\"") != NULL
+          && strstr(g_r32_last_json, "\"020.000\"") != NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirthp.a\",0,1048576]") == NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirth.a\",1048576,1048576]") == NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirth.a\",2097152,4096]") != NULL,
+          "r32 preload: floor 1 skips resident windows and emits un-resident continuation + boss/spawn/modHints");
+
+    /* Frame 2: steady-state does not re-emit; still within 2-frame settle guard */
+    check(isaac_preload_tick() == 0 && g_r32_hint_count == 1u,
+          "r32 preload: steady frame 2 does not re-emit and keeps idle_ok=0");
+    /* Frame 3: mid-transition blocks idle drip */
+    isaac_w32(game + 0x1b83cu, 2u);
+    check(isaac_preload_tick() == 0, "r32 preload: RoomTransition active -> idle_ok=0");
+    /* Frame 4: heavy combat (> 48 entities) blocks idle drip */
+    isaac_w32(game + 0x1b83cu, 0u);
+    isaac_w32(room + 0x1264u, 60u);
+    check(isaac_preload_tick() == 0, "r32 preload: heavy combat (60 entities) -> idle_ok=0");
+    /* Frame 5: calm room allows idle drip */
+    isaac_w32(room + 0x1264u, 12u);
+    check(isaac_preload_tick() == 1, "r32 preload: calm settled room -> idle_ok=1");
+
+    /* Stage 2 Downpour (same seed -> isNewRun:false, hits un-resident afterbirthp.a downpour.ogg) */
+    isaac_w32(game + 0x0u, 2u);
+    isaac_w32(game + 0x4u, 4u);
+    int idle_f2 = isaac_preload_tick();
+    check(g_r32_hint_count == 2u && idle_f2 == 0
+          && strstr(g_r32_last_json, "\"gen\":2") != NULL
+          && strstr(g_r32_last_json, "\"stageKey\":\"2:4:downpour\"") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":false") != NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirthp.a\",2097152,4096]") != NULL,
+          "r32 preload: stage 2 Downpour increments gen, sets isNewRun=false & resets settle guard");
+
+    /* New seed + wild guest pointers in RoomDescriptor[1] must never trap */
+    isaac_w32(game + 0x0u, 1u);
+    isaac_w32(game + 0x4u, 0u);
+    isaac_w32(game + 0x1bb88u, 0xdeadbeefu);
+    isaac_w32(game + 0x14u + 1u * 0xb8u + 0x10u, 0xdead0000u);
+    isaac_preload_tick();
+    check(g_r32_hint_count == 3u
+          && strstr(g_r32_last_json, "\"gen\":3") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":true") != NULL,
+          "r32 preload: new seed sets isNewRun=true and ignores wild guest RoomDescriptor pointers");
+
+    /* 3. Idle GL texture drip integration (low-RAM skip, busy skip, floor-first priority) */
+    {
+        uint32_t w = 128u, h = 128u; /* 64 KiB RGBA (>= LAZY_MIN) */
+        uint8_t *rgba_color = (uint8_t *)malloc(w * h * 4u);
+        uint8_t *rgba_gray  = (uint8_t *)malloc(w * h * 4u);
+        if (rgba_color && rgba_gray) {
+            for (uint32_t i = 0; i < w * h; ++i) {
+                rgba_color[i * 4 + 0] = 200u; rgba_color[i * 4 + 1] = 40u;
+                rgba_color[i * 4 + 2] = 20u;  rgba_color[i * 4 + 3] = 255u;
+                rgba_gray[i * 4 + 0] = 255u;  rgba_gray[i * 4 + 1] = 255u;
+                rgba_gray[i * 4 + 2] = 255u;  rgba_gray[i * 4 + 3] = 255u;
+            }
+            isaac_gl_lazy_set_settled();
+            int d1 = isaac_lazy_tex_defer(9101u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, rgba_color);
+            int d2 = isaac_lazy_tex_defer(9102u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, rgba_gray);
+            isaac_lazy_drip_stats st;
+            g_r32_devmem_gb = 4.0;
+            isaac_gl_lazy_set_drip_hooks(NULL, r32_devmem_cb);
+            int r_low = isaac_gl_lazy_drip(5.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(d1 == 1 && d2 == 1 && r_low == 0 && st.drip_skipped_lowram == 1u && st.drip_count == 0u,
+                  "r32 gl drip: deviceMemory < 8 GB skips drip and counts drip_skipped_lowram");
+            g_r32_devmem_gb = 16.0;
+            isaac_gl_lazy_set_drip_hooks(NULL, r32_devmem_cb);
+            int r_busy = isaac_gl_lazy_drip(0.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(r_busy == 0 && st.drip_skipped_busy == 1u && st.drip_count == 0u,
+                  "r32 gl drip: zero frame budget skips drip and counts drip_skipped_busy");
+            int r_ok = isaac_gl_lazy_drip(5.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(r_ok == 1 && st.drip_count == 1u && !isaac_lazy_tex_pending(9101u),
+                  "r32 gl drip: idle desktop frame drips current-floor color texture");
+            isaac_lazy_tex_drop(9101u);
+            isaac_lazy_tex_drop(9102u);
+        }
+        free(rgba_color);
+        free(rgba_gray);
+    }
+
+    /* Clean up test fixtures */
+    isaac_w32(0x00c71678u, saved_game);
+    isaac_guest_free(cfgs);
+    isaac_guest_free(room);
+    isaac_guest_free(game);
+    isaac_preload_set_hint_cb(NULL);
+    isaac_preload_reset();
+    isaac_gl_lazy_drip_reset();
+    isaac_gl_lazy_set_drip_hooks(NULL, NULL);
+    /* Drop synthetic windowed archive entries via empty seed replacement */
+    isaac_fs_seed("resources/packed/r32_afterbirth.a", NULL, 0u);
+    isaac_fs_seed("resources/packed/r32_afterbirthp.a", NULL, 0u);
+    isaac_fs_set_lazy_preader(NULL);
+    isaac_fs_set_window_min(0u);
+}
+
 static void test_thread_naps(void) {
     check(!isaac_threads_napping(0.0, 100.0), "thread naps: a job that never slept runs every frame");
     check(isaac_threads_napping(150.0, 100.0), "thread naps: a job whose Sleep ends at 150 sits out the frame at 100");
@@ -7549,6 +7834,8 @@ int main(int argc, char **argv) {
             isaac_guest_free(stk);
         }
     }
+
+    test_r32_preload();
 
     isaac_module_report();
 

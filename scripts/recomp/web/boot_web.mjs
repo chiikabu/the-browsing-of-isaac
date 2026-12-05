@@ -9,7 +9,8 @@
 // read back from the WebGL framebuffer), isaacDone ({mainRc, bootRc, ...}).
 import Module from './boot.mjs';
 import { openModDb, seedMods, putModState, setModEnabled, underMods, isImportMark, disableTarget,
-         listMods, isPacked, createPackStore, createPackedMods, packedBudget, packedIndex, createPackDownloader, createModScan } from './mods.mjs';
+         listMods, isPacked, createPackStore, createPackedMods, packedBudget, packedIndex, createPackDownloader, createModScan,
+         stagePrefetchBudget, createStageTrails, matchFloorPacks } from './mods.mjs';
 import { createPads, createPadGate, rumble } from './gamepad.mjs';
 
 const logEl = document.getElementById('log');
@@ -341,6 +342,48 @@ let trailShipped = false;                                 // the trail came with
 const READER_WORKER = `
 const cache = new Map(), inflight = new Map(), done = new Set();
 let jobs = [], ji = 0, budget = 0, held = 0, inflightBytes = 0, parallel = 4, prefetched = 0, ahead = 0;
+// Release 32: per-floor opportunistic prefetch state. stageKeys tracks cached
+// windows owned by the current floor (evicted first when a new floor arrives),
+// stageCtls holds AbortControllers for abortable in-flight stage fetches, and
+// recentByFile mirrors host_shims_fs.c's 32-slot per-file LRU so revisited
+// floors still prefetch windows that C evicted while skipping hot ones.
+const stageKeys = new Set(), stageCtls = new Map(), recentByFile = new Map();
+let stageJobs = [], sji = 0, stageBudget = 0, stageHeld = 0, stageInflightBytes = 0, stageParallel = 2, stageGen = 0;
+let stagePrefetched = 0, stageHits = 0, stageEvicted = 0, stageAborted = 0, stageSeen = false, urgentActive = 0;
+function markRecent(k) {
+  const sep = k.indexOf('@');
+  const src = sep >= 0 ? k.slice(0, sep) : k;
+  let ring = recentByFile.get(src);
+  if (!ring) { ring = []; recentByFile.set(src, ring); }
+  const idx = ring.indexOf(k);
+  if (idx >= 0) ring.splice(idx, 1);
+  ring.push(k);
+  if (ring.length > 32) ring.shift();
+}
+function isRecent(k) {
+  const sep = k.indexOf('@');
+  const src = sep >= 0 ? k.slice(0, sep) : k;
+  const ring = recentByFile.get(src);
+  return !!(ring && ring.indexOf(k) >= 0);
+}
+function emitStageStat() {
+  if (!stageSeen) return;
+  postMessage({ stageStat: { prefetched: stagePrefetched, hits: stageHits, evicted: stageEvicted,
+    aborted: stageAborted, heldBytes: stageHeld, cached: stageKeys.size,
+    queued: Math.max(0, stageJobs.length - sji), budget: stageBudget, gen: stageGen } });
+}
+function abortStageForUrgent() {
+  let changed = false;
+  for (const [k, entry] of Array.from(stageCtls.entries())) {
+    if ((inflight.get(k) | 0) > 0) continue;
+    stageCtls.delete(k);
+    stageAborted += 1;
+    changed = true;
+    if (entry.gen === stageGen && entry.job) stageJobs.splice(sji, 0, entry.job);
+    try { entry.ctl.abort(); } catch (e2) { /* gone */ }
+  }
+  if (changed) emitStageStat();
+}
 // round 96d: the cap is on downloads; a window waiting only for its decode (a
 // Vorbis window's is asynchronous and slow to answer) holds no slot
 let fetching = 0;
@@ -485,11 +528,16 @@ function addHelpers(n) {
     helpers.push(h);
   }
 }
-function start(key, url, len, why, want) {
+function start(key, url, len, why, want, stageJob) {
+  const isStage = why === 'stage', gen = stageGen;
+  const ctl = isStage && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (ctl) stageCtls.set(key, { ctl, gen, job: stageJob || null });
   inflight.set(key, want | 0); held += len; inflightBytes += len;
+  if (isStage) { stageHeld += len; stageInflightBytes += len; }
   fetching += 1;
   let fetched = false;
   const landed = () => { if (!fetched) { fetched = true; fetching -= 1; pump(); } };
+  const isAborted = () => !!(ctl && ctl.signal.aborted);
   // round 70: a portable build points several windows at one large chunk and puts
   // the byte range in the fragment, which no server ever sees. A host that ignores
   // Range sends the whole chunk, so the body is cut to size here.
@@ -531,6 +579,7 @@ function start(key, url, len, why, want) {
     url = url.slice(0, h);
     init = { headers: { Range: 'bytes=' + want0 + '-' + want1 } };
   }
+  const fetchInit = ctl ? (init ? Object.assign({}, init, { signal: ctl.signal }) : { signal: ctl.signal }) : init;
   // Round 83: one fetch that fails must not end the run. A read that comes back
   // empty returns -1 to the engine, which traps -- and the window that did this
   // was answered correctly the moment it was asked again, so it was a blip: a
@@ -540,9 +589,11 @@ function start(key, url, len, why, want) {
   const tries = async () => {
     let last = null;
     for (let a = 0; a < 3; a++) {
+      if (isAborted()) throw new Error('aborted');
       if (a) await new Promise((res) => setTimeout(res, 120 * a * a));
+      if (isAborted()) throw new Error('aborted');
       try {
-        const r = await fetch(url, init);
+        const r = await fetch(url, fetchInit);
         if (r.ok) {
           // the host's own answer says which file it thinks it is serving. The
           // total is read by hand: a regex would need backslashes, and see above.
@@ -569,11 +620,14 @@ function start(key, url, len, why, want) {
         }
         last = 'HTTP ' + r.status;
         if (r.body) await r.body.cancel().catch(() => {});
-      } catch (e) { last = (e && e.message) || 'fetch failed'; }
+      } catch (e) {
+        if (isAborted()) throw e;
+        last = (e && e.message) || 'fetch failed';
+      }
     }
-    if (want0 < 0) throw new Error(last || 'fetch failed');
+    if (isAborted() || want0 < 0) throw new Error(last || 'fetch failed');
     // no range this time: the whole chunk, cut here
-    const r = await fetch(url);
+    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
     if (!r.ok) {
       if (r.body) await r.body.cancel().catch(() => {});
       throw new Error('whole chunk: HTTP ' + r.status);
@@ -602,19 +656,43 @@ function start(key, url, len, why, want) {
     // chunk's own start, then cut out the window
     else if (buf && want0 >= 0 && buf.byteLength > want1 - want0 + 1) buf = unscramble(buf, at >= 0 ? at - want0 : -1).slice(want0, want1 + 1);
     else if (buf && at >= 0) buf = unscramble(buf, at);
+    stageCtls.delete(key);
     const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (w) { done.add(key); postMessage({ want: w, buf, hit: why !== 'want', pf: prefetched, ah: ahead }, buf ? [buf] : []); }
-    else if (buf && !done.has(key)) { cache.set(key, buf); held += buf.byteLength; if (why === 'trail') prefetched += 1; else ahead += 1; }
+    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
+    if (w) {
+      urgentActive = Math.max(0, urgentActive - 1);
+      done.add(key); markRecent(key);
+      if (isStage) stageHits += 1;
+      postMessage({ want: w, buf, hit: why !== 'want', stageHit: isStage, pf: prefetched, ah: ahead }, buf ? [buf] : []);
+      if (isStage) emitStageStat();
+    } else if (isStage) {
+      if (buf && gen === stageGen && !isRecent(key) && !cache.has(key) && stageHeld + buf.byteLength <= stageBudget) {
+        cache.set(key, buf); stageKeys.add(key); held += buf.byteLength; stageHeld += buf.byteLength; stagePrefetched += 1;
+      }
+      emitStageStat();
+    } else if (buf && !done.has(key)) { cache.set(key, buf); held += buf.byteLength; if (why === 'trail') prefetched += 1; else ahead += 1; }
   }).catch(() => {
     landed();
+    stageCtls.delete(key);
     const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (w) postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
+    if (w) {
+      urgentActive = Math.max(0, urgentActive - 1);
+      postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+    }
   }).finally(pump);
 }
 function pump() {
   while (fetching < parallel && ji < jobs.length && held < budget) {
     const [key, url, len] = jobs[ji++];
     if (!cache.has(key) && !inflight.has(key) && !done.has(key)) start(key, url, len, 'trail', 0);
+  }
+  // Stage-prefetch yields completely whenever an urgent engine read is active
+  if (urgentActive > 0) return;
+  while (fetching < stageParallel && sji < stageJobs.length && stageHeld + stageJobs[sji][2] <= stageBudget) {
+    const job = stageJobs[sji++];
+    const [key, url, len] = job;
+    if (!cache.has(key) && !inflight.has(key) && !isRecent(key)) start(key, url, len, 'stage', 0, job);
   }
 }
 onmessage = (e) => {
@@ -633,12 +711,56 @@ onmessage = (e) => {
   }
   if (d.helpers) { addHelpers(d.helpers); return; }
   if (d.jobs) { jobs = d.jobs; budget = d.budget; parallel = d.parallel; pump(); return; }
+  if (d.stagePrefetch) {
+    stageSeen = true;
+    stageGen += 1;
+    const sp = d.stagePrefetch;
+    const nextJobs = Array.isArray(sp.jobs) ? sp.jobs : [];
+    const keep = new Set();
+    for (let i = 0; i < nextJobs.length; i++) keep.add(nextJobs[i][0]);
+    for (const k of Array.from(stageKeys)) {
+      if (keep.has(k)) continue;
+      const b = cache.get(k);
+      if (b) { cache.delete(k); held = Math.max(0, held - b.byteLength); stageHeld = Math.max(0, stageHeld - b.byteLength); stageEvicted += 1; }
+      stageKeys.delete(k);
+    }
+    for (const [k, entry] of Array.from(stageCtls.entries())) {
+      if (keep.has(k) || (inflight.get(k) | 0) > 0) continue;
+      stageCtls.delete(k);
+      stageAborted += 1;
+      try { entry.ctl.abort(); } catch (e2) { /* gone */ }
+    }
+    stageJobs = nextJobs;
+    sji = 0;
+    stageBudget = Math.max(0, sp.budget | 0);
+    // Cap speculative stage-prefetch concurrency to 1 background fetch at a time
+    // so urgent reads always have uncontested network bandwidth.
+    stageParallel = 1;
+    emitStageStat();
+    pump();
+    return;
+  }
+  if (d.clear) { stageKeys.clear(); stageHeld = stageInflightBytes; }
   if (d.clear) { cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0; retiring = true; retireIdle(); return; }
   if (!d.want) return;
   const buf = cache.get(d.key);
-  if (buf) { cache.delete(d.key); held -= buf.byteLength; done.add(d.key); postMessage({ want: d.want, buf, hit: true, pf: prefetched, ah: ahead }, [buf]); }
-  else if (inflight.has(d.key)) inflight.set(d.key, d.want);
-  else start(d.key, d.url, d.len, 'want', d.want);
+  if (buf) {
+    cache.delete(d.key); held = Math.max(0, held - buf.byteLength);
+    const wasStage = stageKeys.delete(d.key);
+    if (wasStage) { stageHeld = Math.max(0, stageHeld - buf.byteLength); stageHits += 1; }
+    done.add(d.key); markRecent(d.key);
+    postMessage({ want: d.want, buf, hit: true, stageHit: wasStage, pf: prefetched, ah: ahead }, [buf]);
+    if (wasStage) emitStageStat();
+  } else if (inflight.has(d.key)) {
+    stageCtls.delete(d.key);
+    urgentActive += 1;
+    inflight.set(d.key, d.want);
+    abortStageForUrgent();
+  } else {
+    urgentActive += 1;
+    abortStageForUrgent();
+    start(d.key, d.url, d.len, 'want', d.want);
+  }
   for (const [k, u, l] of d.ahead || []) if (fetching < parallel && held < budget && !cache.has(k) && !inflight.has(k) && !done.has(k)) start(k, u, l, 'ahead', 0);
   pump();
 };
@@ -711,12 +833,13 @@ function startReader() {
   w.onmessage = (e) => {
     const d = e.data;
     if (d.download && hooks.onDownload) hooks.onDownload(d.download.url, d.download.from, d.download.to);
+    if (d.stageStat) { Object.assign(workerStageStat, d.stageStat); return; }
     if (!d.want) return;
     const p = pendingReads.get(d.want);
     if (!p) return;
     pendingReads.delete(d.want);
     prefetched = d.pf; aheadFetched = d.ah;
-    if (d.hit) prefetchHits += 1; else { prefetchMisses += 1; readerWaits += 1; readerWaitMs += performance.now() - p.t0; }
+    if (d.hit) prefetchHits += 1; else { prefetchMisses += 1; readerWaits += 1; readerWaitMs += performance.now() - p.t0; if (floorHints > 0) workerStageMisses += 1; }
     p.resolve(d.buf ? finishRead(p.src, p.off, p.dst, new Uint8Array(d.buf)) : failRead(p.src, p.off, p.len, 'the reader had no bytes'));
   };
   w.onerror = (e) => {
@@ -804,8 +927,109 @@ function armRunTrail() {
 }
 let runPrefetched = 0;
 window.isaacRunTrail = () => ({ recording: runRecording, recorded: runRecorded, read: runTrail.length, armed: runArmed, prefetched: runPrefetched, stored: storedRunTrail().length });
+// ---- Release 32: opportunistic per-floor seed/stage preloader ------------------------
+// Fired synchronously by host_preload.c (Module.isaacFloorHint) whenever a new
+// run or floor finishes populating its RoomDescriptor list. Never suspends JSPI,
+// never blocks Level::Init, evicts prior-floor prefetched buffers first, and
+// strictly respects navigator.deviceMemory budgets (Chromebook memcap=660 safe).
+const stageTrails = createStageTrails();
+const preloadDisabled = params.get('preload') === '0' || params.get('ISAAC_PRELOAD') === '0';
+let floorHints = 0, lastFloorGen = 0, lastFloorKey = '', lastHint = null, floorHintTimer = null;
+let workerStageSent = 0, workerStageMisses = 0, modPrioritizedTotal = 0;
+const workerStageStat = { prefetched: 0, hits: 0, evicted: 0, aborted: 0, heldBytes: 0, cached: 0, queued: 0, budget: 0, gen: 0 };
+cfg.isaacFloorHint = (hint) => {
+  try {
+    if (preloadDisabled || !hint || typeof hint !== 'object') return;
+    const gen = hint.gen | 0;
+    const stageKey = hint.stageKey ? String(hint.stageKey) : `${hint.stage | 0}:${hint.stageType | 0}`;
+    if (gen > 0 && gen === lastFloorGen && stageKey === lastFloorKey) return;
+    floorHints += 1;
+    lastFloorGen = gen;
+    lastFloorKey = stageKey;
+    const snap = {
+      v: hint.v || 1, gen, seed: hint.seed >>> 0, stage: hint.stage | 0, stageType: hint.stageType | 0,
+      stageKey, isNewRun: !!hint.isNewRun, roomCount: hint.roomCount | 0,
+      windows: Array.isArray(hint.windows) ? hint.windows.slice() : [],
+      modHints: Array.isArray(hint.modHints) ? hint.modHints.slice() : [],
+      entities: Array.isArray(hint.entities) ? hint.entities.slice() : [],
+    };
+    lastHint = {
+      v: snap.v, gen, seed: snap.seed, stage: snap.stage, stageType: snap.stageType,
+      stageKey, isNewRun: snap.isNewRun, roomCount: snap.roomCount,
+      windows: snap.windows.length, modHints: snap.modHints.length,
+    };
+    // Keep synchronous work inside isaac_web_present() near zero: switch the
+    // active stageKey and snapshot the pre-floor window plan before this floor's
+    // own reads record, then defer localStorage flush, Worker prefetch, and O(1)
+    // mod matching/warming off the floor-transition frame via setTimeout(..., 200).
+    stageTrails.enter(stageKey, { deferFlush: true });
+    const pb = stagePrefetchBudget();
+    const winPlan = stageTrails.mergePlan(stageKey, snap.windows, pb.maxWindows, pb.firstVisitMax);
+    if (floorHintTimer !== null) { clearTimeout(floorHintTimer); floorHintTimer = null; }
+    floorHintTimer = setTimeout(() => {
+      floorHintTimer = null;
+      if (gen > 0 && gen !== lastFloorGen) return;
+      try {
+        stageTrails.flush();
+        const jobs = [];
+        let bytes = 0;
+        for (const [src, off, len] of winPlan) {
+          if (bytes + len > pb.budgetBytes) continue;
+          const url = windowUrl(src, off, len);
+          if (!url) continue;
+          jobs.push([`${src}@${off}@${len}`, url, len]);
+          bytes += len;
+        }
+        if (reader) {
+          workerStageSent += jobs.length;
+          reader.postMessage({ stagePrefetch: { jobs, budget: pb.budgetBytes, parallel: pb.parallel, gen } });
+        }
+        if (packedMods) {
+          const matched = matchFloorPacks(packedMods.modsList(), snap);
+          const bg = background();
+          if (matched.all.length && bg && typeof bg.prioritize === 'function') {
+            modPrioritizedTotal += bg.prioritize(matched.all);
+          }
+          packedMods.warmFloor(matched.lazy, { maxBytes: pb.modWarmBytes, maxPacks: pb.modWarmMaxPacks, delayMs: 150 }).catch(() => {});
+        }
+      } catch (e2) { /* preloader is opportunistic and never traps the game */ }
+    }, 200);
+  } catch (e) { /* preloader is opportunistic and never traps the game */ }
+};
+window.isaacPreloadStats = () => {
+  const pb = stagePrefetchBudget();
+  const bg = background();
+  const bgSt = bg && typeof bg.stats === 'function' ? bg.stats() : null;
+  const fs = packedMods && typeof packedMods.floorStats === 'function' ? packedMods.floorStats() : null;
+  let glDrip = null;
+  try { glDrip = (m && m._isaacGlDripStats) || cfg._isaacGlDripStats || null; } catch { glDrip = cfg._isaacGlDripStats || null; }
+  return {
+    floorHints,
+    lastHint,
+    stageTrails: stageTrails.stats(),
+    workerPrefetch: {
+      sent: workerStageSent,
+      prefetched: workerStageStat.prefetched,
+      hits: workerStageStat.hits,
+      misses: workerStageMisses,
+      evicted: workerStageStat.evicted,
+      aborted: workerStageStat.aborted,
+      cached: workerStageStat.cached,
+      heldBytes: workerStageStat.heldBytes,
+      budgetBytes: workerStageStat.budget || pb.budgetBytes,
+    },
+    mods: {
+      prioritized: bgSt && typeof bgSt.prioritized === 'number' ? bgSt.prioritized : modPrioritizedTotal,
+      warmed: fs ? fs.packs : 0,
+      warmEvicted: fs ? fs.evicted : 0,
+      warmBytes: fs ? fs.bytes : 0,
+      bailedUrgent: fs ? fs.bailedUrgent : 0,
+    },
+    glDrip,
+  };
+};
 startReader();
-window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
 cfg.isaacLazyPread = (src, dst, off, len) => {
   // round 107: a packed mod's file -- the header blob or a pack at hand answers
   // now, anything else suspends the read until its pack is here
@@ -824,6 +1048,7 @@ cfg.isaacLazyPread = (src, dst, off, len) => {
       const k = `${src}@${off}@${len}`;
       if (!runTrailSeen.has(k)) { runTrailSeen.add(k); runTrail.push([src, off, len]); }
     }
+    if (floorHints > 0) stageTrails.record(src, off, len);
     if (!trailWritten && (window.isaacFrame | 0) >= 300) writeTrail();
     if (preadTrail.length < 60) preadTrail.push(`${src.replace(/^.*\//, '')}@${(off / 1048576).toFixed(0)}`);
     if (preadStacks.length < 3 && preads > 6) preadStacks.push((new Error().stack || '').split('\n').slice(1, 16).map((l) => l.trim().replace(/^at /, '').replace(/ \(.*$/, '')).join(' < '));
