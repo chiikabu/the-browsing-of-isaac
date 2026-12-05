@@ -41,6 +41,7 @@
 #include "shim_decls.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__has_include)
@@ -113,15 +114,156 @@ extern uint32_t isaac_guest_alloc(uint32_t n);
 extern void     isaac_guest_free(uint32_t p);
 extern uint32_t isaac_guest_realloc(uint32_t p, uint32_t n);
 
+/* Release 33: O(1) small-object slab freelist for Lua 5.3's tiny churn
+ * (Tables, Udata, short TStrings, Closures, 1..8-slot array/hash buffers).
+ * 8 size classes: 16..128 B in 16 B steps, max 256 slots/class (<= 144 KiB
+ * parked total across all classes). Every slot is a real guest-arena block
+ * returned by isaac_guest_alloc((c + 1) << 4), flushed back on lua_close()
+ * and on OOM retry so zero memory leaks and memcap stays untouched.
+ * Set ISAAC_LUA_SLAB=0 to disable. */
+#define LUA_SLAB_CLASSES 8u
+#define LUA_SLAB_MAX     (LUA_SLAB_CLASSES * 16u) /* 128 B */
+#define LUA_SLAB_CAP     256u
+
+static void    *g_lua_slab_head[LUA_SLAB_CLASSES];
+static uint16_t g_lua_slab_len[LUA_SLAB_CLASSES];
+static int      g_lua_slab_mode = -1;
+static uint32_t g_lua_slab_hits, g_lua_slab_misses;
+
+static inline int lua_slab_enabled(void) {
+    if (__builtin_expect(g_lua_slab_mode < 0, 0)) {
+        const char *e = getenv("ISAAC_LUA_SLAB");
+        g_lua_slab_mode = (e && *e == '0') ? 0 : 1;
+    }
+    return g_lua_slab_mode;
+}
+
+void isaac_lua_slab_flush(void) {
+    for (unsigned c = 0; c < LUA_SLAB_CLASSES; ++c) {
+        void *p = g_lua_slab_head[c];
+        g_lua_slab_head[c] = NULL;
+        g_lua_slab_len[c] = 0u;
+        while (p) {
+            void *next;
+            memcpy(&next, p, sizeof next);
+            isaac_guest_free(isaac_va(p));
+            p = next;
+        }
+    }
+}
+
+void isaac_lua_slab_counts(uint32_t out[3]) {
+    uint32_t parked = 0u;
+    for (unsigned c = 0; c < LUA_SLAB_CLASSES; ++c) parked += g_lua_slab_len[c];
+    out[0] = g_lua_slab_hits;
+    out[1] = g_lua_slab_misses;
+    out[2] = parked;
+}
+
+static inline void *lua_slab_pop(unsigned c) {
+    void *p = g_lua_slab_head[c];
+    if (__builtin_expect(p != NULL, 1)) {
+        void *next;
+        memcpy(&next, p, sizeof next);
+        g_lua_slab_head[c] = next;
+        --g_lua_slab_len[c];
+        ++g_lua_slab_hits;
+        return p;
+    }
+    ++g_lua_slab_misses;
+    uint32_t va = isaac_guest_alloc((c + 1u) << 4);
+    if (__builtin_expect(!va, 0)) {
+        isaac_lua_slab_flush();
+        va = isaac_guest_alloc((c + 1u) << 4);
+    }
+    return va ? isaac_g(va) : NULL;
+}
+
+static inline void lua_slab_push(void *ptr, unsigned c) {
+    if (__builtin_expect(g_lua_slab_len[c] < LUA_SLAB_CAP, 1)) {
+        void *head = g_lua_slab_head[c];
+        memcpy(ptr, &head, sizeof head);
+        g_lua_slab_head[c] = ptr;
+        ++g_lua_slab_len[c];
+    } else {
+        isaac_guest_free(isaac_va(ptr));
+    }
+}
+
 static void *isaac_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
-    (void)ud; (void)osize;
+    (void)ud;
+    if (__builtin_expect(!lua_slab_enabled(), 0)) {
+        if (nsize == 0) {
+            if (ptr) isaac_guest_free(isaac_va(ptr));
+            return NULL;
+        }
+        uint32_t p = ptr ? isaac_guest_realloc(isaac_va(ptr), (uint32_t)nsize)
+                         : isaac_guest_alloc((uint32_t)nsize);
+        return p ? isaac_g(p) : NULL;
+    }
     if (nsize == 0) {
-        if (ptr) isaac_guest_free(isaac_va(ptr));
+        if (ptr) {
+            if (osize >= 1u && osize <= LUA_SLAB_MAX)
+                lua_slab_push(ptr, (unsigned)((osize - 1u) >> 4));
+            else
+                isaac_guest_free(isaac_va(ptr));
+        }
         return NULL;
     }
-    uint32_t p = ptr ? isaac_guest_realloc(isaac_va(ptr), (uint32_t)nsize)
-                     : isaac_guest_alloc((uint32_t)nsize);
-    return p ? isaac_g(p) : NULL;
+    if (ptr == NULL) {
+        if (nsize <= LUA_SLAB_MAX)
+            return lua_slab_pop((unsigned)((nsize - 1u) >> 4));
+        uint32_t va = isaac_guest_alloc((uint32_t)nsize);
+        if (__builtin_expect(!va, 0)) {
+            isaac_lua_slab_flush();
+            va = isaac_guest_alloc((uint32_t)nsize);
+        }
+        return va ? isaac_g(va) : NULL;
+    }
+    /* Realloc path: Lua always passes the exact previous allocation size in osize. */
+    const int old_small = (osize >= 1u && osize <= LUA_SLAB_MAX);
+    const int new_small = (nsize <= LUA_SLAB_MAX);
+    if (old_small && new_small) {
+        const unsigned oc = (unsigned)((osize - 1u) >> 4);
+        const unsigned nc = (unsigned)((nsize - 1u) >> 4);
+        if (oc == nc) return ptr; /* fits in existing slab slot */
+        void *np = lua_slab_pop(nc);
+        if (!np) return NULL;
+        memcpy(np, ptr, osize < nsize ? osize : nsize);
+        lua_slab_push(ptr, oc);
+        return np;
+    }
+    if (old_small) {
+        uint32_t va = isaac_guest_alloc((uint32_t)nsize);
+        if (__builtin_expect(!va, 0)) {
+            isaac_lua_slab_flush();
+            va = isaac_guest_alloc((uint32_t)nsize);
+        }
+        if (!va) return NULL;
+        void *np = isaac_g(va);
+        memcpy(np, ptr, osize);
+        lua_slab_push(ptr, (unsigned)((osize - 1u) >> 4));
+        return np;
+    }
+    if (new_small) {
+        const unsigned nc = (unsigned)((nsize - 1u) >> 4);
+        void *np = lua_slab_pop(nc);
+        if (np) {
+            memcpy(np, ptr, nsize);
+            isaac_guest_free(isaac_va(ptr));
+            return np;
+        }
+        /* Shrinking must never fail in Lua: fall back to in-place guest realloc
+         * sized to the target slab class so later frees still match class nc. */
+        uint32_t va = isaac_guest_realloc(isaac_va(ptr), (nc + 1u) << 4);
+        return va ? isaac_g(va) : NULL;
+    }
+    uint32_t va = isaac_guest_realloc(isaac_va(ptr), (uint32_t)nsize);
+    if (__builtin_expect(!va, 0)) {
+        isaac_lua_slab_flush();
+        va = isaac_guest_realloc(isaac_va(ptr), (uint32_t)nsize);
+    }
+    return va ? isaac_g(va) : NULL;
 }
 
 /* ---- 1. the trampoline pool --------------------------------------------- */
@@ -3102,6 +3244,7 @@ LUA_SHIM(lua_close)      {
     memset(g_nofin_cache, 0, sizeof g_nofin_cache);
     isaac_lua_gc_reset_on_close();
     lua_close(L);
+    isaac_lua_slab_flush();
     cpu->EAX = 0;
 }
 LUA_SHIM(luaL_openlibs)  { luaL_openlibs(L_ARG(0)); cpu->EAX = 0; }
@@ -3449,7 +3592,7 @@ void isaac_lua_getclass_verify(const CpuState *cpu) {
 #define ISAAC_GC_SPREAD      128
 #define ISAAC_GC_STEP_MIN_KB 64
 #define ISAAC_GC_SLICE_KB     16
-#define ISAAC_GC_BUDGET_MS    2.0
+#define ISAAC_GC_BUDGET_MS    1.4
 extern int isaac_lua_gc_paused(lua_State *L);     /* host_lua_gcstate.c */
 #ifdef __EMSCRIPTEN__
 extern double emscripten_get_now(void);
@@ -3460,9 +3603,11 @@ static double gc_now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC
 #endif
 static double g_gc_budget_ms = ISAAC_GC_BUDGET_MS;
 static int g_gc_last_slices;
+static uint32_t g_gc_heavy_deferred;
 /* the time one pass's steps may take, in ms (the selftest sets it out of the way) */
 void isaac_lua_gc_set_budget(double ms) { g_gc_budget_ms = ms; }
 int isaac_lua_gc_last_slices(void) { return g_gc_last_slices; }
+uint32_t isaac_lua_gc_heavy_deferred(void) { return g_gc_heavy_deferred; }
 /* where the collector is, as the game's steps see it: GC_RUN a cycle is in
  * progress (or nothing has been seen yet), GC_WAIT between cycles and the
  * game's steps are not made, GC_PUSH between cycles and they are made again
@@ -3559,23 +3704,36 @@ int isaac_lua_gc(lua_State *L, int what, int data) {
     if (!isaac_lua_gc_paused(L)) g_gc_phase = GC_RUN;
     else if (g_gc_phase == GC_RUN) gc_cycle_ended(L);
     const int kb = lua_gc(L, LUA_GCCOUNT, 0);
-    const int grew = g_gc_last_kb ? kb - g_gc_last_kb : 0;
-    g_gc_last_kb = kb;
     if (g_gc_phase == GC_WAIT) {
         if (kb < g_gc_base_kb) g_gc_base_kb = kb;         /* a collection someone asked for outright shrank it */
         if (!g_gc_owed && isaac_lua_gc_defer(kb, g_gc_base_kb, 0, g_gc_pct)) {
+            g_gc_last_kb = kb;
             ++g_gc_deferred;
             g_gc_last_step = 0;
             return 0;
         }
-        g_gc_phase = GC_PUSH;
     }
+    /* Release 33: main() runs 0x009312ff Lua GC right after SwapBuffers/rAF
+     * (at the start of the NEXT frame). When the upcoming frame is a heavy
+     * EVEN 30 Hz game-tick frame and heap growth is under 2x allowance, defer
+     * this incremental step by 16.7 ms onto the light ODD frame (which has
+     * ~11 ms of headroom) so GC never pushes a heavy tick past VSync. */
+    const int over_2x = (g_gc_base_kb > 0 &&
+                         (int64_t)kb - g_gc_base_kb >= 2 * (int64_t)isaac_lua_gc_room(g_gc_base_kb, g_gc_pct));
+    if (!over_2x && isaac_render_gate_next_is_heavy()) {
+        ++g_gc_heavy_deferred;
+        g_gc_last_step = 0;
+        g_gc_last_slices = 0;
+        return 0;
+    }
+    const int grew = g_gc_last_kb ? kb - g_gc_last_kb : 0;
+    g_gc_last_kb = kb;
+    if (g_gc_phase == GC_WAIT) g_gc_phase = GC_PUSH;
     g_gc_last_step = isaac_lua_gc_step_kb(data, kb, g_gc_base_kb, grew, g_gc_pct);
     /* made in slices, and no further than the pass's time: Lua counts a
      * swept object as a few bytes of work, so one step of a megabyte sweeps
      * the whole heap -- 40 MB freed in one pass, 150 to 200 ms (lab_gc.lua) */
-    const int past = g_gc_last_step == data;              /* past twice the allowance (or the game asked for little) */
-    const double until = gc_now_ms() + (past ? 4.0 : 1.0) * g_gc_budget_ms;
+    const double until = gc_now_ms() + (over_2x ? 2.5 : 1.0) * g_gc_budget_ms;
     int r = 0, left = g_gc_last_step;
     g_gc_last_slices = 0;
     while (left > 0) {

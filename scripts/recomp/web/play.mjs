@@ -694,31 +694,35 @@ function crashExcerpt(lines) {
 window.isaacCrashExcerpt = crashExcerpt;
 
 // Portrait touch play: the black around the picture takes the room's colours.
-// A 48x27 copy of the picture, a few times a second, shown blurred and dimmed
-// behind the stage (the GL context keeps its drawing buffer, so a copy can be
-// taken whenever). Stops its rAF completely on desktop and landscape.
+// A 48x27 copy of the picture, sampled synchronously inside hooks.onPresent
+// (right before WebGL yields its drawing buffer, so preserveDrawingBuffer:false
+// works seamlessly on portrait phones too). Zero rAF loop; zero work on desktop
+// and landscape.
 let syncAmbient = () => {};
 (function ambientLight() {
   try {
-    if (typeof matchMedia !== 'function' || typeof requestAnimationFrame !== 'function') return;
+    if (typeof matchMedia !== 'function') return;
     const upright = matchMedia('(orientation: portrait)');
     const el = document.createElement('canvas');
     el.id = 'ambient'; el.width = 48; el.height = 27; el.hidden = true;
     el.setAttribute('aria-hidden', 'true');
     $('stage').parentNode.insertBefore(el, $('stage'));
     const g = el.getContext('2d');
-    let n = 0, raf = 0;
+    if (!g) return;
+    const srcCanvas = $('canvas');
+    let on = false, dirty = false;
     const wanted = () => gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
-    const step = () => {
-      if (!wanted()) { raf = 0; el.hidden = true; return; }
-      raf = requestAnimationFrame(step);
-      if (el.hidden) el.hidden = false;
-      if (++n % 8 === 0) { try { g.drawImage($('canvas'), 0, 0, el.width, el.height); } catch { /* not drawable yet */ } }
-    };
     syncAmbient = () => {
-      const on = wanted();
+      on = wanted();
+      if (on) dirty = true;
       if (el.hidden === on) el.hidden = !on;
-      if (on && !raf) raf = requestAnimationFrame(step);
+    };
+    hooks.onPresent = (n) => {
+      if (!on) return;
+      if (dirty || (n & 7) === 0) {
+        dirty = false;
+        try { g.drawImage(srcCanvas, 0, 0, el.width, el.height); } catch { /* not drawable yet */ }
+      }
     };
     if (typeof upright.addEventListener === 'function') upright.addEventListener('change', syncAmbient);
     if (typeof MutationObserver === 'function') {
@@ -1449,16 +1453,26 @@ window.addEventListener('pointerdown', (ev) => {
 window.addEventListener('wheel', (ev) => { if (modsMenu.inBrowser()) { modsMenu.wheel(ev.deltaY, ev.clientX, ev.clientY); ev.preventDefault(); } }, { passive: false });
 
 // ---- chrome: fullscreen, fps, the live status --------------------------------------
-let finished = false;
-setInterval(() => {
-  if (mainStarted && !gameReady) { updateStreaming(); checkReady(); if (!gameReady) renderProgress(); }
-  const done = window.isaacDone;
-  if (done && !finished) {
-    finished = true;
-    $('fps').textContent = '';
-    if (done.error || done.mainRc !== 0) showError('The run ended with an error', done.error || `main returned ${done.mainRc}`);
-    else showError('The run ended', `main returned 0 after ${done.presented} frames (the frames= budget). Reload to play again.`, true);
+let finished = false, readyTimer = null;
+const stopReadyTimer = () => {
+  if (readyTimer != null) {
+    if (typeof clearInterval === 'function') clearInterval(readyTimer);
+    readyTimer = null;
   }
+};
+const handleDone = (done) => {
+  if (!done || finished) return;
+  finished = true;
+  stopReadyTimer();
+  $('fps').textContent = '';
+  if (done.error || done.mainRc !== 0) showError('The run ended with an error', done.error || `main returned ${done.mainRc}`);
+  else showError('The run ended', `main returned 0 after ${done.presented} frames (the frames= budget). Reload to play again.`, true);
+};
+hooks.onDone = handleDone;
+readyTimer = setInterval(() => {
+  if (mainStarted && !gameReady) { updateStreaming(); checkReady(); if (!gameReady) renderProgress(); }
+  if (window.isaacDone) handleDone(window.isaacDone);
+  if (gameReady) stopReadyTimer();
 }, 500);
 
 // ---- the options the game opens with -------------------------------------------------

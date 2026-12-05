@@ -525,6 +525,10 @@ int    isaac_fs_archive_lookup(const char *rel_path, const char **src_out,
                                uint32_t *off_out, uint32_t *size_out);
 uint32_t isaac_fs_archive_file_size(const char *src);
 int    isaac_fs_window_resident(const char *src, uint32_t win_off);
+/* Release 33 (host_shims_win.c / host_lua.c): display-aware VSync pacing,
+ * interactive Win32 limiter bypass, and odd-frame Lua GC scheduling. */
+int    isaac_web_frame_limiter_skip(void);
+int    isaac_render_gate_next_is_heavy(void);
 /* round 118: an image the game's loader returned is kept past its last user (host_img_keep.c) */
 uint64_t isaac_gl_tex_image_bytes(void);
 void   isaac_img_keep_reset(uint64_t budget_bytes, double idle_ms);

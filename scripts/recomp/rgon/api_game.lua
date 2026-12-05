@@ -304,3 +304,120 @@ if T.property then
       wf32(ptr(self) + 0x9c, v)
     end)
 end
+
+------------------------------------------------------------------------------
+-- Room water, Game:IsErased, EntityFamiliar:GetMultiplier, Pickup velocity
+------------------------------------------------------------------------------
+-- Room::_waterAmount at 0x7240 (f32, asm: 0x008208c0, 0x007f352b)
+field("Room", "GetWaterAmount", "SetWaterAmount", 0x7240, "f32")
+
+-- Game:IsErased(entityOrType, variant = -1, subtype = -1) -> boolean
+-- Game::_erasedEntities is std::vector<EntityId> at 0x6774c (+0x67750 end,
+-- 12-byte records { i32 type, i32 variant, i32 subtype }; asm: 0x006f1dcf, 0x0070793f).
+method("Game", "IsErased", function(self, target, variant, subtype)
+  local a = this(self, "IsErased")
+  local et, ev, es
+  if type(target) == "userdata" then
+    local ep = ptr(target)
+    if ep == 0 then error("bad argument #1 to 'IsErased' (Entity expected, got userdata)", 2) end
+    et, ev, es = ri32(ep + 0x28), ri32(ep + 0x2c), ri32(ep + 0x30)
+  else
+    et = int_arg(target, 1, "IsErased")
+    ev = variant == nil and -1 or int_arg(variant, 2, "IsErased")
+    es = subtype == nil and -1 or int_arg(subtype, 3, "IsErased")
+  end
+  local first, last = r32(a + 0x6774c), r32(a + 0x67750)
+  if first == 0 or last <= first or (last - first) % 12 ~= 0 or last - first > 12 * 4096 then
+    return false
+  end
+  for at = first, last - 12, 12 do
+    if ri32(at) == et then
+      local v = ri32(at + 4)
+      if ev == -1 or v < 0 or v == ev then
+        local s = ri32(at + 8)
+        if es == -1 or s < 0 or s == es then return true end
+      end
+    end
+  end
+  return false
+end)
+
+-- EntityFamiliar:GetMultiplier() -> number
+-- Mirrors this build's Entity_Familiar::GetMultiplier (0x0060dc40, which returns
+-- in xmm0): BFFS! (0xf7) / Hive Mind (0xf8) + child-leash/trinket 0x59 (+0.25 each)
+-- + Tainted Bethany (0x24 -> *0.75) + secondary twin player (*0.25).
+do
+  local function s32(v) return v >= 0x80000000 and v - 0x100000000 or v end
+  method("EntityFamiliar", "GetMultiplier", function(self)
+    local a = this(self, "GetMultiplier")
+    local player = r32(a + 0x410)
+    if player == 0 then return 1.0 end
+    local cfg = r32(a + 0x330)
+    local tags = cfg ~= 0 and r32(cfg + 0xd8) or 0
+    local variant = ri32(a + 0x2c)
+    local mult = 1.0
+    if (call(0x007706e0, player, 0xf7, 0) & 0xff) ~= 0 and variant ~= 0x2b and variant ~= 0x49 then
+      mult = 2.0
+    else
+      local hive = (call(0x007706e0, player, 0xf8, 0) & 0xff) ~= 0
+        or (call(0x009305f0, player + 0x1508, 0xf8) & 0xff) ~= 0
+      if hive and ((tags & 3) ~= 0 or variant == 0xe7) then mult = 2.0 end
+    end
+    local bonus = false
+    if ri32(player + 0x2ef8) == 0x59 then
+      if r8(player + 0x2ef0) ~= 0 then
+        bonus = true
+      else
+        bonus = s32((call(0x007cb6e0, player, 0x59))) > 1
+      end
+    else
+      bonus = s32((call(0x007cb6e0, player, 0x59))) > 0
+    end
+    if bonus then
+      mult = mult + s32((call(0x007cb6e0, player, 0x59))) * 0.25
+    end
+    local ptype = ri32(player + 0x13c0)
+    if ptype == 0x24 then mult = mult * 0.75 end
+    if r8(player + 0x172) ~= 0 and (ptype == 0x1d or ptype == 0x26) then
+      local twin = r32(player + 0x1e68)
+      if twin ~= 0 and twin ~= player then
+        local ti = ri32(twin + 0x161c)
+        if ti ~= -1 and ti < ri32(player + 0x161c) then mult = mult * 0.25 end
+      end
+    end
+    return mult
+  end)
+end
+
+-- EntityPickup.GetRandomPickupVelocity(position, rng = nil, velocityType = 0) -> Vector
+-- Calls this build's Isaac::GetRandomPickupVelocity (0x006ee440: ecx = out Vector*,
+-- edx = pos Vector*, [esp+4] = velocityType, [esp+8] = RNG* or 0; plain ret).
+do
+  local pv_buf
+  local vec_mt = getmetatable(Vector)
+  local vec_c = type(vec_mt) == "table" and rawget(vec_mt, "__class") or nil
+  local vec_cc = type(vec_mt) == "table" and rawget(vec_mt, "__const") or nil
+  local function is_vec(v)
+    if type(v) ~= "userdata" then return false end
+    local mt = getmetatable(v)
+    return mt == vec_c or mt == vec_cc
+  end
+  local function get_rand_vel(a1, a2, a3, a4)
+    local pos, rng, vel_type = a1, a2, a3
+    if not is_vec(a1) and is_vec(a2) then pos, rng, vel_type = a2, a3, a4 end
+    if not is_vec(pos) then
+      error("bad argument #1 to 'GetRandomPickupVelocity' (Vector expected, got " .. type(pos) .. ")", 2)
+    end
+    local rng_ptr = type(rng) == "userdata" and ptr(rng) or 0
+    local vt = vel_type == nil and 0 or (int_arg(vel_type, 3, "GetRandomPickupVelocity") & 0xffffffff)
+    if not pv_buf then pv_buf = B.alloc(16) end
+    w32(pv_buf, 0) w32(pv_buf + 4, 0)
+    wf32(pv_buf + 8, pos.X) wf32(pv_buf + 12, pos.Y)
+    call(0x006ee440, { ecx = pv_buf, edx = pv_buf + 8 }, vt, rng_ptr)
+    return Vector(rf32(pv_buf), rf32(pv_buf + 4))
+  end
+  if type(EntityPickup) == "table" then
+    T.static(EntityPickup, "EntityPickup", "GetRandomPickupVelocity", get_rand_vel)
+  end
+  method("EntityPickup", "GetRandomPickupVelocity", get_rand_vel)
+end

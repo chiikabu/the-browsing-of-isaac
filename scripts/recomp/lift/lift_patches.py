@@ -124,6 +124,25 @@ BLOCK_PATCHES: list[tuple[str, str, str]] = [
   ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
   MEMW32(ESP, ((uint32_t)0x9312f6u));
 """),
+    # Release 33: main()'s Win32 software frame limiter + 0x00931438 busy-spin
+    # loop. In interactive browser mode (ISAAC_YIELD=1), isaac_yield_js already
+    # locks presentation cleanly to 60 Hz VSync (including >66 Hz displays);
+    # running Sleep(setTimeout) + busy-spin after rAF causes +-6 ms sawtooth
+    # judder on VSync=0 / high-refresh displays and burns ~5.6% CPU spinning on
+    # performance.now(). Node / ISAAC_YIELD=0 returns 0 (untouched).
+    ("0x0093134d",
+     "  RECOMP_VA(0x93134du);\nL_0093134d: ;\n",
+     """  RECOMP_VA(0x93134du);
+L_0093134d: ;
+  /* LIFT-PATCH 0x0093134d (Release 33): skip Win32 Sleep + busy-spin limiter
+     when interactive web VSync pacing owns the 60 Hz cadence. */
+  {
+    extern int isaac_web_frame_limiter_skip(void);
+    if (isaac_web_frame_limiter_skip()) {
+      goto L_00931231;
+    }
+  }
+"""),
     # The lifter keeps this CMP's flags only in locals and omits them from
     # the return spill. Materialize the real flags on this one no-change
     # exit so mode 2 compares CPU state, not stale entry flags.

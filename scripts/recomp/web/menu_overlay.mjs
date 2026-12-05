@@ -195,7 +195,7 @@ export function createEditFileMenu(opts) {
   // readAsset (round 70) is how a build with no server hands over its own files
   const { stage, canvas, assetsUrl, readAsset, actions, injectKey } = opts;
   const log = opts.log || (() => {});
-  const state = { open: false, slot: 0, cursor: 0, message: null, fps: null, speed: null, fpsOn: false, closing: false, creditOn: false, confirm: false };
+  const state = { open: false, slot: 0, cursor: 0, message: null, fps: null, speed: null, fpsText: '', fpsOn: false, closing: false, creditOn: false, confirm: false };
   const M = menuAssets(opts);
   const { A, load, play, measure, drawText } = M;
   // Off on every load. N flips it for this visit only: it used to be remembered,
@@ -240,8 +240,8 @@ export function createEditFileMenu(opts) {
   // the FPS readout is a key, not a setting: N flips it (play.mjs), this browser remembers it
   const toggleFps = () => {
     state.fpsOn = !state.fpsOn;
-    fpsEl.hidden = !state.fpsOn;
-    if (state.fpsOn && !M.isReady()) load().then(() => { fpsEl.hidden = !state.fpsOn; drawFps(); }).catch(() => {});
+    if (fpsEl.hidden === state.fpsOn) fpsEl.hidden = !state.fpsOn;
+    if (state.fpsOn && !M.isReady()) load().then(() => { if (fpsEl.hidden === state.fpsOn) fpsEl.hidden = !state.fpsOn; if (state.fpsOn) drawFps(); }).catch(() => {});
     else if (state.fpsOn) drawFps();
     return state.fpsOn;
   };
@@ -277,15 +277,18 @@ export function createEditFileMenu(opts) {
     if (state.confirm) drawText(g, 'THERE IS NO UNDO', px + (sw - measure('THERE IS NO UNDO')) / 2, top + 2 * lineH + 10, A.atlas);
     else if (state.message) drawText(g, state.message, px + (sw - measure(state.message)) / 2, py + sh - 24, A.atlas);
   };
+  let fpsCtx = null;
   const drawFps = () => {
     if (!M.isReady()) return;
-    const gg = fpsEl.getContext('2d');
+    const text = state.fps == null ? '' : readoutText(state.fps, state.speed);
+    if (text === state.fpsText) return;
+    state.fpsText = text;
+    const gg = fpsCtx || (fpsCtx = fpsEl.getContext('2d'));
     gg.imageSmoothingEnabled = false;
     gg.clearRect(0, 0, fpsEl.width, fpsEl.height);
-    if (state.fps == null) return;
+    if (!text) return;
     // the number (and the game's speed when it runs slow), white, in the game's font, a dark shadow a
     // pixel down-right for the light rooms
-    const text = readoutText(state.fps, state.speed);
     drawText(gg, text, 3, 3, A.atlas);
     drawText(gg, text, 2, 2, A.atlasWhite);
   };
@@ -447,7 +450,12 @@ export function createEditFileMenu(opts) {
     current: () => rows()[state.cursor] || null,
     confirming: () => state.confirm,
     hit, tapRow, back,
-    setFps: (fps, speed = null) => { state.fps = fps; state.speed = speed; if (state.fpsOn) { if (!M.isReady()) load().then(() => { fpsEl.hidden = false; drawFps(); }).catch(() => {}); else { fpsEl.hidden = false; drawFps(); } } },
+    setFps: (fps, speed = null) => {
+      state.fps = fps; state.speed = speed;
+      if (!state.fpsOn) return;
+      if (!M.isReady()) load().then(() => { if (!state.fpsOn) return; if (fpsEl.hidden) fpsEl.hidden = false; drawFps(); }).catch(() => {});
+      else { if (fpsEl.hidden) fpsEl.hidden = false; drawFps(); }
+    },
     // the screen the engine is on, so the credit knows whether to be there
     setScreen,
     creditShown: () => state.creditOn,

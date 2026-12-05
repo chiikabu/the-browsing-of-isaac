@@ -674,16 +674,71 @@ EM_ASYNC_JS(int, isaac_yield_js, (double work), {
          * frames (an occluded embedded view; a tab throttled without
          * document.hidden flipping) -- the frame then ticks on a 250 ms
          * timer, like the hidden path, instead of never resuming */
+        var M = Module;
+        var rafTs = 0;
+        var timedOut = false;
         await new Promise(function (resolve) {
             var done = false;
             var timer = setTimeout(function () {
-                if (done) return; done = true;
+                if (done) return; done = true; timedOut = true;
                 Module.isaacYieldNoRaf = (Module.isaacYieldNoRaf | 0) + 1;
                 if (typeof window !== "undefined") window.isaacYieldNoRaf = Module.isaacYieldNoRaf;
                 resolve();
             }, 250);
+            requestAnimationFrame(function (ts) { rafTs = ts; });
             requestAnimationFrame(function () { if (done) return; done = true; clearTimeout(timer); resolve(); });
         });
+        /* Release 33: display-aware VSync-locked 60 Hz pacing on >66 Hz
+         * monitors (120/144/165/240 Hz) using rAF DOMHighResTimeStamps. On
+         * 60 Hz (period >= 14 ms) this adds zero waits; on 120/240 Hz it
+         * locks to exact 2x/4x VSync, and on 144 Hz to optimal Bresenham
+         * 2-3-2-3-2 VSync cadence with zero setTimeout/spin-wait judder. */
+        if (!timedOut && rafTs > 0) {
+            if (M.isaacRafLast > 0) {
+                var rdt = rafTs - M.isaacRafLast;
+                if (rdt >= 1.5 && rdt <= 25.0) {
+                    M.isaacRafPeriod = M.isaacRafPeriod > 0
+                        ? (M.isaacRafPeriod * 0.8 + rdt * 0.2)
+                        : rdt;
+                    if (rdt < 14.0) M.isaacHighHz = (M.isaacHighHz | 0) + 1;
+                    else if (rdt >= 14.5) M.isaacHighHz = 0;
+                }
+            }
+            M.isaacRafLast = rafTs;
+            var period = M.isaacRafPeriod || 0;
+            if ((M.isaacHighHz | 0) >= 4 && period > 0 && period < 14.0) {
+                var STEP = 1000.0 / 60.0;
+                if (!(M.isaacNextPresentTs > 0) || rafTs - M.isaacNextPresentTs > 60.0 || M.isaacNextPresentTs - rafTs > 60.0) {
+                    M.isaacNextPresentTs = rafTs + STEP;
+                } else {
+                    var guard = 0;
+                    while (rafTs + period * 0.5 < M.isaacNextPresentTs && guard++ < 8) {
+                        var prevTs = rafTs;
+                        await new Promise(function (resolve) {
+                            var done2 = false;
+                            var t2 = setTimeout(function () { if (done2) return; done2 = true; resolve(); }, 100);
+                            requestAnimationFrame(function (ts2) {
+                                if (done2) return; done2 = true; clearTimeout(t2);
+                                rafTs = ts2;
+                                var stepDt = ts2 - prevTs;
+                                if (stepDt >= 1.5 && stepDt <= 25.0) {
+                                    M.isaacRafPeriod = M.isaacRafPeriod * 0.75 + stepDt * 0.25;
+                                    period = M.isaacRafPeriod;
+                                    if (stepDt >= 14.5) M.isaacHighHz = 0;
+                                }
+                                resolve();
+                            });
+                        });
+                        if (rafTs <= prevTs) break;
+                    }
+                    M.isaacRafLast = rafTs;
+                    M.isaacNextPresentTs += STEP;
+                    if (rafTs - M.isaacNextPresentTs > STEP) M.isaacNextPresentTs = rafTs + STEP;
+                }
+            } else {
+                M.isaacNextPresentTs = 0;
+            }
+        }
     } else {
         waited = 0;
         if (!Module.isaacYieldChannel) {
@@ -818,6 +873,7 @@ static double g_rg_pace_at;
 static uint32_t g_rg_ticks, g_rg_skipped, g_rg_drawn;
 static uint32_t g_rg_kept;      /* round 111: in-between frames drawn because a press was in them */
 static int g_rg_after_tick, g_rg_seen, g_rg_cls, g_rg_pace_pending;
+static int g_rg_next_heavy, g_rg_uncomposited;
 /* tick intervals by what the pass between them did: 0 no decision, 1 drew, 2 skipped */
 static double g_rg_iv_sum[3], g_rg_iv_max[3];
 static uint32_t g_rg_iv_n[3];
@@ -826,7 +882,15 @@ void isaac_render_gate_reset(void) {
     g_rg_due = g_rg_carry = g_rg_pace_at = 0.0;
     g_rg_ticks = g_rg_skipped = g_rg_drawn = g_rg_kept = 0u;
     g_rg_after_tick = g_rg_seen = g_rg_cls = g_rg_pace_pending = 0;
+    g_rg_next_heavy = g_rg_uncomposited = 0;
     for (int i = 0; i < 3; ++i) { g_rg_iv_sum[i] = g_rg_iv_max[i] = 0.0; g_rg_iv_n[i] = 0u; }
+}
+/* Release 33: 1 only right after a DRAWN odd frame — meaning the upcoming pass
+ * after 0x009312ff Lua GC is a heavy EVEN game-tick frame (and the game is
+ * keeping 60 FPS rather than skipping odd frames or sitting paused/in menus).
+ * Lets host_lua.c shift incremental GC steps onto light odd frames. */
+int isaac_render_gate_next_is_heavy(void) {
+    return g_rg_next_heavy;
 }
 /* when the loop resumed after a present (or a skipped one): the next update's start */
 void isaac_render_gate_resumed(double now_ms) { g_rg_resume = now_ms; }
@@ -964,6 +1028,7 @@ int isaac_render_gate_decide(double now_ms, int have_game, uint32_t game_ticks) 
 }
 /* the decision, told whether this pass holds a new press (isaac_input_edge_now) */
 int isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_ticks, int input_edge) {
+    g_rg_next_heavy = 0;
     if (!have_game) { g_rg_after_tick = g_rg_seen = g_rg_pace_pending = 0; g_rg_due = g_rg_carry = 0.0; return 0; }
     if (!g_rg_seen || game_ticks != g_rg_ticks) {
         int first = !g_rg_seen;
@@ -997,10 +1062,10 @@ int isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_t
     g_rg_after_tick = 0;
     g_rg_pace_at = g_rg_due - g_rg_update;        /* the next tick's update begins no earlier */
     if (now_ms - g_rg_tick_at + g_rg_render + g_rg_update < 1000.0 / 30.0) {
-        g_rg_draw_at = now_ms; ++g_rg_drawn; g_rg_cls = 1; g_rg_pace_pending = 1; return 0;
+        g_rg_draw_at = now_ms; ++g_rg_drawn; g_rg_cls = 1; g_rg_pace_pending = 1; g_rg_next_heavy = 1; return 0;
     }
     if (input_edge) {                             /* round 111: a press is in this pass: drawn, and paced like any drawn one */
-        g_rg_draw_at = now_ms; ++g_rg_drawn; ++g_rg_kept; g_rg_cls = 1; g_rg_pace_pending = 1; return 0;
+        g_rg_draw_at = now_ms; ++g_rg_drawn; ++g_rg_kept; g_rg_cls = 1; g_rg_pace_pending = 1; g_rg_next_heavy = 1; return 0;
     }
     g_rg_wait = g_rg_pace_at - now_ms;
     if (g_rg_wait < 0.0) g_rg_wait = 0.0;
@@ -1008,6 +1073,14 @@ int isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_t
     return 1;
 }
 #ifdef ISAAC_WEB
+int isaac_web_frame_limiter_skip(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("ISAAC_WIN_LIMITER");
+        mode = (e && *e == '1') ? 0 : 1;
+    }
+    return (mode && isaac_web_yield_enabled()) ? 1 : 0;
+}
 static double g_rg_asked, g_rg_slept, g_rg_pace_asked, g_rg_pace_slept;
 static uint32_t g_rg_sleeps, g_rg_paces, g_rg_presents_waited, g_rg_presents_yielded, g_rg_hops;
 /* round 107: how the gate's waits sleep (isaac_wait_js; 0 = the plain timer) */
@@ -1046,7 +1119,23 @@ int isaac_render_gate(void) {
     }
     uint32_t before = g_rg_ticks, kept = g_rg_kept;
     int edge = (have && input_rule) ? isaac_input_edge_now() : 0;
-    int skip = isaac_render_gate_decide_input(emscripten_get_now(), have, have ? isaac_r32(game + 0x264f8u) : 0u, edge);
+    double now_rg = emscripten_get_now();
+    int skip = isaac_render_gate_decide_input(now_rg, have, have ? isaac_r32(game + 0x264f8u) : 0u, edge);
+    /* Release 33: if the previous even frame yielded via MessageChannel without
+     * waiting for rAF (un-composited WebGL drawingBuffer), skip the immediately
+     * following odd render (unless a new input edge needs MC_POST_RENDER) so we
+     * never overwrite an un-displayed frame and instead let Chrome composite it. */
+    if (!skip && mode != 3 && g_rg_uncomposited && !edge && g_rg_cls == 1) {
+        skip = 1;
+        g_rg_pace_pending = 0;
+        g_rg_wait = g_rg_pace_at - now_rg;
+        if (g_rg_wait < 0.0) g_rg_wait = 0.0;
+        ++g_rg_skipped;
+        if (g_rg_drawn) --g_rg_drawn;
+        g_rg_cls = 2;
+        g_rg_next_heavy = 0;
+        g_rg_uncomposited = 0;
+    }
     if (mode == 3) { skip = 0; g_rg_pace_pending = 0; }   /* measure only: every frame drawn, nothing paced */
     if (skip && (g_rg_skipped == 1u || g_rg_skipped % 1800u == 0u))
         isaac_log("[isaac][frame] render gate: %u in-between frame(s) skipped, %u drawn (%u of them for a press; update %.1f ms, render %.1f ms)",
@@ -1085,10 +1174,15 @@ void isaac_render_skipped(CpuState *restrict cpu) {
         double t1 = emscripten_get_now();
         g_rg_asked += g_rg_wait; g_rg_slept += t1 - t0; ++g_rg_sleeps;
         isaac_audio_clock_seed(t1);
+        /* Release 33: the skipped pass + gate_wait yielded to the browser;
+         * subtract the elapsed interval from the next present's work meter so
+         * the following even frame is measured strictly from this wake time. */
+        isaac_render_gate_slept((g_rg_resume > 0.0 && t1 > g_rg_resume) ? (t1 - g_rg_resume) : (t1 - t0));
     }
     isaac_render_gate_resumed(emscripten_get_now());
 }
 #else
+int isaac_web_frame_limiter_skip(void) { return 0; }
 int isaac_render_gate(void) { return 0; }
 void isaac_render_skipped(CpuState *restrict cpu) { (void)cpu; }
 #endif
@@ -1155,6 +1249,7 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
         double t = emscripten_get_now();
         resumed_at = t;
         if (waited) ++g_rg_presents_waited; else ++g_rg_presents_yielded;
+        g_rg_uncomposited = waited ? 0 : 1;
         /* round 93: a drawn in-between frame that did not wait for the
          * browser's frame may not bring the next tick early */
         double pace = isaac_render_gate_pace_ms(t);
@@ -1163,6 +1258,7 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
             double t1 = emscripten_get_now();
             g_rg_pace_asked += pace; g_rg_pace_slept += t1 - t; ++g_rg_paces;
             t = t1;
+            resumed_at = t1;
         }
         isaac_audio_clock_seed(t);
         isaac_render_gate_resumed(t);

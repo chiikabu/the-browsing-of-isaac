@@ -268,7 +268,16 @@ function liveInputPage() {
       },
     };
   }
-  const window = eventTarget(), canvas = { ...eventTarget(), focus() {} }, saves = { open: false };
+  let rect = { left: 10, top: 20, width: 960, height: 540 }, rectReads = 0;
+  const window = eventTarget();
+  const canvas = {
+    ...eventTarget(),
+    width: 960,
+    height: 540,
+    focus() {},
+    getBoundingClientRect() { rectReads += 1; return rect; },
+  };
+  const saves = { open: false };
   const document = {
     ...eventTarget(), hidden: false,
     getElementById(id) { return id === 'canvas' ? canvas : id === 'saves' ? saves : null; },
@@ -277,7 +286,9 @@ function liveInputPage() {
   new Script(source.slice(source.indexOf('const KEYS = {'), source.indexOf('\nlet m;')))
     .runInNewContext({ window, document, cfg, m, params: new URLSearchParams(''), log() {} });
   return {
-    window, document, saves,
+    window, document, canvas, saves,
+    get rectReads() { return rectReads; },
+    setRect(next) { rect = next; },
     inject: window.isaacInjectKey,
     key(code, down, target = canvas) {
       const event = {
@@ -918,4 +929,149 @@ test('Release 31: web JS boundary optimizations preserve semantics while elimina
   assert.ok(play.includes('if (STATS) {') && play.includes('fpsEl.textContent = line;'), 'hidden #fps/#status DOM writes guarded by STATS');
   assert.ok(play.includes('if (x !== lastVx || y !== lastVy)'), 'menuView caches camera string across identical polls');
   assert.ok(play.includes('if (!stages.boot.done && line.indexOf(\'isaac_boot_init -> \') >= 0'), 'hooks.onLog skips boot regex after boot finishes');
+});
+
+test('R33 smoothness: cached canvasRect, onKey canvas fast-path, fps-viewer unchanged-text guard, synchronous ambient hook & readyTimer teardown', async () => {
+  // 1. boot_web.mjs caches canvasRect across consecutive mousemoves and invalidates on resize/scroll/fullscreenchange
+  const page = liveInputPage();
+  for (let i = 0; i < 10; i++) {
+    page.canvas.dispatch('mousemove', { clientX: 10 + i * 10, clientY: 20 + i * 5 });
+  }
+  assert.equal(page.rectReads, 1, '10 consecutive mousemoves read getBoundingClientRect only once');
+  assert.deepEqual(page.drain(), [[2, 90, 45, 0]], 'coalesced mousemove maps client coordinates accurately');
+
+  // resize invalidates cached rect
+  page.setRect({ left: 0, top: 0, width: 480, height: 270 });
+  page.window.dispatch('resize');
+  page.canvas.dispatch('mousemove', { clientX: 120, clientY: 135 });
+  assert.equal(page.rectReads, 2, 'resize invalidates cached canvasRect');
+  assert.deepEqual(page.drain(), [[2, 240, 270, 0]], 'post-resize coordinates use refreshed rect');
+
+  // fullscreenchange and scroll also invalidate cached rect
+  page.document.dispatch('fullscreenchange');
+  page.canvas.dispatch('mousemove', { clientX: 60, clientY: 60 });
+  assert.equal(page.rectReads, 3, 'fullscreenchange invalidates cached canvasRect');
+  page.drain();
+  page.window.dispatch('scroll');
+  page.canvas.dispatch('mousemove', { clientX: 60, clientY: 60 });
+  assert.equal(page.rectReads, 4, 'scroll invalidates cached canvasRect');
+  page.drain();
+
+  // zero-sized rect is never cached and emits no NaN mousemove event
+  page.setRect({ left: 0, top: 0, width: 0, height: 0 });
+  page.window.dispatch('resize');
+  page.canvas.dispatch('mousemove', { clientX: 50, clientY: 50 });
+  assert.deepEqual(page.drain(), [], 'zero-sized rect emits no NaN mousemove');
+  page.setRect({ left: 0, top: 0, width: 960, height: 540 });
+  page.canvas.dispatch('mousemove', { clientX: 480, clientY: 270 });
+  assert.equal(page.rectReads, 6, 'zero-sized rect was not cached so next move re-reads');
+  assert.deepEqual(page.drain(), [[2, 480, 270, 0]]);
+
+  // 2. onKey fast-paths target === canvasEl without calling closest(), while still gating non-canvas inputs & open saves
+  let canvasClosestCalls = 0;
+  page.canvas.closest = () => { canvasClosestCalls += 1; return null; };
+  page.key('KeyW', true, page.canvas);
+  page.key('KeyW', false, page.canvas);
+  assert.equal(canvasClosestCalls, 0, 'gameplay keypresses on canvas skip target.closest()');
+  assert.equal(page.drain().length, 2, 'canvas keypresses still deliver keydown + keyup');
+  const inputTarget = { closest: (sel) => (sel.includes('input') ? {} : null) };
+  page.key('KeyW', true, inputTarget);
+  assert.deepEqual(page.drain(), [], 'non-canvas input target is still suppressed');
+  page.saves.open = true;
+  page.key('KeyW', true, page.canvas);
+  assert.deepEqual(page.drain(), [], 'open saves dialog still suppresses canvas keys');
+  page.saves.open = false;
+
+  // 3. menu_overlay.mjs #fps-viewer short-circuits redraws when readout text is unchanged
+  const { createEditFileMenu } = await import('../scripts/recomp/web/menu_overlay.mjs');
+  const origDoc = globalThis.document;
+  const origImage = globalThis.Image;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+  let fpsClears = 0, fpsDraws = 0, fpsHiddenWrites = 0;
+  const canvases = [];
+  globalThis.document = {
+    createElement: () => {
+      let hiddenVal = false;
+      const el = {
+        id: '', style: {}, width: 0, height: 0,
+        getContext: () => ({
+          imageSmoothingEnabled: true,
+          globalCompositeOperation: 'source-over',
+          fillStyle: '',
+          fillRect() {},
+          clearRect() { if (el.id === 'fps-viewer') fpsClears += 1; },
+          drawImage() { if (el.id === 'fps-viewer') fpsDraws += 1; },
+        }),
+      };
+      Object.defineProperty(el, 'hidden', {
+        get() { return hiddenVal; },
+        set(v) { hiddenVal = !!v; if (el.id === 'fps-viewer') fpsHiddenWrites += 1; },
+      });
+      canvases.push(el);
+      return el;
+    },
+  };
+  globalThis.Image = class FakeImage {
+    constructor() { this.width = 16; this.height = 16; }
+    set src(_v) { queueMicrotask(() => { if (this.onload) this.onload(); }); }
+  };
+  URL.createObjectURL = () => 'blob:r33-test';
+  URL.revokeObjectURL = () => {};
+  try {
+    // Minimal BMFont v3 binary with '0'..'9'
+    const charsBlock = new Uint8Array(10 * 20);
+    const dv = new DataView(charsBlock.buffer);
+    for (let i = 0; i < 10; i++) {
+      const p = i * 20;
+      dv.setUint32(p, 48 + i, true);
+      dv.setUint16(p + 8, 8, true);
+      dv.setUint16(p + 10, 10, true);
+      dv.setInt16(p + 16, 8, true);
+    }
+    const fnt = new Uint8Array(4 + 5 + charsBlock.length);
+    fnt.set([66, 77, 70, 3, 4], 0);
+    new DataView(fnt.buffer).setUint32(5, charsBlock.length, true);
+    fnt.set(charsBlock, 9);
+    const menuJson = new TextEncoder().encode(JSON.stringify({
+      sheet: 'sheet.png', paper: 'paper.png', cursor: 'cursor.png',
+      font: { png: 'font.png', fnt: 'font.fnt' },
+      colours: { ink: [54, 47, 45] },
+      rects: { prompt_at: [0, 0], prompt_paper: [0, 0, 100, 80], cursor: [0, 0, 8, 8] },
+    }));
+    const readAsset = async (name) => name === 'menu.json' ? menuJson : name === 'font.fnt' ? fnt : new Uint8Array([1]);
+    const edit = createEditFileMenu({ stage: { appendChild() {} }, canvas: {}, readAsset, actions: {}, injectKey() {} });
+    await edit.preload();
+    edit.toggleFps();
+    fpsHiddenWrites = 0;
+    edit.setFps(60, null);
+    assert.equal(fpsClears, 1, 'first FPS sample paints #fps-viewer once');
+    assert.ok(fpsDraws > 0, 'first FPS sample draws digits');
+    const drawsAfterFirst = fpsDraws;
+    for (let i = 0; i < 10; i++) edit.setFps(59.8 + (i % 2) * 0.2, null); // all round to "60"
+    assert.equal(fpsClears, 1, 'unchanged readout text ("60") performs zero clearRects');
+    assert.equal(fpsDraws, drawsAfterFirst, 'unchanged readout text performs zero drawImage calls');
+    assert.equal(fpsHiddenWrites, 0, 'already-visible #fps-viewer performs zero hidden DOM writes');
+    edit.setFps(48, 0.8);
+    assert.equal(fpsClears, 2, 'changed readout text ("48 80%") redraws #fps-viewer once');
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.Image = origImage;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
+
+  // 4. boot_web.mjs + play.mjs wire hooks.onPresent (synchronous #ambient, no rAF) & hooks.onDone (clears readyTimer)
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  assert.ok(boot.includes('if (hooks.onPresent) hooks.onPresent(n);'), 'boot_web.mjs notifies hooks.onPresent synchronously during present');
+  assert.ok(boot.includes('if (hooks.onDone) hooks.onDone(done);'), 'boot_web.mjs notifies hooks.onDone immediately on completion');
+  assert.ok(boot.includes('}, { passive: true });'), 'boot_web.mjs registers passive mousemove listener');
+  const ambientStart = play.indexOf('(function ambientLight()');
+  assert.ok(ambientStart > 0, 'ambientLight block found');
+  const ambientSlice = play.slice(ambientStart, play.indexOf('$(\'copylog-btn\')', ambientStart));
+  assert.ok(ambientSlice.includes('hooks.onPresent = (n) =>'), 'play.mjs #ambient copies inside hooks.onPresent');
+  assert.ok(!ambientSlice.includes('requestAnimationFrame'), 'play.mjs #ambient no longer runs an independent rAF loop');
+  assert.ok(play.includes('hooks.onDone = handleDone;'), 'play.mjs wires hooks.onDone for zero-poll completion handling');
+  assert.ok(play.includes('if (gameReady) stopReadyTimer();'), 'play.mjs clears the 500 ms readiness timer once gameReady is true');
 });

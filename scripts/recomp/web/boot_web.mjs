@@ -1101,6 +1101,7 @@ let wantedFrame = 0;                                      // the host's frame nu
 const interactive = params.get('ISAAC_YIELD') === '1';
 cfg.isaacWantsFrame = (n) => {
   window.isaacFrame = n;
+  if (hooks.onPresent) hooks.onPresent(n);
   if (n >= 300 && !trailWritten) writeTrail();            // round 55: the boot's windows, kept for the next visit
   if (!trailArmed) { trailArmed = true; if (trailJobs) armTrail(trailJobs); }   // round 59: the prefetch starts here
   if (n === 60 && packedMods && packWarmBytes > 0) packedMods.warm({ maxBytes: packWarmBytes }).catch(() => {});
@@ -1254,14 +1255,15 @@ window.isaacInjectKey = (name, down, source = 'injected') => {
   if (down) nativeKey(name, true, source);
 };
 const canvasEl = document.getElementById('canvas');
+const savesEl = document.getElementById('saves');
 function onKey(ev, down) {
   const k = keyName(ev), source = `keyboard:${ev.code}`;
   if (!down && k) {
     nativeKey(k, false, source);
     physicalKeys.delete(source);
   }
-  const target = ev.target, saves = document.getElementById('saves');
-  if (ev.defaultPrevented || (saves && saves.open) || (target && (target.isContentEditable
+  const target = ev.target;
+  if (ev.defaultPrevented || (savesEl && savesEl.open) || (target && target !== canvasEl && (target.isContentEditable
     || (target.closest && target.closest('input, textarea, select, [data-touch-ui]'))))) return;
   // Page menus may repeat navigation keys, but native input remains edge-based.
   if (typeof window.isaacKeyCapture === 'function' && window.isaacKeyCapture(ev, down)) { ev.preventDefault(); return; }
@@ -1357,14 +1359,27 @@ window.addEventListener('keydown', (ev) => { resumeAudio(); onKey(ev, true); });
 window.addEventListener('pointerdown', resumeAudio);
 // Capture key-up before a focused page dialog can stop propagation.
 window.addEventListener('keyup', (ev) => onKey(ev, false), true);
+let canvasRect = null;
+const dropCanvasRect = () => { canvasRect = null; };
+if (typeof ResizeObserver === 'function' && canvasEl) {
+  try { new ResizeObserver(dropCanvasRect).observe(canvasEl); } catch (e) { /* no observer */ }
+}
+window.addEventListener('resize', dropCanvasRect, { passive: true });
+window.addEventListener('scroll', dropCanvasRect, { passive: true });
+document.addEventListener('fullscreenchange', dropCanvasRect);
 canvasEl.addEventListener('mousemove', (ev) => {
-  const r = canvasEl.getBoundingClientRect();
+  let r = canvasRect;
+  if (!r) {
+    r = canvasEl.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return;
+    canvasRect = r;
+  }
   const x = Math.round((ev.clientX - r.left) * canvasEl.width / r.width);
   const y = Math.round((ev.clientY - r.top) * canvasEl.height / r.height);
   // coalesce: the newest position replaces a still-queued move
   if (live.length && live[live.length - 1][0] === 2) live[live.length - 1] = [2, x, y, 0];
   else live.push([2, x, y, 0]);
-});
+}, { passive: true });
 canvasEl.addEventListener('mousedown', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 1, 0]); ev.preventDefault(); });
 canvasEl.addEventListener('mouseup', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 0, 0]); ev.preventDefault(); });
 canvasEl.addEventListener('contextmenu', (ev) => ev.preventDefault());
@@ -1739,3 +1754,4 @@ done.lazyBytes = lazyBytes;
 log(`  frames presented: ${presented}; lazy reads: ${lazyReads} files, ${(lazyBytes / 1048576).toFixed(1)} MB; scripted inputs delivered: ${inputsDelivered}, pending: ${timeline.length}`);
 logEl.textContent = window.isaacLog.slice(-12).join('\n');
 window.isaacDone = done;
+if (hooks.onDone) hooks.onDone(done);

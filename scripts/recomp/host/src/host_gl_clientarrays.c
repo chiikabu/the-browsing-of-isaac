@@ -190,11 +190,18 @@ static int quad_mode(void) {
     if (g_quad_mode < 0) { const char *e = getenv("ISAAC_GL_QUAD_IBO"); g_quad_mode = (e && *e == '0') ? 0 : 1; }
     return g_quad_mode;
 }
+#ifdef ISAAC_WEB
+static void vao_unbind_gl_now(void);
+#endif
 /* the static buffer for `type` holds at least `quads` quads (grown by doubling, bound on return) */
 static int quad_ibo_ready(uint32_t type, uint32_t quads) {
     int k = type == GL_UNSIGNED_INT ? 1 : 0;
     uint32_t limit = k ? (1u << 24) : 65536u / 4u;          /* the index type's reach (16 M quads is plenty) */
     if (quads > limit) return 0;
+#ifdef ISAAC_WEB
+    /* Never mutate a cached VAO's ELEMENT_ARRAY_BUFFER binding. */
+    vao_unbind_gl_now();
+#endif
     if (!g_quad_ibo[k] || g_quad_quads[k] < quads) {
         uint32_t n = g_quad_quads[k] ? g_quad_quads[k] * 2u : QUAD_IBO_MIN_QUADS, q, bytes;
         uint8_t *buf;
@@ -318,8 +325,49 @@ enum {
     GLC_UNI_3UI,
     GLC_UNI_4UI,
     GLC_UNI_MAT2,
-    GLC_UNI_MAT3
+    GLC_UNI_MAT3,
+    GLC_BIND_VAO
 };
+
+/* Release 33: 16-slot WebGL2 VAO layout cache. Replaces ~13 per-draw attrib
+ * enable/disable/pointer + IBO calls on shader layout switches with 1
+ * gl.bindVertexArray(vao), surviving vertex-ring orphans (same VBO handle). */
+#define GL_VAO_CACHE_SLOTS 16u
+typedef struct {
+    GLuint   vao, vbo, ibo;
+    uint32_t base, mask;
+    GLsizei  stride;
+    uint32_t rel[ISAAC_MAX_ATTRIBS];
+    GLint    size[ISAAC_MAX_ATTRIBS];
+    GLenum   type[ISAAC_MAX_ATTRIBS];
+    uint8_t  norm[ISAAC_MAX_ATTRIBS];
+    uint8_t  valid;
+} gl_vao_ent;
+static gl_vao_ent g_vao_cache[GL_VAO_CACHE_SLOTS];
+static uint32_t   g_vao_next;
+static GLuint     g_bound_vao;         /* logical VAO at tail of command stream */
+static GLuint     g_gl_bound_vao;      /* real WebGL2 VAO currently bound on GLctx */
+static GLuint     g_last_draw_vao;
+static uint32_t   g_vao_hits, g_vao_creates, g_vao_binds, g_vao_bind_skips;
+static int        g_vao_mode = -1;
+
+static inline int vao_mode(void) {
+    if (g_vao_mode < 0) {
+        const char *e = getenv("ISAAC_GL_VAO");
+        g_vao_mode = (e && *e == '0') ? 0 : 1;
+    }
+    return g_vao_mode;
+}
+static void vao_unbind_gl_now(void) {
+    if (g_gl_bound_vao != 0u) {
+        glBindVertexArray(0);
+        g_gl_bound_vao = 0u;
+    }
+    g_bound_vao = 0u;
+}
+void isaac_gl_unbind_vao(void) {
+    vao_unbind_gl_now();
+}
 
 static uint8_t  g_vstage[GL_VSTAGE_BYTES];
 static uint32_t g_cmd[GL_CMD_WORDS];
@@ -356,7 +404,7 @@ EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
     var u32 = HEAPU32, i32 = HEAP32, f32 = HEAPF32;
     var p = cmd_ptr >>> 2;
     var end = p + (cmd_words >>> 0);
-    var progs = GL.programs, texs = GL.textures, fbos = GL.framebuffers, rbs = GL.renderbuffers;
+    var progs = GL.programs, texs = GL.textures, fbos = GL.framebuffers, rbs = GL.renderbuffers, vaos = GL.vaos;
     var curProg = gl.currentProgram;
     var curUlocs = curProg ? curProg.uniformLocsById : null;
     while (p < end) {
@@ -583,6 +631,11 @@ EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
             p += 9;
             break;
         }
+        case 39: { /* GLC_BIND_VAO */
+            var vid = u32[p++];
+            gl.bindVertexArray(vid ? (vaos[vid] || null) : null);
+            break;
+        }
         default:
             return;
         }
@@ -605,6 +658,7 @@ void isaac_gl_flush_batch(void) {
     g_last_draw_pos = 0xffffffffu;
     g_last_op = 0u;
     isaac_gl_exec_batch_js(g_vring.buf, vbase, g_vstage, vused, rebind, g_cmd, words);
+    g_gl_bound_vao = g_bound_vao;
     ++g_batch_flushes;
     g_batch_cmds_exec += words;
 }
@@ -865,8 +919,16 @@ static inline void cmd_push_attrib_ptr(uint32_t idx, GLint size, GLenum type, GL
     g_cmd[pos + 4u] = norm ? 1u : 0u; g_cmd[pos + 5u] = (uint32_t)stride; g_cmd[pos + 6u] = off;
     g_cmd_n = pos + 7u; cmd_note_non_draw(GLC_ATTRIB_PTR, pos);
 }
+static inline void cmd_push_bind_vao(GLuint vao) {
+    if (g_last_op == GLC_BIND_VAO) { g_cmd[g_last_op_pos + 1u] = vao; ++g_batch_peephole; return; }
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BIND_VAO; g_cmd[pos + 1u] = vao;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_BIND_VAO, pos);
+}
 #else
 void isaac_gl_flush_batch(void) {}
+void isaac_gl_unbind_vao(void) {}
 #endif
 
 /* a glEnable/DisableVertexAttribArray the draw applies (1), or one the caller sends now (0) */
@@ -923,6 +985,15 @@ static unsigned type_size(GLenum t) {
 
 void isaac_gl_reset_state(void) {
     isaac_gl_flush_batch();
+#ifdef ISAAC_WEB
+    vao_unbind_gl_now();
+    for (unsigned s = 0u; s < GL_VAO_CACHE_SLOTS; ++s) {
+        if (g_vao_cache[s].vao) glDeleteVertexArrays(1, &g_vao_cache[s].vao);
+    }
+    memset(g_vao_cache, 0, sizeof g_vao_cache);
+    g_vao_next = 0u;
+    g_last_draw_vao = 0u;
+#endif
     memset(g_attribs, 0, sizeof g_attribs);
     memset(&g_vring, 0, sizeof g_vring);
     memset(&g_iring, 0, sizeof g_iring);
@@ -946,6 +1017,9 @@ static void ensure_buffers(void) {
 static uint32_t ring_put(GLenum target, gl_ring *r, uint32_t initial,
                          const void *src, uint32_t bytes) {
     uint32_t need = (bytes + 15u) & ~15u;
+#ifdef ISAAC_WEB
+    if (target == GL_ELEMENT_ARRAY_BUFFER) vao_unbind_gl_now();
+#endif
     if (target == GL_ARRAY_BUFFER) bind_array_buffer(r->buf);          /* round 107: only when it is not bound */
     else if (attr_mode() >= 1 && target == GL_ELEMENT_ARRAY_BUFFER && g_bound_ibo == r->buf) ++g_skip_bind;
     else glBindBuffer(target, r->buf);
@@ -1268,6 +1342,93 @@ static void point_attrib_batched(unsigned i, const attrib_state *a, uint32_t off
     cmd_push_attrib_ptr(i, a->size, a->type, a->normalized, a->stride, off);
 }
 
+static int attrib_vao_ok(const attrib_state *a, uint32_t rel) {
+    switch (a->type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: case GL_SHORT: case GL_UNSIGNED_SHORT:
+    case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: case GL_HALF_FLOAT:
+    case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV:
+        break;
+    default:
+        return 0;
+    }
+    uint32_t ts = (a->type == GL_INT_2_10_10_10_REV || a->type == GL_UNSIGNED_INT_2_10_10_10_REV)
+                  ? 4u : type_size(a->type);
+    return a->size >= 1 && a->size <= 4 && a->stride > 0 && a->stride <= 255
+        && (rel % ts) == 0u && ((uint32_t)a->stride % ts) == 0u;
+}
+
+static void vring_alloc_or_orphan(uint32_t min_bytes) {
+    ensure_buffers();
+    uint32_t need = (min_bytes + 15u) & ~15u;
+    bind_array_buffer(g_vring.buf);
+    if (g_vring.cap < need) {
+        g_vring.cap = need + need / 2u;
+        if (g_vring.cap < RING_VERTEX_BYTES) g_vring.cap = RING_VERTEX_BYTES;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)g_vring.cap, 0, GL_STREAM_DRAW);
+    } else {
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)g_vring.cap, 0, GL_STREAM_DRAW);
+        ++g_vring.orphans;
+    }
+    g_vring.head = 0u;
+    ++g_vring.gen;
+}
+
+static GLuint vao_lookup_or_create(GLuint ibo, uint32_t vao_base, uint32_t mask,
+                                   GLsizei stride0, uint32_t base) {
+    for (unsigned s = 0u; s < GL_VAO_CACHE_SLOTS; ++s) {
+        const gl_vao_ent *e = &g_vao_cache[s];
+        if (!e->valid || e->vbo != g_vring.buf || e->ibo != ibo ||
+            e->base != vao_base || e->mask != mask || e->stride != stride0) continue;
+        int match = 1;
+        for (unsigned i = 0u; i < ISAAC_MAX_ATTRIBS && match; ++i) {
+            if (!(mask & (1u << i))) continue;
+            const attrib_state *a = &g_attribs[i];
+            match = (e->rel[i] == a->client_ptr - base) &&
+                    (e->size[i] == a->size) &&
+                    (e->type[i] == a->type) &&
+                    (e->norm[i] == (uint8_t)(a->normalized != 0));
+        }
+        if (match) { ++g_vao_hits; return e->vao; }
+    }
+    isaac_gl_flush_batch();
+    gl_vao_ent *e = NULL;
+    for (unsigned s = 0u; s < GL_VAO_CACHE_SLOTS; ++s) {
+        if (!g_vao_cache[s].valid) { e = &g_vao_cache[s]; break; }
+    }
+    if (!e) e = &g_vao_cache[g_vao_next++ & (GL_VAO_CACHE_SLOTS - 1u)];
+    if (!e->vao) glGenVertexArrays(1, &e->vao);
+    if (!e->vao) return 0u;
+    glBindVertexArray(e->vao);
+    g_gl_bound_vao = e->vao;
+    g_bound_vao = e->vao;
+    bind_array_buffer(g_vring.buf);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    for (unsigned i = 0u; i < ISAAC_MAX_ATTRIBS; ++i) {
+        if (mask & (1u << i)) {
+            const attrib_state *a = &g_attribs[i];
+            uint32_t rel = a->client_ptr - base;
+            glEnableVertexAttribArray(i);
+            glVertexAttribPointer(i, a->size, a->type, a->normalized, a->stride,
+                                  (const void *)(uintptr_t)(vao_base + rel));
+            e->rel[i] = rel;
+            e->size[i] = a->size;
+            e->type[i] = a->type;
+            e->norm[i] = (uint8_t)(a->normalized != 0);
+        } else {
+            glDisableVertexAttribArray(i);
+            e->rel[i] = 0u; e->size[i] = 0; e->type[i] = 0u; e->norm[i] = 0u;
+        }
+    }
+    e->vbo = g_vring.buf;
+    e->ibo = ibo;
+    e->base = vao_base;
+    e->mask = mask;
+    e->stride = stride0;
+    e->valid = 1u;
+    ++g_vao_creates;
+    return e->vao;
+}
+
 /* Attempt to queue a canonical quad draw into the deferred vertex staging +
  * linear-memory WebGL2 command buffer. Continues staging across layout changes,
  * FBO switches, clears, and viewports until the ring wraps or staging fills.
@@ -1300,71 +1461,146 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     const int kb = (type == GL_UNSIGNED_INT) ? 1 : 0;
     const uint32_t draw_quads = (uint32_t)count / 6u;
     uint32_t v0 = 0u, at = 0u;
-    int reused_seg = 0;
+    GLuint use_vao = 0u;
 
-    if (g_seg.valid && g_seg.gen == g_vring.gen && g_vring.buf &&
-        g_seg.stride == stride0 && g_seg.mask == mask) {
-        int same = 1;
-        for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS && same; ++i) {
-            if (!(mask & (1u << i))) continue;
-            const attrib_state *a = &g_attribs[i];
-            const gl_ptr *p = &g_gl_ptr[i];
-            same = g_seg.rel[i] == a->client_ptr - base && p->set && p->buf == g_vring.buf
-                && p->size == a->size && p->type == a->type && p->normalized == a->normalized
-                && p->stride == a->stride && p->off == g_seg.base + g_seg.rel[i];
+    /* Release 33: WebGL2 VAO layout cache fastpath (1 bindVertexArray per
+     * layout switch instead of per-draw vertexAttribPointer/enable/disable). */
+    int try_vao = vao_mode() && vertex_count <= shift_limit;
+    for (unsigned i = 0u; i < ISAAC_MAX_ATTRIBS && try_vao; ++i) {
+        if (!(mask & (1u << i))) continue;
+        if (!attrib_vao_ok(&g_attribs[i], g_attribs[i].client_ptr - base)) try_vao = 0;
+    }
+    if (try_vao) {
+        if (!g_vring.buf || g_vring.cap < bytes) {
+            isaac_gl_flush_batch();
+            vring_alloc_or_orphan(bytes);
         }
-        if (same) {
-            uint64_t unit = 4u * (uint64_t)(uint32_t)stride0;
-            uint64_t k = ((uint64_t)(g_vring.head - g_seg.base) + unit - 1u) / unit;
-            uint64_t at64 = g_seg.base + k * unit;
-            if (at64 + bytes <= g_vring.cap && 4u * k + vertex_count <= shift_limit) {
-                const uint32_t need_q = (uint32_t)k + draw_quads;
-                if (!g_quad_ibo[kb] || g_quad_quads[kb] < need_q) {
-                    isaac_gl_flush_batch();
-                    if (!quad_ibo_ready(type, need_q)) return 0;
+        const uint64_t unit = 4u * (uint64_t)(uint32_t)stride0;
+        const uint64_t span = (uint64_t)shift_limit * (uint64_t)(uint32_t)stride0;
+        uint32_t vao_base = 0u;
+        uint64_t k = ((uint64_t)g_vring.head + unit - 1u) / unit;
+        uint64_t at64 = k * unit;
+        int fit = (at64 + bytes <= g_vring.cap) && (4u * k + vertex_count <= shift_limit);
+        if (!fit && g_vring.head < g_vring.cap) {
+            uint64_t bucket = (span >= 131072ull) ? ((span - 65536ull) & ~15ull) : ((span >> 1) & ~15ull);
+            if (bucket >= 65536ull && (uint64_t)g_vring.head >= bucket) {
+                uint32_t cand_base = (uint32_t)(((uint64_t)g_vring.head / bucket) * bucket);
+                uint64_t ck = (((uint64_t)g_vring.head - cand_base) + unit - 1u) / unit;
+                uint64_t cat = (uint64_t)cand_base + ck * unit;
+                if (cat + bytes <= g_vring.cap && 4u * ck + vertex_count <= shift_limit) {
+                    vao_base = cand_base;
+                    k = ck;
+                    at64 = cat;
+                    fit = 1;
                 }
-                at = (uint32_t)at64;
-                v0 = (uint32_t)(4u * k);
-                reused_seg = 1;
+            }
+        }
+        if (!fit) {
+            isaac_gl_flush_batch();
+            vring_alloc_or_orphan(bytes);
+            vao_base = 0u;
+            k = 0u;
+            at64 = 0u;
+            fit = (bytes <= g_vring.cap) && (vertex_count <= shift_limit);
+        }
+        if (fit) {
+            const uint32_t need_q = (uint32_t)k + draw_quads;
+            if (!g_quad_ibo[kb] || g_quad_quads[kb] < need_q) {
+                isaac_gl_flush_batch();
+                if (!quad_ibo_ready(type, need_q)) return 0;
+            }
+            at = (uint32_t)at64;
+            v0 = (uint32_t)(4u * k);
+            if (g_vstage_used > 0u &&
+                (g_vstage_vring_gen != g_vring.gen || at < g_vstage_vring_base ||
+                 (at - g_vstage_vring_base) + bytes > GL_VSTAGE_BYTES)) {
+                isaac_gl_flush_batch();
+            }
+            use_vao = vao_lookup_or_create(g_quad_ibo[kb], vao_base, mask, stride0, base);
+            if (use_vao) {
+                g_vring.head = at + ((bytes + 15u) & ~15u);
+                ++g_seg_draws;
+                if (g_bound_vao != use_vao) {
+                    cmd_push_bind_vao(use_vao);
+                    g_bound_vao = use_vao;
+                    ++g_vao_binds;
+                } else {
+                    ++g_vao_bind_skips;
+                }
             }
         }
     }
 
-    if (!reused_seg) {
-        const uint32_t need = (bytes + 15u) & ~15u;
-        const uint32_t cand = g_vring.head;
-        int can_append = g_vring.buf && cand + need <= g_vring.cap
-            && g_quad_ibo[kb] && g_quad_quads[kb] >= draw_quads
-            && (!g_vstage_used || (g_vstage_vring_gen == g_vring.gen && cand >= g_vstage_vring_base
-                                   && (cand - g_vstage_vring_base) + bytes <= GL_VSTAGE_BYTES));
-        if (can_append) {
-            at = cand;
-            g_vring.head = at + need;
-            g_bound_vbo = g_vring.buf;
+    if (!use_vao) {
+        if (g_bound_vao != 0u) {
+            cmd_push_bind_vao(0u);
+            g_bound_vao = 0u;
+        }
+        int reused_seg = 0;
+        if (g_seg.valid && g_seg.gen == g_vring.gen && g_vring.buf &&
+            g_seg.stride == stride0 && g_seg.mask == mask) {
+            int same = 1;
+            for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS && same; ++i) {
+                if (!(mask & (1u << i))) continue;
+                const attrib_state *a = &g_attribs[i];
+                const gl_ptr *p = &g_gl_ptr[i];
+                same = g_seg.rel[i] == a->client_ptr - base && p->set && p->buf == g_vring.buf
+                    && p->size == a->size && p->type == a->type && p->normalized == a->normalized
+                    && p->stride == a->stride && p->off == g_seg.base + g_seg.rel[i];
+            }
+            if (same) {
+                uint64_t unit = 4u * (uint64_t)(uint32_t)stride0;
+                uint64_t k = ((uint64_t)(g_vring.head - g_seg.base) + unit - 1u) / unit;
+                uint64_t at64 = g_seg.base + k * unit;
+                if (at64 + bytes <= g_vring.cap && 4u * k + vertex_count <= shift_limit) {
+                    const uint32_t need_q = (uint32_t)k + draw_quads;
+                    if (!g_quad_ibo[kb] || g_quad_quads[kb] < need_q) {
+                        isaac_gl_flush_batch();
+                        if (!quad_ibo_ready(type, need_q)) return 0;
+                    }
+                    at = (uint32_t)at64;
+                    v0 = (uint32_t)(4u * k);
+                    reused_seg = 1;
+                }
+            }
+        }
+
+        if (!reused_seg) {
+            const uint32_t need = (bytes + 15u) & ~15u;
+            const uint32_t cand = g_vring.head;
+            int can_append = g_vring.buf && cand + need <= g_vring.cap
+                && g_quad_ibo[kb] && g_quad_quads[kb] >= draw_quads
+                && (!g_vstage_used || (g_vstage_vring_gen == g_vring.gen && cand >= g_vstage_vring_base
+                                       && (cand - g_vstage_vring_base) + bytes <= GL_VSTAGE_BYTES));
+            if (can_append) {
+                at = cand;
+                g_vring.head = at + need;
+                g_bound_vbo = g_vring.buf;
+            } else {
+                isaac_gl_flush_batch();
+                if (!quad_ibo_ready(type, draw_quads)) return 0;
+                at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+            }
+            sync_enables_batched();
+            for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+                const attrib_state *a = &g_attribs[i];
+                if (!a->enabled || !a->configured || !a->client_ptr) continue;
+                point_attrib_batched(i, a, at + (a->client_ptr - base));
+                g_seg.rel[i] = a->client_ptr - base;
+            }
+            g_seg.valid = 1; g_seg.gen = g_vring.gen; g_seg.base = at; g_seg.mask = mask; g_seg.stride = stride0;
+            ++g_seg_moves;
+            v0 = 0u;
         } else {
-            isaac_gl_flush_batch();
-            if (!quad_ibo_ready(type, draw_quads)) return 0;
-            at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+            if (g_vstage_used > 0u &&
+                (g_vstage_vring_gen != g_vring.gen || at < g_vstage_vring_base ||
+                 (at - g_vstage_vring_base) + bytes > GL_VSTAGE_BYTES)) {
+                isaac_gl_flush_batch();
+            }
+            g_vring.head = at + ((bytes + 15u) & ~15u);
+            sync_enables_batched();
+            ++g_seg_draws;
         }
-        sync_enables_batched();
-        for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
-            const attrib_state *a = &g_attribs[i];
-            if (!a->enabled || !a->configured || !a->client_ptr) continue;
-            point_attrib_batched(i, a, at + (a->client_ptr - base));
-            g_seg.rel[i] = a->client_ptr - base;
-        }
-        g_seg.valid = 1; g_seg.gen = g_vring.gen; g_seg.base = at; g_seg.mask = mask; g_seg.stride = stride0;
-        ++g_seg_moves;
-        v0 = 0u;
-    } else {
-        if (g_vstage_used > 0u &&
-            (g_vstage_vring_gen != g_vring.gen || at < g_vstage_vring_base ||
-             (at - g_vstage_vring_base) + bytes > GL_VSTAGE_BYTES)) {
-            isaac_gl_flush_batch();
-        }
-        g_vring.head = at + ((bytes + 15u) & ~15u);
-        sync_enables_batched();
-        ++g_seg_draws;
     }
 
     int had_vstage = (g_vstage_used != 0u);
@@ -1380,7 +1616,7 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     g_vertex_bytes += bytes;
 
     const GLuint ibo = g_quad_ibo[kb];
-    if (g_bound_ibo != ibo) {
+    if (!use_vao && g_bound_ibo != ibo) {
         cmd_push_bind_buf(GL_ELEMENT_ARRAY_BUFFER, ibo);
         g_bound_ibo = ibo;
     }
@@ -1389,7 +1625,8 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
      * contiguous in the static quad IBO. */
     if (g_last_draw_pos != 0xffffffffu && mode == 4u && vertex_count == draw_quads * 4u) {
         uint32_t *prev = &g_cmd[g_last_draw_pos];
-        if (prev[0] == GLC_DRAW_ELEM && prev[1] == mode && prev[3] == type && g_last_draw_ibo == ibo &&
+        if (prev[0] == GLC_DRAW_ELEM && prev[1] == mode && prev[3] == type &&
+            g_last_draw_ibo == ibo && g_last_draw_vao == use_vao &&
             g_last_draw_v0 + (prev[2] / 6u) * 4u == v0 &&
             g_last_draw_v0 / 4u + (prev[2] + (uint32_t)count) / 6u <= g_quad_quads[kb]) {
             prev[2] += (uint32_t)count;
@@ -1411,6 +1648,7 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     g_last_draw_pos = pos;
     g_last_draw_v0 = v0;
     g_last_draw_ibo = ibo;
+    g_last_draw_vao = use_vao;
     g_last_op = GLC_DRAW_ELEM;
     g_last_op_pos = pos;
     if (had_vstage) ++g_batch_subdatas_saved;
@@ -1448,6 +1686,7 @@ void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
 #ifdef ISAAC_WEB
     if (quad && try_batch_quad_draw(mode, count, type, maxi + 1u)) return;
     isaac_gl_flush_batch();
+    vao_unbind_gl_now();
 #endif
     sync_enables();                                  /* round 107: the enable set, as a difference */
 
@@ -1490,6 +1729,9 @@ void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
 void isaac_gl_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     if (count <= 0) return;
     isaac_gl_flush_batch();
+#ifdef ISAAC_WEB
+    vao_unbind_gl_now();
+#endif
     ensure_buffers();
     sync_enables();                                  /* round 107 */
     /* Exact: no scan needed, the range is stated by the call. The draw may
@@ -1503,6 +1745,9 @@ void isaac_gl_draw_arrays_instanced(GLenum mode, GLint first, GLsizei count,
                                     GLsizei prims) {
     if (count <= 0 || prims <= 0) return;
     isaac_gl_flush_batch();
+#ifdef ISAAC_WEB
+    vao_unbind_gl_now();
+#endif
     ensure_buffers();
     sync_enables();                                  /* round 107 */
     uint32_t v0 = stage_attributes((uint32_t)first + (uint32_t)count, first >= 0 ? (1u << 30) : 0u);
@@ -1535,5 +1780,8 @@ void isaac_gl_report(void) {
                   "(%u cmd words, %u peephole), %u bufferSubData skipped, %u drawElements merged",
                   cmd_batch_on(), g_batch_queued, g_batch_flushes, g_batch_cmds_exec, g_batch_peephole,
                   g_batch_subdatas_saved, g_batch_merged);
+    if (g_vao_creates || g_vao_hits)
+        isaac_log("[isaac][gl] WebGL2 VAO cache (ISAAC_GL_VAO=%d): %u created, %u hits, %u binds (%u skipped)",
+                  vao_mode(), g_vao_creates, g_vao_hits, g_vao_binds, g_vao_bind_skips);
 #endif
 }

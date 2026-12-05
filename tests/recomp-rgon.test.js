@@ -188,3 +188,57 @@ test('api_hooks.lua decodes PRE_*_COLLISION table returns and guards sync_slot a
     assert.ok(hooksLua.includes(`M.${name}`), `CLASSES binds ${name}`);
   }
 });
+
+// Release 33 (Room 3068 / Fiend Folio REPENTOGON APIs): binary-verified v1.9.7.17 offsets & VAs
+test('R33 RGON APIs implement ColorParams, CopyStatusEffects, and verified FF methods', () => {
+  const objectsLua = readFileSync(join(rgon, 'api_objects.lua'), 'utf8');
+  const gameLua = readFileSync(join(rgon, 'api_game.lua'), 'utf8');
+  const spriteLua = readFileSync(join(rgon, 'api_sprite.lua'), 'utf8');
+  const playerLua = readFileSync(join(rgon, 'api_player.lua'), 'utf8');
+
+  // ColorParams class + Entity:GetColorParams / SetColorParams + Entity:CopyStatusEffects
+  assert.ok(objectsLua.includes('local CP_VEC, CP_SIZE, CP_EMPLACE = 0x1ac, 0x3c, 0x006b8160'),
+    'ColorParams vector offset (0x1ac), record size (0x3c), and _Emplace_reallocate VA (0x006b8160)');
+  assert.ok(objectsLua.includes('rawset(_G, "ColorParams"'), 'ColorParams global constructor');
+  for (const m of [
+    'GetColor', 'SetColor', 'GetPriority', 'SetPriority', 'GetDuration', 'SetDuration',
+    'GetLifespan', 'SetLifespan', 'GetFadeout', 'SetFadeout', 'GetShared', 'SetShared',
+  ]) {
+    assert.ok(objectsLua.includes(`function CP:${m}(`), `ColorParams:${m}`);
+  }
+  assert.ok(objectsLua.includes('method("Entity", "GetColorParams"'), 'Entity:GetColorParams');
+  assert.ok(objectsLua.includes('method("Entity", "SetColorParams"'), 'Entity:SetColorParams');
+  assert.ok(objectsLua.includes('method("Entity", "CopyStatusEffects"'), 'Entity:CopyStatusEffects');
+  assert.ok(objectsLua.includes('local STATUS_LO, STATUS_HI = 0x21001fe0, 0x015d8000'),
+    'verified v1.9.7.17 status effect flag mask');
+  assert.ok(objectsLua.includes('call(0x006ae7a0, dst)'), 'Entity::IsBoss check for boss status cooldown');
+
+  // WaterClipFlags (Entity + GridEntity) & EntityNPC fields
+  assert.ok(objectsLua.includes('call(0x006b6ed0, a, b)'), 'Entity::GetWaterClipInfo VA');
+  assert.ok(objectsLua.includes('r32(r32(a) + 0x18)'), 'GridEntity::GetWaterClipInfo vtable slot 6');
+  for (const cls of ['Entity', 'GridEntity']) {
+    for (const m of ['GetWaterClipFlags', 'SetWaterClipFlags', 'ResetWaterClipFlags']) {
+      assert.ok(objectsLua.includes(`method("${cls}", "${m}"`), `${cls}:${m}`);
+    }
+  }
+  assert.ok(objectsLua.includes('field("EntityNPC", "GetShieldStrength", "SetShieldStrength", 0xc40, "f32")'));
+  assert.ok(objectsLua.includes('field("EntityNPC", "GetDarkRedChampionRegenTimer", nil, 0xc74, "u16")'));
+
+  // Room water, Game:IsErased, EntityFamiliar:GetMultiplier, EntityPickup.GetRandomPickupVelocity
+  assert.ok(gameLua.includes('field("Room", "GetWaterAmount", "SetWaterAmount", 0x7240, "f32")'));
+  assert.ok(gameLua.includes('method("Game", "IsErased"') && gameLua.includes('0x6774c'),
+    'Game:IsErased reads verified Game::_erasedEntities at 0x6774c');
+  assert.ok(gameLua.includes('method("EntityFamiliar", "GetMultiplier"')
+    && gameLua.includes('0x007706e0') && gameLua.includes('0x009305f0') && gameLua.includes('0x007cb6e0'),
+    'EntityFamiliar:GetMultiplier mirrors verified 0x0060dc40');
+  assert.ok(gameLua.includes('T.static(EntityPickup, "EntityPickup", "GetRandomPickupVelocity"')
+    && gameLua.includes('call(0x006ee440,'),
+    'EntityPickup.GetRandomPickupVelocity static registration & Isaac::GetRandomPickupVelocity VA');
+
+  // Sprite overlay helpers & EntityPlayer:GetHeldEntity
+  assert.ok(spriteLua.includes('overlay_event("IsOverlayEventTriggered", 0x0040add0)'));
+  assert.ok(spriteLua.includes('overlay_event("WasOverlayEventTriggered", 0x0040ae70)'));
+  assert.ok(spriteLua.includes('method("Sprite", "StopOverlay"') && spriteLua.includes('method("Sprite", "ContinueOverlay"'));
+  assert.ok(playerLua.includes('method(P, "GetHeldEntity"') && playerLua.includes('+ 0x1410'),
+    'EntityPlayer:GetHeldEntity uses verified v1.9.7.17 offset 0x1410 (0x140c + 4)');
+});

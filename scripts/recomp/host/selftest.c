@@ -56,6 +56,27 @@ static int selftest_ix_getter(lua_State *L) {
     lua_pushstring(L, "got");
     return 1;
 }
+static int selftest_ix_getter2(lua_State *L) {
+    (void)L;
+    lua_pushstring(L, "got2");
+    return 1;
+}
+static int selftest_ec_index_helper(lua_State *L) {
+    extern int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
+                                             void **getter_uv0, int *was_endclass);
+    lua_CFunction gfn = NULL;
+    void *guv = NULL;
+    int was_ec = 0;
+    int kind = isaac_lua_endclass_index_fast(L, &gfn, &guv, &was_ec);
+    if (kind == 1) {
+        lua_pushvalue(L, 1);
+        lua_call(L, 1, 1);
+        return 1;
+    }
+    if (kind == 0 || kind == 2) return 1;
+    lua_pushnil(L);
+    return 1;
+}
 /* a getter that makes a new value userdata the way luabridge does: a pointer
  * to its own storage first, then the value */
 static int selftest_ix_selfptr(lua_State *L) {
@@ -1462,6 +1483,34 @@ static void test_input_edges(void) {
           "render gate (press): and its present is paced like any drawn in-between frame (asked once)");
     check(isaac_render_gate_decide_input(161.0, 1, 3u, 1) == 0 && isaac_render_gate_kept() == 1u,
           "render gate (press): a later pass before the next tick is drawn anyway and keeps nothing more");
+    /* Release 33: heavy-frame phase hint for Lua GC + Node limiter-skip default */
+    {
+        isaac_render_gate_reset();
+        check(isaac_web_frame_limiter_skip() == 0,
+              "frame limiter skip: off on non-web builds");
+        check(isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after reset");
+        isaac_render_gate_resumed(0.0);
+        isaac_render_gate_decide_input(5.0, 1, 1u, 0);        /* first sighting */
+        isaac_render_gate_presenting(8.0);
+        isaac_render_gate_resumed(16.0);
+        isaac_render_gate_decide_input(21.0, 1, 2u, 0);       /* tick (update 5 ms) */
+        check(isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after tick (upcoming pass is light odd frame)");
+        isaac_render_gate_presenting(24.0);                   /* render 3 ms */
+        isaac_render_gate_resumed(32.0);
+        check(isaac_render_gate_decide_input(33.0, 1, 2u, 0) == 0 && isaac_render_gate_next_is_heavy() == 1,
+              "render gate next_is_heavy: 1 after drawn odd frame (upcoming pass is heavy tick)");
+        check(isaac_render_gate_decide_input(49.0, 1, 2u, 0) == 0 && isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 on paused/repeated non-tick pass (no GC starvation)");
+        isaac_render_gate_resumed(50.0);
+        isaac_render_gate_decide_input(65.0, 1, 3u, 0);       /* heavy tick */
+        isaac_render_gate_presenting(85.0);                   /* 20 ms render -> forces odd skip */
+        isaac_render_gate_resumed(86.0);
+        check(isaac_render_gate_decide_input(87.0, 1, 3u, 0) == 1 && isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after skipped odd frame (30 fps fallback never starves GC)");
+        isaac_render_gate_reset();
+    }
 
     /* off the devices: the input manager's vector at [0x00c57b18 + 8, + 0xc) */
     {
@@ -5228,9 +5277,149 @@ int main(int argc, char **argv) {
               "gc: with pct 0 a step with little garbage is made as asked");
         luaL_dostring(L, "__gc_live = nil");
         lua_gc(L, LUA_GCSETPAUSE, 200);                    /* set_pct(25) made it 125 */
-        isaac_lua_gc_set_budget(2.0);
+        isaac_lua_gc_set_budget(1.4);
         lua_gc(L, LUA_GCRESTART, 0);
         lua_settop(L, 0);
+    }
+
+    /* Release 33: odd-frame Lua GC deferral, wrapped EndClass __index cache
+     * (g_lb_ec_cache), and small-object Lua slab allocator. */
+    {
+        extern int isaac_lua_gc(lua_State *L, int what, int data);
+        extern void isaac_lua_gc_set_pct(int pct);
+        extern void isaac_lua_gc_set_budget(double ms);
+        extern int isaac_lua_gc_last_step(void);
+        extern int isaac_lua_gc_last_slices(void);
+        extern uint32_t isaac_lua_gc_heavy_deferred(void);
+        extern int isaac_lua_gc_paused(lua_State *L);
+        extern void isaac_lua_native_set_mode(int mode);
+        extern uint32_t isaac_lua_ec_cache_hits(void);
+        extern void isaac_lua_slab_counts(uint32_t out[3]);
+
+        /* 1. Odd-frame Lua GC deferral */
+        lua_gc(L, LUA_GCSTOP, 0);
+        isaac_lua_gc_set_budget(1e9);
+        luaL_dostring(L, "__r33_live = {} for i = 1, 2000 do __r33_live[i] = { i } end");
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        isaac_lua_gc_set_pct(25);
+        isaac_render_gate_reset();
+        isaac_lua_gc(L, LUA_GCSTEP, 10000); /* establish base_kb */
+        /* Put render gate into next_is_heavy() == 1 (after drawn odd frame) */
+        isaac_render_gate_resumed(0.0);
+        isaac_render_gate_decide_input(4.0, 1, 10u, 0);
+        isaac_render_gate_presenting(7.0);
+        isaac_render_gate_resumed(16.0);
+        isaac_render_gate_decide_input(20.0, 1, 11u, 0);
+        isaac_render_gate_presenting(23.0);
+        isaac_render_gate_resumed(32.0);
+        isaac_render_gate_decide_input(33.0, 1, 11u, 0);
+        check(isaac_render_gate_next_is_heavy() == 1, "r33 gc: render gate signals upcoming heavy tick");
+        /* Allocate >25% but <50% garbage (past 1x room, under 2x room) */
+        uint32_t gc0[4];
+        extern void isaac_lua_gc_counts(uint32_t out[4]);
+        extern int isaac_lua_gc_room(int base_kb, int pct);
+        isaac_lua_gc_counts(gc0);
+        const int r33_base = (int)gc0[3], r33_room = isaac_lua_gc_room(r33_base, 25);
+        int it = 0;
+        while (lua_gc(L, LUA_GCCOUNT, 0) - r33_base < r33_room * 120 / 100 && it++ < 50000)
+            luaL_dostring(L, "for i = 1, 50 do local t = { i } end");
+        const uint32_t hd0 = isaac_lua_gc_heavy_deferred();
+        int rd = isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(rd == 0 && isaac_lua_gc_heavy_deferred() == hd0 + 1u &&
+              isaac_lua_gc_last_step() == 0 && isaac_lua_gc_last_slices() == 0,
+              "r33 gc: normal GC step defers cleanly before heavy even tick");
+        /* Next tick -> light odd frame upcoming -> GC runs! */
+        isaac_render_gate_resumed(48.0);
+        isaac_render_gate_decide_input(52.0, 1, 12u, 0);
+        check(isaac_render_gate_next_is_heavy() == 0, "r33 gc: tick frame signals upcoming light odd frame");
+        isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(isaac_lua_gc_last_step() >= 64 && isaac_lua_gc_last_slices() >= 1,
+              "r33 gc: deferred GC runs on the light odd frame");
+        /* Push heap past 2x room while next_is_heavy()==1: must NOT defer (emergency safety) */
+        isaac_render_gate_presenting(55.0);
+        isaac_render_gate_resumed(64.0);
+        isaac_render_gate_decide_input(65.0, 1, 12u, 0);
+        check(isaac_render_gate_next_is_heavy() == 1, "r33 gc: back in heavy-upcoming state");
+        it = 0;
+        while (lua_gc(L, LUA_GCCOUNT, 0) - r33_base < r33_room * 220 / 100 && it++ < 100000)
+            luaL_dostring(L, "for i = 1, 50 do local t = { i, i } end");
+        const uint32_t hd1 = isaac_lua_gc_heavy_deferred();
+        isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(isaac_lua_gc_heavy_deferred() == hd1 && isaac_lua_gc_last_step() == 10000,
+              "r33 gc: over-2x heap growth bypasses heavy-frame deferral");
+        isaac_render_gate_reset();
+        luaL_dostring(L, "__r33_live = nil");
+        isaac_lua_gc_set_pct(0);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_gc(L, LUA_GCSETPAUSE, 200);
+        isaac_lua_gc_set_budget(1.4);
+        lua_gc(L, LUA_GCRESTART, 0);
+        lua_settop(L, 0);
+
+        /* 2. Wrapped EndClass __index cache (g_lb_ec_cache) mimics REPENTOGON */
+        isaac_lua_native_set_mode(1);
+        lua_pushcfunction(L, selftest_ix_cf);      lua_setglobal(L, "__r33_cf");
+        lua_pushcfunction(L, selftest_ix_getter);  lua_setglobal(L, "__r33_get1");
+        lua_pushcfunction(L, selftest_ix_getter2); lua_setglobal(L, "__r33_get2");
+        lua_newtable(L);
+        lua_pushinteger(L, 123); lua_setfield(L, -2, "NmVal");
+        lua_pushvalue(L, -1);    lua_setglobal(L, "__r33_nm");
+        lua_pushcclosure(L, selftest_ec_index_helper, 1);
+        lua_setglobal(L, "__r33_ec");
+        luaL_dostring(L,
+            "__r33_parent = { ParentMethod = __r33_cf, __propget = { ParentProp = __r33_get1 } }\n"
+            "__r33_mt = { __parent = __r33_parent, __propget = {} }\n"
+            "__r33_mt.__index = function(self, k)\n"
+            "  if k == 'RgonOnly' then return 777 end\n"
+            "  return __r33_ec(self, k)\n"
+            "end\n");
+        lua_newuserdata(L, 8);
+        lua_getglobal(L, "__r33_mt");
+        lua_setmetatable(L, -2);
+        lua_setglobal(L, "__r33_u");
+        /* Cold pass: populates g_lb_ec_cache despite Lua wrapper mt.__index != ec */
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_cf), __r33_u.ParentProp");
+        check(lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 123 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got") == 0,
+              "r33 ec_cache: cold lookup through REPENTOGON-style Lua wrapper returns exact values");
+        lua_settop(L, 0);
+        /* Warm pass: must hit g_lb_ec_cache for all 3 EndClass/parent/getter keys without bypassing RgonOnly */
+        const uint32_t h0 = isaac_lua_ec_cache_hits();
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_cf), __r33_u.ParentProp");
+        const uint32_t h1 = isaac_lua_ec_cache_hits();
+        check(h1 >= h0 + 3u && lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 123 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got") == 0,
+              "r33 ec_cache: warm lookup hits g_lb_ec_cache for nm/parent/propget while preserving outer wrapper");
+        lua_settop(L, 0);
+        /* Mutation invalidation on nm, parent.__propget, and parent */
+        luaL_dostring(L, "__r33_nm.NmVal = 456 __r33_parent.__propget.ParentProp = __r33_get2 __r33_parent.ParentMethod = __r33_get2");
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_get2), __r33_u.ParentProp");
+        check(lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 456 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got2") == 0,
+              "r33 ec_cache: mutating monitored nm/parent/__propget immediately invalidates cache");
+        lua_settop(L, 0);
+        luaL_dostring(L, "__r33_u, __r33_mt, __r33_parent, __r33_nm, __r33_ec, __r33_cf, __r33_get1, __r33_get2 = nil");
+
+        /* 3. Small-object Lua slab allocator: churn + cross-class realloc data integrity */
+        uint32_t sc0[3], sc1[3];
+        isaac_lua_slab_counts(sc0);
+        luaL_dostring(L,
+            "local ok = true\n"
+            "for round = 1, 200 do\n"
+            "  local t = {}\n"
+            "  for j = 1, 20 do t[j] = round * 31 + j end\n"
+            "  for j = 1, 20 do if t[j] ~= round * 31 + j then ok = false end end\n"
+            "end\n"
+            "return ok");
+        int realloc_ok = lua_toboolean(L, -1);
+        lua_settop(L, 0);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        luaL_dostring(L, "local s = 0 for i = 1, 300 do local t = { i, i+1 } s = s + t[1] end return s");
+        lua_Integer sum_ok = lua_tointeger(L, -1);
+        lua_settop(L, 0);
+        isaac_lua_slab_counts(sc1);
+        check(realloc_ok && sum_ok == 45150 && sc1[0] > sc0[0],
+              "r33 lua slab: small-object reuse hits slab and preserves cross-class realloc contents");
     }
 
     tl = isaac_lua_trampolines_used();
@@ -5239,6 +5428,12 @@ int main(int argc, char **argv) {
     imp_lua5_3_3r__lua_close(&lc);
     check(tl == 5 && isaac_lua_trampolines_used() == tl,   /* round 114: the __gc of the native-finalizer block is the fifth */
           "trampoline pool survives lua_close");
+    {
+        extern void isaac_lua_slab_counts(uint32_t out[3]);
+        uint32_t sc[3];
+        isaac_lua_slab_counts(sc);
+        check(sc[2] == 0u, "r33 lua slab: lua_close flushes all parked slab slots (zero leak)");
+    }
     isaac_guest_free(scratch);
     isaac_lua_report();
 #  undef LFRAME

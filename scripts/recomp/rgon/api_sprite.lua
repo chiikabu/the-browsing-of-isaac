@@ -200,3 +200,35 @@ local function null(name, state)
 end
 null("GetNullFrame", STATE)
 null("GetOverlayNullFrame", OVERLAY)
+
+-- Overlay event and playback controls (AnimationState at ANM2 + 0x50):
+--   AnimationState::IsEventTriggered(const char*)  = 0x0040add0 (ret 4)
+--   AnimationState::WasEventTriggered(const char*) = 0x0040ae70 (ret 4)
+--   AnimationState::Rewind()                       = 0x0040a1b0
+--   AnimationState fields: +0x04 _animData, +0x10 _animFrame (f32), +0x14 _isPlaying (bool)
+local function overlay_event(name, va)
+  method("Sprite", name, function(self, event_name)
+    if type(event_name) ~= "string" then error("bad argument #1 to '" .. name .. "' (string expected, got " .. type(event_name) .. ")", 2) end
+    local a = this(self, name)
+    local s = B.alloc(#event_name + 1)
+    for i = 1, #event_name do w8(s + i - 1, event_name:byte(i)) end
+    w8(s + #event_name, 0)
+    local hit = (call(va, a + OVERLAY, s) & 0xff) ~= 0
+    B.free(s)
+    return hit
+  end)
+end
+overlay_event("IsOverlayEventTriggered", 0x0040add0)
+overlay_event("WasOverlayEventTriggered", 0x0040ae70)
+
+method("Sprite", "StopOverlay", function(self)
+  local ov = this(self, "StopOverlay") + OVERLAY
+  if r32(ov + 4) ~= 0 then w8(ov + 0x14, 0) end
+end)
+method("Sprite", "ContinueOverlay", function(self)
+  local ov = this(self, "ContinueOverlay") + OVERLAY
+  if r32(ov + 4) ~= 0 then
+    if rf32(ov + 0x10) < 0 then call(0x0040a1b0, ov) end
+    w8(ov + 0x14, 1)
+  end
+end)

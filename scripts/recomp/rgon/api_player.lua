@@ -44,6 +44,11 @@ if T.inner_sprite then
   T.inner_sprite(P, "GetBloodGushSprite", 0xee4)
   T.inner_sprite(P, "GetHeldSprite", 0xff8)
 end
+-- +4: Entity_Player::_heldEntity at 0x1410 (REPENTOGON's 0x140c + 4; verified in
+-- TryHoldEntity 0x007d217c and ThrowHeldEntity 0x007d247d)
+method(P, "GetHeldEntity", function(self)
+  return wrap("Entity", r32(this(self, "GetHeldEntity") + 0x1410))
+end)
 -- +8
 field(P, "GetDonateLuck", "SetDonateLuck", 0x1530 + 8, "i32")
 -- +12

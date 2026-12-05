@@ -60,6 +60,7 @@ static char g_lb_anchor_key;
 #define LB_GCL_CACHE  256u
 #define LB_UDMT_CACHE 64u
 #define LB_IX_CACHE   1024u
+#define LB_EC_CACHE   1024u
 #define LB_CLASSFLAG_VA 0x00c7f4b8u
 
 enum {
@@ -97,6 +98,26 @@ static struct {
     lua_CFunction gfn;
     void *guv;
 } g_lb_ix_cache[LB_IX_CACHE];
+/* Release 33: EndClass / luabridge __index cache keyed by (nm, mt, TString*)
+ * for classes whose mt0.__index is wrapped by REPENTOGON (or a mod), where
+ * lb_tm_matches_ci(L, mt0) is false so g_lb_ix_cache cannot intercept at lvm.c
+ * level. Consulted ONLY once control is already inside lb_endclass_index_native
+ * or lb_index_native, and auto-invalidated via g_lb_cache_epoch on any mutation
+ * or GC free of nm, mt, or __propget. */
+static struct {
+    const Table *nm;
+    const Table *mt;
+    const TString *key;
+    uint32_t epoch;
+    uint8_t kind;
+    uint8_t was_ec;
+    TValue val;
+    lua_CFunction gfn;
+    void *guv;
+} g_lb_ec_cache[LB_EC_CACHE];
+static uint32_t g_lb_ec_hits;
+
+uint32_t isaac_lua_ec_cache_hits(void) { return g_lb_ec_hits; }
 
 static inline unsigned lb_ix_hash(const Table *mt, const TString *key) {
     return (unsigned)((((uintptr_t)mt >> 4) * 2654435761u ^
@@ -104,11 +125,19 @@ static inline unsigned lb_ix_hash(const Table *mt, const TString *key) {
                        (unsigned)key->hash) & (LB_IX_CACHE - 1u));
 }
 
+static inline unsigned lb_ec_hash(const Table *nm, const Table *mt, const TString *key) {
+    return (unsigned)((((uintptr_t)nm >> 4) * 2654435761u ^
+                       ((uintptr_t)mt >> 4) * 2246822519u ^
+                       ((uintptr_t)key >> 3) * 3266489917u ^
+                       (unsigned)key->hash) & (LB_EC_CACHE - 1u));
+}
+
 void isaac_lua_cache_invalidate(void) {
     if (++g_lb_cache_epoch == 0u) {
         memset(g_lb_gcl_cache, 0, sizeof g_lb_gcl_cache);
         memset(g_lb_udmt_cache, 0, sizeof g_lb_udmt_cache);
         memset(g_lb_ix_cache, 0, sizeof g_lb_ix_cache);
+        memset(g_lb_ec_cache, 0, sizeof g_lb_ec_cache);
         g_lb_cache_epoch = 1u;
     }
 }
@@ -331,6 +360,24 @@ static inline void lb_ix_monitor_and_store(Table *mt0, TString *ks, uint8_t kind
     g_lb_ix_cache[ch].guv = guv;
 }
 
+static inline void lb_ec_monitor_and_store(const Table *nm, const Table *mt0, const TString *ks,
+                                           uint8_t kind, uint8_t was_ec,
+                                           const TValue *val, lua_CFunction gfn, void *guv,
+                                           Table **mon, unsigned n_mon) {
+    for (unsigned i = 0; i < n_mon; ++i)
+        mon[i]->flags |= cast_byte(LUA_TABLE_LB_MONITORED);
+    const unsigned ch = lb_ec_hash(nm, mt0, ks);
+    g_lb_ec_cache[ch].nm = nm;
+    g_lb_ec_cache[ch].mt = mt0;
+    g_lb_ec_cache[ch].key = ks;
+    g_lb_ec_cache[ch].epoch = g_lb_cache_epoch;
+    g_lb_ec_cache[ch].kind = kind;
+    g_lb_ec_cache[ch].was_ec = was_ec;
+    g_lb_ec_cache[ch].val = *val;
+    g_lb_ec_cache[ch].gfn = gfn;
+    g_lb_ec_cache[ch].guv = guv;
+}
+
 /* Direct read-only luabridge __index lookup (0x0085cd40), with optional extra
  * monitored table (EndClass newMeta) and auto-invalidated positive caching.
  * Returns 0=IX_DIRECT, 1=IX_GETTER, 2=IX_NIL, 3=IX_GUEST. */
@@ -355,17 +402,18 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
     TString *const ks = is_shr ? tsvalue(key) : NULL;
     Table *const mt0 = mt;
     const int allow_cache = (is_ud && is_shr && isaac_lua_vm_cache_enabled());
-    if (allow_cache) {
-        const unsigned ch = lb_ix_hash(mt0, ks);
-        if (g_lb_ix_cache[ch].epoch == g_lb_cache_epoch &&
-            g_lb_ix_cache[ch].mt == mt0 &&
-            g_lb_ix_cache[ch].key == ks &&
-            lb_tm_matches_ci(L, mt0)) {
-            setobj2s(L, L->top, &g_lb_ix_cache[ch].val);
+    if (allow_cache && extra_mon == NULL) {
+        const unsigned ec = lb_ec_hash(NULL, mt0, ks);
+        if (g_lb_ec_cache[ec].epoch == g_lb_cache_epoch &&
+            g_lb_ec_cache[ec].nm == NULL &&
+            g_lb_ec_cache[ec].mt == mt0 &&
+            g_lb_ec_cache[ec].key == ks) {
+            ++g_lb_ec_hits;
+            setobj2s(L, L->top, &g_lb_ec_cache[ec].val);
             L->top++;
-            if (g_lb_ix_cache[ch].kind == LB_IX_GETTER) {
-                if (getter_fn) *getter_fn = g_lb_ix_cache[ch].gfn;
-                if (getter_uv0) *getter_uv0 = g_lb_ix_cache[ch].guv;
+            if (g_lb_ec_cache[ec].kind == LB_IX_GETTER) {
+                if (getter_fn) *getter_fn = g_lb_ec_cache[ec].gfn;
+                if (getter_uv0) *getter_uv0 = g_lb_ec_cache[ec].guv;
                 return 1; /* IX_GETTER */
             }
             return 0; /* IX_DIRECT */
@@ -385,9 +433,13 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
         }
         const TValue *v = is_shr ? luaH_getshortstr(mt, ks) : luaH_get(mt, key);
         if (ttislcf(v) || ttisCclosure(v)) {
-            if (mon_ok && lb_tm_matches_ci(L, mt0))
-                lb_ix_monitor_and_store(mt0, ks, LB_IX_VAL, v, NULL, NULL,
-                                        LB_FASTPROP_NONE, 0u, mon, n_mon);
+            if (mon_ok) {
+                lb_ec_monitor_and_store(extra_mon, mt0, ks, LB_IX_VAL, 0u, v, NULL, NULL,
+                                        mon, n_mon);
+                if (lb_tm_matches_ci(L, mt0))
+                    lb_ix_monitor_and_store(mt0, ks, LB_IX_VAL, v, NULL, NULL,
+                                            LB_FASTPROP_NONE, 0u, mon, n_mon);
+            }
             setobj2s(L, L->top, v);
             L->top++;
             return 0; /* IX_DIRECT */
@@ -414,19 +466,23 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
             }
             if (getter_fn) *getter_fn = gfn;
             if (getter_uv0) *getter_uv0 = guv;
-            if (mon_ok && lb_tm_matches_ci(L, mt0)) {
-                uint8_t fp = LB_FASTPROP_NONE;
-                uint32_t prop_off = 0u, cls_key = 0u;
-                isaac_lua_classify_getter(gfn, guv, &fp, &prop_off, &cls_key);
-                if (fp != LB_FASTPROP_NONE) {
-                    unsigned saved_n = n_mon;
-                    if (!lb_mt_derives_from(L, mt0, cls_key, mon, &n_mon, 24u)) {
-                        n_mon = saved_n;
-                        fp = LB_FASTPROP_NONE;
+            if (mon_ok) {
+                lb_ec_monitor_and_store(extra_mon, mt0, ks, LB_IX_GETTER, 0u, v, gfn, guv,
+                                        mon, n_mon);
+                if (lb_tm_matches_ci(L, mt0)) {
+                    uint8_t fp = LB_FASTPROP_NONE;
+                    uint32_t prop_off = 0u, cls_key = 0u;
+                    isaac_lua_classify_getter(gfn, guv, &fp, &prop_off, &cls_key);
+                    if (fp != LB_FASTPROP_NONE) {
+                        unsigned saved_n = n_mon;
+                        if (!lb_mt_derives_from(L, mt0, cls_key, mon, &n_mon, 24u)) {
+                            n_mon = saved_n;
+                            fp = LB_FASTPROP_NONE;
+                        }
                     }
+                    lb_ix_monitor_and_store(mt0, ks, LB_IX_GETTER, v, gfn, guv,
+                                            fp, prop_off, mon, n_mon);
                 }
-                lb_ix_monitor_and_store(mt0, ks, LB_IX_GETTER, v, gfn, guv,
-                                        fp, prop_off, mon, n_mon);
             }
             setobj2s(L, L->top, v);
             L->top++;
@@ -467,9 +523,9 @@ int isaac_lua_endclass_lookup(lua_State *L) {
     return 1;
 }
 
-/* Combined EndClass + luabridge __index fastpath with unified (mt, TString*)
- * cache hit/population. Returns 0=IX_DIRECT, 1=IX_GETTER, 2=IX_NIL, 3=IX_GUEST.
- * Sets *was_endclass = 1 when served from newMeta. */
+/* Combined EndClass + luabridge __index fastpath with unified (nm, mt, TString*)
+ * and (mt, TString*) cache hit/population. Returns 0=IX_DIRECT, 1=IX_GETTER,
+ * 2=IX_NIL, 3=IX_GUEST. Sets *was_endclass = 1 when served from newMeta. */
 int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
                                   void **getter_uv0, int *was_endclass) {
     if (was_endclass) *was_endclass = 0;
@@ -488,29 +544,34 @@ int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
     TString *const ks = is_shr ? tsvalue(key) : NULL;
     Table *mt0 = is_ud ? uvalue(obj)->metatable : NULL;
     if (mt0 && is_shr && isaac_lua_vm_cache_enabled()) {
-        const unsigned ch = lb_ix_hash(mt0, ks);
-        if (g_lb_ix_cache[ch].epoch == g_lb_cache_epoch &&
-            g_lb_ix_cache[ch].mt == mt0 &&
-            g_lb_ix_cache[ch].key == ks &&
-            lb_tm_matches_ci(L, mt0)) {
-            setobj2s(L, L->top, &g_lb_ix_cache[ch].val);
+        const unsigned ec = lb_ec_hash(nm, mt0, ks);
+        if (g_lb_ec_cache[ec].epoch == g_lb_cache_epoch &&
+            g_lb_ec_cache[ec].nm == nm &&
+            g_lb_ec_cache[ec].mt == mt0 &&
+            g_lb_ec_cache[ec].key == ks) {
+            ++g_lb_ec_hits;
+            setobj2s(L, L->top, &g_lb_ec_cache[ec].val);
             L->top++;
-            if (g_lb_ix_cache[ch].kind == LB_IX_GETTER) {
-                if (getter_fn) *getter_fn = g_lb_ix_cache[ch].gfn;
-                if (getter_uv0) *getter_uv0 = g_lb_ix_cache[ch].guv;
+            if (g_lb_ec_cache[ec].kind == LB_IX_GETTER) {
+                if (getter_fn) *getter_fn = g_lb_ec_cache[ec].gfn;
+                if (getter_uv0) *getter_uv0 = g_lb_ec_cache[ec].guv;
                 return 1; /* IX_GETTER */
             }
+            if (was_endclass && g_lb_ec_cache[ec].was_ec) *was_endclass = 1;
             return 0; /* IX_DIRECT */
         }
     }
     const TValue *v = is_shr ? luaH_getshortstr(nm, ks) : luaH_get(nm, key);
     if (!l_isfalse(v)) {
-        if (mt0 && is_shr && isaac_lua_vm_cache_enabled() &&
-            mt0->metatable == NULL && nm->metatable == NULL &&
-            lb_tm_matches_ci(L, mt0)) {
-            Table *mon[2] = { mt0, nm };
-            lb_ix_monitor_and_store(mt0, ks, LB_IX_VAL, v, NULL, NULL,
-                                    LB_FASTPROP_NONE, 0u, mon, 2u);
+        if (mt0 && is_shr && isaac_lua_vm_cache_enabled() && nm->metatable == NULL) {
+            Table *ec_mon[1] = { nm };
+            lb_ec_monitor_and_store(nm, mt0, ks, LB_IX_VAL, 1u, v, NULL, NULL,
+                                    ec_mon, 1u);
+            if (mt0->metatable == NULL && lb_tm_matches_ci(L, mt0)) {
+                Table *ix_mon[2] = { mt0, nm };
+                lb_ix_monitor_and_store(mt0, ks, LB_IX_VAL, v, NULL, NULL,
+                                        LB_FASTPROP_NONE, 0u, ix_mon, 2u);
+            }
         }
         setobj2s(L, L->top, v);
         L->top++;

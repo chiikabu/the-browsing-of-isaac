@@ -107,15 +107,24 @@ void imp_gdi32__DescribePixelFormat(CpuState *restrict cpu) {
 
 /* HGLRC wglCreateContext(HDC) */
 #ifdef ISAAC_WEB
+#include <stdlib.h>
 #include <emscripten/html5.h>
 static EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_web_ctx;
 static int web_context_ready(void) {
     if (g_web_ctx) return 1;
+    /* Release 33: default preserveDrawingBuffer=0 unlocks Chrome/ANGLE zero-copy
+     * swapchain flips and hardware overlay promotion (GetPixel 0x00a69760 always
+     * binds an offscreen FBO, web_present_readback reads FBO 0 synchronously
+     * before yielding, and portrait #ambient copies synchronously in present).
+     * ISAAC_GL_PRESERVE_BUF=1 restores preserveDrawingBuffer=1 for A/B/debug. */
+    const char *pb = getenv("ISAAC_GL_PRESERVE_BUF");
+    int preserve = (pb && *pb && *pb != '0') ? 1 : 0;
     EmscriptenWebGLContextAttributes at;
     emscripten_webgl_init_context_attributes(&at);
     at.majorVersion = 2; at.minorVersion = 0;
     at.alpha = 0; at.depth = 1; at.stencil = 1; at.antialias = 0;
-    at.premultipliedAlpha = 0; at.preserveDrawingBuffer = 1;
+    at.premultipliedAlpha = 0; at.preserveDrawingBuffer = preserve;
+    at.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
     at.enableExtensionsByDefault = 1;
     g_web_ctx = emscripten_webgl_create_context("#canvas", &at);
     if (g_web_ctx <= 0) {
@@ -124,7 +133,7 @@ static int web_context_ready(void) {
         return 0;
     }
     emscripten_webgl_make_context_current(g_web_ctx);
-    isaac_log("[isaac][gl] WebGL2 context created on #canvas");
+    isaac_log("[isaac][gl] WebGL2 context created on #canvas (preserveDrawingBuffer=%d, high-performance)", preserve);
     return 1;
 }
 int isaac_web_gl_ready(void) { return web_context_ready(); }

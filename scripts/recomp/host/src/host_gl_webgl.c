@@ -86,6 +86,7 @@ void isaac_gl_vertex_attrib_pointer(GLuint index, GLint size, GLenum type,
 void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type, uint32_t indices_va);
 void isaac_gl_draw_arrays_instanced(GLenum mode, GLint first, GLsizei count, GLsizei prims);
 void isaac_gl_flush_batch(void);
+void isaac_gl_unbind_vao(void);
 int  isaac_gl_batch_active(void);
 int  isaac_gl_batch_active_tex(uint32_t unit);
 int  isaac_gl_batch_bind_tex(uint32_t target, uint32_t name);
@@ -863,6 +864,7 @@ GLFN(glDisableVertexAttribArray) {
     isaac_gl_disable_vertex_attrib_array(A(0));
     if (isaac_gl_attr_deferred(A(0))) RET0;      /* round 107: the draw sends the difference */
     isaac_gl_flush_batch();
+    isaac_gl_unbind_vao();
     if (A(0) < GLS_ATTRIBS) {
         if (gls_attrib_known[A(0)] && !gls_attrib_on[A(0)]) { ++gls_skip_attrib; RET0; }
         gls_attrib_known[A(0)] = 1; gls_attrib_on[A(0)] = 0;
@@ -902,6 +904,7 @@ GLFN(glEnableVertexAttribArray) {
     isaac_gl_enable_vertex_attrib_array(A(0));
     if (isaac_gl_attr_deferred(A(0))) RET0;      /* round 107: the draw sends the difference */
     isaac_gl_flush_batch();
+    isaac_gl_unbind_vao();
     if (A(0) < GLS_ATTRIBS) {
         if (gls_attrib_known[A(0)] && gls_attrib_on[A(0)]) { ++gls_skip_attrib; RET0; }
         gls_attrib_known[A(0)] = 1; gls_attrib_on[A(0)] = 1;
@@ -1031,6 +1034,9 @@ static int rp_mode(void) {                    /* 0 sync, 1 async, 2 async + a ch
 /* the reads that have completed, oldest first, so the newest is kept */
 static void rp_harvest(void) {
     if (!g_rp_inflight) return;
+    /* Release 33: defer fence polling for 2 presents after rp_issue() so we do
+     * not burn IPC round-trips polling an in-flight GPU frame (unless CHECK=1). */
+    if (rp_mode() == 1 && (g_present_count - g_rp_last_present) < 2u) return;
     for (unsigned k = 0; k < RP_RING; ++k) {
         unsigned s = (g_rp_next + k) % RP_RING;
         if (!g_rp_fence[s]) continue;
@@ -1049,12 +1055,12 @@ static void rp_harvest(void) {
     }
 }
 static void rp_issue(GLint x, GLint y) {
-    /* Release 31: Entity_Player::Update samples the 1x1 pixel under the player
-     * every walking tick, while only footprint/sprite tint uses it (~every 6
-     * ticks). Skip re-issuing PBO+fenceSync while a fence is in flight or fewer
-     * than 6 frames have presented since the last read (unless CHECK=1). Also
-     * avoids flushing the GL command batch on throttled ticks. */
-    if (rp_mode() == 1 && (g_rp_inflight > 0u || (g_present_count - g_rp_last_present) < 6u)) {
+    /* Release 31 + 33: Entity_Player::Update samples the 1x1 pixel under the
+     * player every walking tick, while only cosmetic footprint/sprite tint uses
+     * it (~every 6 ticks, blended halfway). Throttle PBO+fenceSync to <= 4 Hz
+     * (15 presents) while no fence is in flight (unless CHECK=1) to cut
+     * synchronous GPU-process getBufferSubData/fenceSync IPC stalls by 2.5x. */
+    if (rp_mode() == 1 && (g_rp_inflight > 0u || (g_present_count - g_rp_last_present) < 15u)) {
         ++g_rp_throttled;
         return;
     }
