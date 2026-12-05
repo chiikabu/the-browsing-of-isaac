@@ -487,10 +487,10 @@ export function createMenuTag(opts) {
   const atPos = () => (typeof opts.at === 'function' ? opts.at() : opts.at);
   const rect = () => { const [w, h] = A.menu && A.menu.rects.widget ? A.menu.rects.widget.slice(2) : [144, 96]; const [x, y] = atPos(); return { x, y, w, h }; };
   const draw = () => {
-    if (!st.shown || !M.isReady() || !A.widget) { el.hidden = true; return; }
+    if (!st.shown || !M.isReady() || !A.widget) { if (!el.hidden) el.hidden = true; return; }
     const [x, y] = atPos();
     const lines = opts.lines(), key = `${x}:${y}|${lines.join('|')}`;
-    el.hidden = false;
+    if (el.hidden) el.hidden = false;
     if (key === st.key) return;
     st.key = key;
     const [sx, sy, sw, sh] = A.menu.rects.widget;
@@ -511,7 +511,9 @@ export function createMenuTag(opts) {
   return {
     // the screen the engine is on; `when(id)` decides
     setShown(on) {
-      st.shown = !!on;
+      const next = !!on;
+      if (!next && !st.shown) return;
+      st.shown = next;
       if (st.shown && !M.isReady()) { load().then(draw).catch(() => {}); return; }
       draw();
     },

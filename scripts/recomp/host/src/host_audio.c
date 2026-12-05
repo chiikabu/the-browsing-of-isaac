@@ -50,6 +50,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -122,8 +125,27 @@ __attribute__((weak)) void isaac_audio_backend_drop_buffer(uint32_t id) { (void)
 
 /* The clock the model advances on: the wall clock, unless a test overrides
  * it (the selftest links a settable one so the retire logic is checked at
- * exact instants rather than by sleeping). */
-__attribute__((weak)) double isaac_audio_clock_ms(void) { return emscripten_get_now(); }
+ * exact instants rather than by sleeping). The default caches the wall clock
+ * across tight alGetSourcei polling bursts (invalidated on state changes,
+ * uploads, sleeps, and frame presents, and refreshed at least every 64 polls)
+ * to eliminate ~97% of Wasm->JS performance.now() crossings. */
+static double g_audio_clock_cache;
+static uint32_t g_audio_clock_uses;
+
+void isaac_audio_clock_invalidate(void) { g_audio_clock_uses = 0u; }
+void isaac_audio_clock_seed(double now) {
+    g_audio_clock_cache = now;
+    g_audio_clock_uses = 64u;
+}
+__attribute__((weak)) double isaac_audio_clock_ms(void) {
+    if (g_audio_clock_uses == 0u) {
+        g_audio_clock_cache = emscripten_get_now();
+        g_audio_clock_uses = 64u;
+        return g_audio_clock_cache;
+    }
+    --g_audio_clock_uses;
+    return g_audio_clock_cache;
+}
 
 /* ---- objects ------------------------------------------------------------ */
 #define AL_MAX_QUEUE 64
@@ -322,6 +344,7 @@ void isaac_audio_delete_sources(uint32_t n, uint32_t va) {
 
 void isaac_audio_buffer_data(uint32_t buf, uint32_t format, uint32_t data_va,
                              uint32_t bytes, uint32_t freq) {
+    isaac_audio_clock_invalidate();
     al_buffer *b = buf_find(buf);
     if (!b) return;
     int channels = (format == AL_FORMAT_STEREO8 || format == AL_FORMAT_STEREO16) ? 2 : 1;
@@ -431,6 +454,7 @@ float isaac_audio_get_source_f(uint32_t src, uint32_t param) {
 }
 
 void isaac_audio_play(uint32_t src) {
+    isaac_audio_clock_invalidate();
     al_source *s = src_find(src);
     if (!s) return;
     src_advance(s);
@@ -476,6 +500,7 @@ void isaac_audio_play(uint32_t src) {
 }
 
 void isaac_audio_stop(uint32_t src) {
+    isaac_audio_clock_invalidate();
     al_source *s = src_find(src);
     if (!s) return;
     src_advance(s);
@@ -490,6 +515,7 @@ void isaac_audio_stop(uint32_t src) {
 }
 
 void isaac_audio_pause(uint32_t src) {
+    isaac_audio_clock_invalidate();
     al_source *s = src_find(src);
     if (!s) return;
     src_advance(s);
@@ -716,6 +742,7 @@ void isaac_audio_report(void) {
         return;
     }
     unsigned playing = 0, streams = 0;
+    isaac_audio_clock_invalidate();
     for (unsigned i = 0; i < g_nsrc; ++i) {
         src_advance(&g_src[i]);
         if (g_src[i].state == AL_PLAYING) ++playing;
@@ -733,4 +760,62 @@ void isaac_audio_report(void) {
         isaac_log("[isaac][audio] OpenAL rules refused %u unqueue(s) asking past the processed count and "
                   "%u AL_BUFFER change(s) on a playing/paused source",
                   g_stat_unqueue_refused, g_stat_bind_refused);
+}
+
+/* Deinterleave guest PCM (8- or 16-bit, mono or stereo) into planar float32
+ * channels for WebAudio upload. Scaling by 1/32768 or 1/128 is an exact power
+ * of two so every int16/uint8 value converts bit-identically to JS / 32768. */
+void isaac_audio_pcm_to_f32(const uint8_t *pcm, uint32_t frames, int channels, int bits,
+                            float *ch0, float *ch1) {
+    if (!pcm || !frames || !ch0) return;
+    if (bits == 16) {
+        const float scale = 1.0f / 32768.0f;
+        uint32_t i = 0u;
+        if (channels == 2 && ch1) {
+#ifdef __wasm_simd128__
+            const v128_t vscale = wasm_f32x4_splat(scale);
+            for (; i + 4u <= frames; i += 4u) {
+                v128_t v = wasm_v128_load(pcm + i * 4u);
+                v128_t l = wasm_i32x4_shr(wasm_i32x4_shl(v, 16), 16);
+                v128_t r = wasm_i32x4_shr(v, 16);
+                wasm_v128_store(ch0 + i, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(l), vscale));
+                wasm_v128_store(ch1 + i, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(r), vscale));
+            }
+#endif
+            for (; i < frames; ++i) {
+                int16_t s0, s1;
+                memcpy(&s0, pcm + i * 4u, 2u);
+                memcpy(&s1, pcm + i * 4u + 2u, 2u);
+                ch0[i] = (float)s0 * scale;
+                ch1[i] = (float)s1 * scale;
+            }
+        } else if (channels == 1) {
+#ifdef __wasm_simd128__
+            const v128_t vscale = wasm_f32x4_splat(scale);
+            for (; i + 8u <= frames; i += 8u) {
+                v128_t v = wasm_v128_load(pcm + i * 2u);
+                v128_t lo = wasm_i32x4_extend_low_i16x8(v);
+                v128_t hi = wasm_i32x4_extend_high_i16x8(v);
+                wasm_v128_store(ch0 + i, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(lo), vscale));
+                wasm_v128_store(ch0 + i + 4u, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(hi), vscale));
+            }
+#endif
+            for (; i < frames; ++i) {
+                int16_t s0;
+                memcpy(&s0, pcm + i * 2u, 2u);
+                ch0[i] = (float)s0 * scale;
+            }
+        }
+    } else if (bits == 8) {
+        const float scale = 1.0f / 128.0f;
+        if (channels == 2 && ch1) {
+            for (uint32_t i = 0u; i < frames; ++i) {
+                ch0[i] = (float)((int)pcm[i * 2u] - 128) * scale;
+                ch1[i] = (float)((int)pcm[i * 2u + 1u] - 128) * scale;
+            }
+        } else if (channels == 1) {
+            for (uint32_t i = 0u; i < frames; ++i)
+                ch0[i] = (float)((int)pcm[i] - 128) * scale;
+        }
+    }
 }

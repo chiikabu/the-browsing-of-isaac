@@ -126,13 +126,14 @@ function backend({ heap, trace = 0, maxLead = 3, AudioContext = FakeContext } = 
   const window = { AudioContext };
   const HEAPU8 = heap || new Uint8Array(65536);
   const HEAP16 = new Int16Array(HEAPU8.buffer, 0, HEAPU8.byteLength >>> 1);
+  const HEAPF32 = new Float32Array(HEAPU8.buffer, 0, HEAPU8.byteLength >>> 2);
   const api = {};
   for (const [name, { params, body }] of fns) {
-    const f = new Function('Module', 'HEAPU8', 'HEAP16', 'err', 'window', ...params, body);
-    api[name.replace(/^isaac_audio_js_/, '')] = (...args) => f(Module, HEAPU8, HEAP16, err, window, ...args);
+    const f = new Function('Module', 'HEAPU8', 'HEAP16', 'HEAPF32', 'err', 'window', ...params, body);
+    api[name.replace(/^isaac_audio_js_/, '')] = (...args) => f(Module, HEAPU8, HEAP16, HEAPF32, err, window, ...args);
   }
   api.init(trace, maxLead);
-  api.Module = Module; api.errs = errs; api.HEAPU8 = HEAPU8;
+  api.Module = Module; api.errs = errs; api.HEAPU8 = HEAPU8; api.HEAPF32 = HEAPF32;
   return api;
 }
 const near = (a, b, eps = 1e-6) => Math.abs(a - b) < eps;
@@ -1329,4 +1330,107 @@ test('Release 30: AudioBufferSourceNode onended, trim, and silence disconnect fi
   api.stop(20);
   assert.equal(sStream.entries[1].node, null, 'silence clears remaining stream node');
   assert.equal(sStream.gain.inputs.size, 0, 'silence disconnects remaining stream node');
+});
+
+test('Release 31: audioTap stays lazy until isaacAudioLevel() is polled and auto-stops after 5 s idle', () => {
+  const api = backend();
+  const source = readFileSync(join(web, 'boot_web.mjs'), 'utf8');
+  const start = source.indexOf('let audioTap = null;');
+  const end = source.indexOf("window.addEventListener('keydown'", start);
+  const win = {}, timers = new Set();
+  let fakeNow = 1000;
+  const origNow = performance.now;
+  performance.now = () => fakeNow;
+  try {
+    new Function('cfg', 'hooks', 'window', 'setInterval', 'clearInterval', 'log', source.slice(start, end))(
+      api.Module, {}, win, (fn) => { timers.add(fn); return fn; }, (fn) => timers.delete(fn), () => {});
+    // Trigger AudioContext + analyser wiring via a real audio call
+    playTone(api);
+    assert.equal(timers.size, 0, 'normal play starts zero audioTap timers');
+
+    // First driver poll reads live PCM immediately and arms the 100 ms timer
+    const first = win.isaacAudioLevel();
+    assert.ok(first && near(first.rmsNow, 0.3), 'first isaacAudioLevel() sees live PCM immediately');
+    assert.equal(first.blocks, 1);
+    assert.equal(timers.size, 1, 'polling arms the rolling window timer');
+
+    // Polling tick within 5 s keeps sampling
+    fakeNow += 150;
+    const [tick] = [...timers];
+    tick();
+    assert.equal(timers.size, 1, 'timer stays active within 5 s window');
+    const second = win.isaacAudioLevel();
+    assert.ok(second.blocks >= 2, 'rolling window accumulates blocks while polled');
+
+    // Idle > 5 s auto-stops the timer
+    fakeNow += 5500;
+    tick();
+    assert.equal(timers.size, 0, 'timer auto-stops after 5 s with no isaacAudioLevel() calls');
+
+    // Subsequent poll re-arms cleanly and still sees live PCM
+    fakeNow += 100;
+    const resumed = win.isaacAudioLevel();
+    assert.ok(resumed && near(resumed.rmsNow, 0.3), 're-arming after idle still reads live PCM');
+    assert.equal(timers.size, 1, 're-armed timer is active again');
+  } finally {
+    performance.now = origNow;
+  }
+});
+
+test('Release 31: buffer_f32 uploads planar float32 via copyToChannel or getChannelData().set fallback', () => {
+  // 1. Fallback path (FakeContext has getChannelData only, no copyToChannel)
+  const api = backend();
+  const frames = 16;
+  const ch0Ptr = 1024, ch1Ptr = 1024 + frames * 4;
+  for (let i = 0; i < frames; i++) {
+    api.HEAPF32[(ch0Ptr >>> 2) + i] = (i - 8) / 8;
+    api.HEAPF32[(ch1Ptr >>> 2) + i] = (7 - i) / 8;
+  }
+  api.buffer_f32(7, ch0Ptr, ch1Ptr, frames, 2, 44100);
+  // Overwrite scratch immediately to verify AudioBuffer owns its own copy
+  api.HEAPF32.fill(0, ch0Ptr >>> 2, (ch1Ptr >>> 2) + frames);
+  const ab = api.Module.isaacAudio.buffers.get(7);
+  assert.equal(ab.numberOfChannels, 2);
+  assert.equal(ab.length, frames);
+  assert.equal(ab.sampleRate, 44100);
+  for (let i = 0; i < frames; i++) {
+    assert.equal(ab.getChannelData(0)[i], (i - 8) / 8);
+    assert.equal(ab.getChannelData(1)[i], (7 - i) / 8);
+  }
+  // Mono + invalid guards
+  api.HEAPF32[(ch0Ptr >>> 2)] = 0.25;
+  api.HEAPF32[(ch0Ptr >>> 2) + 1] = -0.5;
+  api.buffer_f32(8, ch0Ptr, 0, 2, 1, 22050);
+  const mono = api.Module.isaacAudio.buffers.get(8);
+  assert.equal(mono.numberOfChannels, 1);
+  assert.deepEqual([...mono.getChannelData(0)], [0.25, -0.5]);
+  api.buffer_f32(9, ch0Ptr, 0, 0, 1, 44100);
+  assert.equal(api.Module.isaacAudio.buffers.has(9), false, 'zero-frame upload is ignored');
+
+  // 2. Native browser copyToChannel path
+  let copyCalls = [];
+  class CopyChannelContext extends FakeContext {
+    createBuffer(channels, len, rate) {
+      const base = super.createBuffer(channels, len, rate);
+      return {
+        ...base,
+        copyToChannel(src, c) {
+          copyCalls.push({ c, len: src.length });
+          base.getChannelData(c).set(src);
+        },
+      };
+    }
+  }
+  const api2 = backend({ AudioContext: CopyChannelContext });
+  for (let i = 0; i < frames; i++) {
+    api2.HEAPF32[(ch0Ptr >>> 2) + i] = i / 16;
+    api2.HEAPF32[(ch1Ptr >>> 2) + i] = -i / 16;
+  }
+  api2.buffer_f32(11, ch0Ptr, ch1Ptr, frames, 2, 48000);
+  assert.deepEqual(copyCalls, [{ c: 0, len: frames }, { c: 1, len: frames }]);
+  const ab2 = api2.Module.isaacAudio.buffers.get(11);
+  for (let i = 0; i < frames; i++) {
+    assert.equal(ab2.getChannelData(0)[i], i / 16);
+    assert.equal(ab2.getChannelData(1)[i], -i / 16);
+  }
 });

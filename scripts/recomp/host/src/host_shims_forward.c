@@ -468,7 +468,9 @@ static void sleep_yield_web(uint32_t ms) {
         double t0 = emscripten_get_now();
         emscripten_sleep(ms > 50u ? 50u : ms);
         /* round 97: a main-thread sleep is not work, to the render gate or the present's yield */
-        isaac_render_gate_slept(emscripten_get_now() - t0);
+        double t1 = emscripten_get_now();
+        isaac_audio_clock_seed(t1);
+        isaac_render_gate_slept(t1 - t0);
     }
 }
 #else

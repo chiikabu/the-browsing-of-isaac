@@ -192,7 +192,8 @@ else:
 runs = {}
 for name in ('cache', 'lookup', 'heartbeat', 'watch', 'time', 'lazy-enabled', 'lazy-off', 'negative',
              'wrapped-cache', 'wrapped-heartbeat', 'wrapped-watch', 'wrapped-time',
-             'split-cache', 'split-heartbeat', 'split-watch', 'split-time'):
+             'split-cache', 'split-heartbeat', 'split-watch', 'split-time',
+             'ic-fast', 'ic-diag'):
     result = run([*command, name], timeout=30)
     runs[name] = dict(states=[json.loads(line) for line in result.stdout.splitlines() if line.strip()],
                       stderr=result.stderr)
@@ -492,6 +493,32 @@ int main(int argc, char **argv) {
     take_split("split-return-left", 'r', SPLIT_LEFT, &cpu);
     take_split("split-dispatch-right", 'd', SPLIT_RIGHT, &cpu);
     take_split("split-return-ret", 'r', SPLIT_RET, &cpu);
+  } else if (!strcmp(kind, "ic-fast") || !strcmp(kind, "ic-diag")) {
+    typedef void (*ic_fn_t)(CpuState *restrict);
+    uint32_t ic_va = 0u;
+    ic_fn_t ic_fn = NULL;
+    if (!strcmp(kind, "ic-diag")) modes("2", "", "");
+    int h1 = isaac_lifted_dispatch_ic(A, &cpu, &ic_va, &ic_fn);
+    printf("{\"step\":\"ic-fn-miss\",\"handled\":%d,\"ic_va\":%u,\"ic_set\":%d,\"calls\":%u,\"eip\":%u,\"reentry\":%u,\"nested\":0,\"eax\":0,\"ebx\":0,\"esp\":0,\"events\":[]}\n",
+           h1, ic_va, ic_fn != NULL ? 1 : 0, isaac_dispatch_calls(), cpu.EIP, g_reentry_eip);
+    /* Re-invoke same VA via fcache hit & verify IC stays populated */
+    uint32_t ic_va2 = 0u; ic_fn_t ic_fn2 = NULL;
+    int h2 = isaac_lifted_dispatch_ic(A, &cpu, &ic_va2, &ic_fn2);
+    printf("{\"step\":\"ic-fn-fcache\",\"handled\":%d,\"ic_va\":%u,\"ic_set\":%d,\"calls\":%u,\"eip\":%u,\"reentry\":%u,\"nested\":0,\"eax\":0,\"ebx\":0,\"esp\":0,\"events\":[]}\n",
+           h2, ic_va2, ic_fn2 != NULL ? 1 : 0, isaac_dispatch_calls(), cpu.EIP, g_reentry_eip);
+    /* Block continuation must dispatch cleanly via g_bcache and NEVER populate IC */
+    uint32_t bic_va = 0u; ic_fn_t bic_fn = NULL;
+    int h3 = isaac_lifted_dispatch_ic(BLOCK_LEFT, &cpu, &bic_va, &bic_fn);
+    printf("{\"step\":\"ic-block-miss\",\"handled\":%d,\"ic_va\":%u,\"ic_set\":%d,\"calls\":%u,\"eip\":%u,\"reentry\":%u,\"nested\":0,\"eax\":0,\"ebx\":0,\"esp\":0,\"events\":[]}\n",
+           h3, bic_va, bic_fn != NULL ? 1 : 0, isaac_dispatch_calls(), cpu.EIP, g_reentry_eip);
+    int h4 = isaac_lifted_dispatch_ic(BLOCK_LEFT, &cpu, &bic_va, &bic_fn);
+    printf("{\"step\":\"ic-block-bcache\",\"handled\":%d,\"ic_va\":%u,\"ic_set\":%d,\"calls\":%u,\"eip\":%u,\"reentry\":%u,\"nested\":0,\"eax\":0,\"ebx\":0,\"esp\":0,\"events\":[]}\n",
+           h4, bic_va, bic_fn != NULL ? 1 : 0, isaac_dispatch_calls(), cpu.EIP, g_reentry_eip);
+    /* Unknown VA must return 0 and leave existing IC untouched */
+    uint32_t keep_va = 0x12345678u; ic_fn_t keep_fn = NULL;
+    int h5 = isaac_lifted_dispatch_ic(ABSENT, &cpu, &keep_va, &keep_fn);
+    printf("{\"step\":\"ic-absent\",\"handled\":%d,\"ic_va\":%u,\"ic_set\":%d,\"calls\":%u,\"eip\":%u,\"reentry\":%u,\"nested\":0,\"eax\":0,\"ebx\":0,\"esp\":0,\"events\":[]}\n",
+           h5, keep_va, keep_fn != NULL ? 1 : 0, isaac_dispatch_calls(), cpu.EIP, g_reentry_eip);
   } else return 2;
   isaac_dispatch_report();
   return 0;
@@ -709,5 +736,35 @@ test('generated dispatch preserves bodies, census, re-entry and diagnostic modes
       assert.deepEqual(observed.entries, [[0x4013f0, 1], [0x401400, cached ? 2 : 1]], mode);
       assert.deepEqual(observed.census, cached ? [4, 1, 0, 1, 2] : [3, 1, 0, 0, 0], mode);
     }
+  });
+
+  await t.test('Release 31: isaac_lifted_dispatch_ic populates IC for entries, uses bcache for blocks without polluting IC, and disables IC in diagnostic mode', () => {
+    const fast = cases['ic-fast'].states;
+    assert.equal(fast[0].handled, 1);
+    assert.equal(fast[0].ic_va, A);
+    assert.equal(fast[0].ic_set, 1, 'function entry populates inline cache');
+    assert.equal(fast[0].eip, 10);
+    assert.equal(fast[1].handled, 1);
+    assert.equal(fast[1].ic_va, A);
+    assert.equal(fast[1].ic_set, 1, 'fcache hit populates caller inline cache');
+    assert.equal(fast[1].eip, 10);
+    assert.equal(fast[2].handled, 1);
+    assert.equal(fast[2].ic_va, 0, 'block re-entry must never populate inline cache (miss)');
+    assert.equal(fast[2].ic_set, 0);
+    assert.equal(fast[2].eip, 107);
+    assert.equal(fast[3].handled, 1);
+    assert.equal(fast[3].ic_va, 0, 'block re-entry must never populate inline cache (bcache hit)');
+    assert.equal(fast[3].ic_set, 0);
+    assert.equal(fast[3].eip, 107);
+    assert.equal(fast[4].handled, 0);
+    assert.equal(fast[4].ic_va, 0x12345678, 'absent VA leaves caller IC slot intact');
+
+    const diag = cases['ic-diag'].states;
+    assert.equal(diag[0].handled, 1);
+    assert.equal(diag[0].ic_va, 0, 'diagnostic mode disables IC population');
+    assert.equal(diag[0].ic_set, 0);
+    assert.equal(diag[2].handled, 1);
+    assert.equal(diag[2].eip, 107);
+    assert.equal(diag[4].handled, 0);
   });
 });

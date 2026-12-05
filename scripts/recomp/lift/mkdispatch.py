@@ -71,7 +71,10 @@ def scan_lifted_sources(paths, continuations):
                     definitions.add((definition.group(1), definition.group(2)))
                     trampoline = RE_SPLIT_TRAMPOLINE.search(line)
                     if trampoline:
-                        split_trampolines[trampoline.group(1)] = definition.group(1)
+                        stem = trampoline.group(1)
+                        split_trampolines[stem] = definition.group(1)
+                        if stem.endswith("__lifted"):
+                            split_trampolines.setdefault(stem[:-len("__lifted")], definition.group(1))
                 elif part and part.group(1) in split_state:
                     current = (part.group(1), True)
                 if current is not None:
@@ -157,6 +160,7 @@ def main():
             fh.write('extern const recomp_fn g_bfn[G_NBLOCK];\n')
         fh.write('int isaac_lifted_dispatch(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('int isaac_lifted_dispatch_cached(uint32_t va, CpuState *restrict cpu);\n')
+        fh.write('int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_va, recomp_fn *ic_fn);\n')
         fh.write('int isaac_dispatch_return(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('void isaac_guest_call(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('void isaac_guest_longjmp(CpuState *restrict cpu);\n')
@@ -297,16 +301,28 @@ static uint32_t g_watch_va[8], g_watch_hits[8];
 static double *g_dtime;
 static double g_dself, g_dtotal;
 static int g_dtime_on = -1;
+static int g_dcensus_on = -1;
 /* Two-way cache in front of the paged index. Hits use the callable directly
  * instead of a dependent g_dfn[id] load, but still update the exact census.
  * Off while any dispatch mode (ISAAC_HEARTBEAT, ISAAC_DISPATCH_WATCH,
- * ISAAC_DISPATCH_TIME) is on. */
+ * ISAAC_DISPATCH_TIME, ISAAC_DISPATCH_CENSUS) is on. */
 #define DCACHE_BITS 14           /* 16384 sets x 24 bytes = 384 KiB on wasm32 */
 typedef struct { uint32_t va[2]; recomp_fn fn[2]; uint16_t id[2]; uint8_t next; } dcache_set;
 static dcache_set g_dcache[1u << DCACHE_BITS];
+/* Release 31 (Hog #3): L1/L2-friendly 64 KiB 2-way fast cache (no 84 KiB
+ * g_dcount RMW on hot calls) + 8 KiB direct-mapped block re-entry cache for
+ * recomp_run_pending continuations, paired with per-site monomorphic ICs. */
+#define FCACHE_BITS 12           /* 4096 sets x 16 bytes = 64 KiB on wasm32 */
+typedef struct { uint32_t va[2]; recomp_fn fn[2]; } fcache_set;
+static fcache_set g_fcache[1u << FCACHE_BITS];
+#define BCACHE_BITS 10           /* 1024 entries x 8 bytes = 8 KiB on wasm32 */
+typedef struct { uint32_t va; recomp_fn fn; } bcache_ent;
+static bcache_ent g_bcache[1u << BCACHE_BITS];
 static int g_dfast;      /* 1 once the modes are read and none is on */
 static uint32_t g_dchits, g_dcmiss;
 static inline uint32_t dcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 16)) & ((1u << DCACHE_BITS) - 1u); }
+static inline uint32_t fcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 14)) & ((1u << FCACHE_BITS) - 1u); }
+static inline uint32_t bcache_slot(uint32_t va) { return ((va >> 1) ^ (va >> 11)) & ((1u << BCACHE_BITS) - 1u); }
 static inline void dcache_fill(uint32_t va, uint16_t id, recomp_fn fn) {
   dcache_set *c = &g_dcache[dcache_slot(va)];
   unsigned w = c->next & 1u;
@@ -323,6 +339,57 @@ int isaac_lifted_dispatch_cached(uint32_t va, CpuState *restrict cpu) {
   ++g_dcalls; ++g_dchits;
   g_dcount[c->id[w]]++;
   c->fn[w](cpu);
+  return 1;
+}
+
+recomp_fn isaac_lifted_lookup(uint32_t va);
+int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_va, recomp_fn *ic_fn) {
+  if (__builtin_expect(!g_dfast || !va, 0)) {
+    if (!va) return 0;
+    int r = isaac_lifted_dispatch(va, cpu);
+    if (r && g_dfast && ic_va) {
+      recomp_fn f = isaac_lifted_lookup(va);
+      if (f) { *ic_va = va; *ic_fn = f; }
+    }
+    return r;
+  }
+  ++g_dcalls;
+  fcache_set *c = &g_fcache[fcache_slot(va)];
+  recomp_fn fn = NULL;
+  if (__builtin_expect(c->va[0] == va, 1)) {
+    fn = c->fn[0];
+  } else if (c->va[1] == va) {
+    fn = c->fn[1];
+  } else {
+    uint32_t off = va - G_TEXT_LO;
+    if (__builtin_expect(off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO), 0)) return 0;
+    uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
+    if (__builtin_expect(id == 0xFFFFu, 0)) {
+#if G_NBLOCK
+      bcache_ent *bc = &g_bcache[bcache_slot(va)];
+      if (__builtin_expect(bc->va == va, 1)) {
+        g_reentry_eip = va;
+        bc->fn(cpu);
+        return 1;
+      }
+      if (!g_bindex) build_bindex();
+      uint32_t bid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+      if (bid == 0xFFFFFFFFu) return 0;
+      recomp_fn bfn = g_bfn[bid];
+      bc->va = va; bc->fn = bfn;
+      g_reentry_eip = va;
+      bfn(cpu);
+      return 1;
+#else
+      return 0;
+#endif
+    }
+    fn = g_dfn[id];
+    c->va[1] = c->va[0]; c->fn[1] = c->fn[0];
+    c->va[0] = va;       c->fn[0] = fn;
+  }
+  if (ic_va) { *ic_va = va; *ic_fn = fn; }
+  fn(cpu);
   return 1;
 }
 
@@ -368,7 +435,11 @@ static __attribute__((noinline,cold)) int dispatch_entry_slow(uint32_t va, uint1
     g_dtime_on = (e && *e && *e != '0') ? 1 : 0;
     if (g_dtime_on) g_dtime = (double *)calloc(G_NDISPATCH, sizeof(double));
   }
-  if (!g_dfast && g_hb_every == 0 && g_watch_n == 0 && g_dtime_on == 0 && g_dcount) g_dfast = 1;
+  if (g_dcensus_on < 0) {
+    const char *e = getenv("ISAAC_DISPATCH_CENSUS");
+    g_dcensus_on = (e && *e && *e != '0') ? 1 : 0;
+  }
+  if (!g_dfast && g_hb_every == 0 && g_watch_n == 0 && g_dtime_on == 0 && g_dcensus_on == 0 && g_dcount) g_dfast = 1;
   if (g_dfast) dcache_fill(va, id, g_dfn[id]);
   if (g_dtime_on && g_dtime) {
     double t0 = emscripten_get_now();

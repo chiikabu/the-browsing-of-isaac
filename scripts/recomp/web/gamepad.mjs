@@ -48,29 +48,45 @@ export function xinputState(gp) {
 // with no pad at all. wake() drops the memo; the page calls it on gamepadconnected,
 // so a pad is seen at once when the browser announces it and within idleMs otherwise.
 export function createPads(getGamepads, { memoMs = 0, idleMs = 0, now = () => performance.now() } = {}) {
-  const packets = [0, 0, 0, 0], last = ['', '', '', ''];
+  const packets = [0, 0, 0, 0], last = ['', '', '', ''], empty = [];
+  const useMemo = memoMs > 0 || idleMs > 0;
+  const idleHold = Math.max(memoMs, idleMs);
   let memo = null, memoAt = -Infinity;
   const list = () => {
-    if (memo && (memoMs > 0 || idleMs > 0)) {
-      const hold = memo.length ? memoMs : Math.max(memoMs, idleMs);
-      if (hold > 0 && now() - memoAt < hold) return memo;
+    const t = useMemo ? now() : 0;
+    if (memo && useMemo) {
+      const hold = memo.length ? memoMs : idleHold;
+      if (hold > 0 && t - memoAt < hold) return memo;
     }
-    let raw = [];
-    try { raw = Array.from((getGamepads && getGamepads()) || []); } catch { raw = []; }
-    memo = raw.filter((gp) => gp && gp.connected !== false).sort((p, q) => p.index - q.index).slice(0, 4);
-    memoAt = memoMs > 0 || idleMs > 0 ? now() : -Infinity;
+    let raw = null;
+    try { raw = (getGamepads && getGamepads()) || null; } catch { raw = null; }
+    let found = empty;
+    if (raw && raw.length) {
+      for (let i = 0; i < raw.length; i++) {
+        const gp = raw[i];
+        if (gp && gp.connected !== false) {
+          if (found === empty) found = [gp]; else found.push(gp);
+        }
+      }
+      if (found.length > 1) found.sort((p, q) => p.index - q.index);
+      if (found.length > 4) found.length = 4;
+    }
+    memo = found;
+    memoAt = useMemo ? t : -Infinity;
     return memo;
   };
   return {
     wake() { memo = null; memoAt = -Infinity; },
     // slot -> { packet, buttons, lt, rt, lx, ly, rx, ry } or null (not connected)
     state(slot) {
-      const gp = list()[slot | 0];
-      const st = gp ? xinputState(gp) : null;
-      if (!st) { last[slot | 0] = ''; return null; }
+      const s = slot | 0;
+      const gp = list()[s];
+      if (!gp) { if (last[s]) last[s] = ''; return null; }
+      const st = xinputState(gp);
+      if (!st) { if (last[s]) last[s] = ''; return null; }
       const key = `${st.buttons}|${st.lt}|${st.rt}|${st.lx}|${st.ly}|${st.rx}|${st.ry}`;
-      if (key !== last[slot]) { last[slot] = key; packets[slot] = (packets[slot] + 1) >>> 0; }
-      return { packet: packets[slot], ...st };
+      if (key !== last[s]) { last[s] = key; packets[s] = (packets[s] + 1) >>> 0; }
+      return { packet: packets[s], ...st };
     },
     count: () => list().length,
     // the Gamepad behind a slot (for its vibrationActuator), or null

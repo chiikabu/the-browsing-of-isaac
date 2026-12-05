@@ -430,7 +430,27 @@ static inline uint64_t recomp_trunc_f64_64(uint64_t a) {
 /* ---- boundary hooks (hand-written / generated stubs) -------------- */
 
 struct CpuState;
+typedef void (*recomp_ic_fn)(struct CpuState *restrict);
 void recomp_call_indirect(struct CpuState *s, uint32_t target);
+void recomp_call_indirect_ic(struct CpuState *restrict s, uint32_t target,
+                             uint32_t *va_slot, recomp_ic_fn *fn_slot);
+#if defined(RECOMP_CALL_IC) && RECOMP_CALL_IC && !defined(RECOMP_NO_IC)
+/* Per-call-site monomorphic inline cache (Release 31, Hog #3). Each lexical
+ * call site gets its own 8-byte .bss slot (_rc_va, _rc_fn). Lifted entry hits
+ * execute a direct call_indirect without entering host_trap.c or dispatch_tbl.c;
+ * diagnostic modes leave _rc_va == 0 so every call takes the slow path. */
+#define recomp_call_indirect(s, target)                                    \
+  do {                                                                     \
+    static uint32_t _rc_va;                                                \
+    static recomp_ic_fn _rc_fn;                                            \
+    uint32_t _rc_t = (uint32_t)(target);                                   \
+    if (__builtin_expect(_rc_t == _rc_va && _rc_t != 0u, 1)) {             \
+      _rc_fn((s));                                                         \
+    } else {                                                               \
+      recomp_call_indirect_ic((s), _rc_t, &_rc_va, &_rc_fn);               \
+    }                                                                      \
+  } while (0)
+#endif
 void recomp_jump_indirect(struct CpuState *s, uint32_t target);
 /* Round 14d, the tail-jump trampoline: a guest jmp that leaves the current
  * lifted function parks its target and returns; the caller (a lifted call

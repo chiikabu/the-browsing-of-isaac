@@ -26,6 +26,7 @@ window.isaacDone = null;
 window.isaacFrame = 0;     // the host's frame counter, live (round 25: a driver paces key events on it)
 const KEEP_FRAMES = 6;
 const LOG_KEEP_HEAD = 400, LOG_KEEP_TAIL = 3600, LOG_MAX = 5000;
+const logVisible = !!(logEl && !hooks.onLog && !logEl.hidden);
 function log(line) {
   const s = String(line);
   window.isaacLog.push(s);
@@ -34,7 +35,7 @@ function log(line) {
       '[isaac] ... older log lines trimmed ...');
   }
   if (hooks.onLog) hooks.onLog(s);
-  if (window.isaacLog.length % 50 === 0 || /RESULT|TRAP|frame\]/.test(s)) {
+  if (logVisible && (window.isaacLog.length % 50 === 0 || s.indexOf('RESULT') >= 0 || s.indexOf('TRAP') >= 0 || s.indexOf('frame]') >= 0)) {
     logEl.textContent = window.isaacLog.slice(-12).join('\n');
   }
 }
@@ -48,7 +49,7 @@ function log(line) {
 // Two bug reports arrived that way with nothing to go on. Only the lines that
 // name a stop are taken (the routine ones would bury the game's own log), and
 // the out-of-memory line only its first few times.
-const STOP_LINE = /\[isaac\]\[TRAP\]|\[isaac\] =+ STOPPING|\[isaac\] reason:|\[isaac\]\[c\+\+\] (?:throw of \S+ from \S+: no catch|_CxxThrowException|the catch at|__RTDynamicCast)|\[isaac\]\[crt\] (?:_?exit\(|abort\(|std::terminate|ASSERTION|_invalid_parameter)|\[isaac\]\[k32\] (?:UnhandledExceptionFilter|TerminateProcess|WaitForSingleObject| +code 0x| +EXCEPTION_POINTERS)|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\]\[lua\] .*(?:exhausted|deeper)/;
+const STOP_LINE = /\[isaac\](?:\[(?:TRAP\]|c\+\+\] (?:throw of \S+ from \S+: no catch|_CxxThrowException|the catch at|__RTDynamicCast)|crt\] (?:_?exit\(|abort\(|std::terminate|ASSERTION|_invalid_parameter)|k32\] (?:UnhandledExceptionFilter|TerminateProcess|WaitForSingleObject| +code 0x| +EXCEPTION_POINTERS)|heap\] (?:OUT OF MEMORY|double free)|lua\] .*(?:exhausted|deeper))| =+ STOPPING| reason:)/;
 let oomLines = 0;
 if (typeof console !== 'undefined' && !console.__isaacWarn) {
   const warn0 = console.warn.bind(console);
@@ -56,8 +57,8 @@ if (typeof console !== 'undefined' && !console.__isaacWarn) {
     warn0(...args);
     try {
       const s = typeof args[0] === 'string' ? args[0] : '';
-      if (!s || !STOP_LINE.test(s)) return;
-      if (/OUT OF MEMORY/.test(s) && ++oomLines > 4) return;
+      if (!s || s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)) return;
+      if (s.indexOf('OUT OF MEMORY') >= 0 && ++oomLines > 4) return;
       for (const l of s.split('\n')) log(l);
     } catch (e) { /* the log never stops the game */ }
   };
@@ -121,16 +122,32 @@ const cfg = {
 const pads = createPads(() => (typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : []), { memoMs: 2, idleMs: 500 });
 // a page menu that has the pad (play.mjs: EDIT FILE, the mods menus) shows the game a resting one
 const padGates = [createPadGate(), createPadGate(), createPadGate(), createPadGate()];
+const padGateDirty = [false, false, false, false];
+let padIdleFrame = -1;
 cfg.isaacPadState = (slot) => {
+  const fr = window.isaacFrame | 0;
+  if (fr > 0 && fr === padIdleFrame) return null;
+  const s = slot & 3;
+  const st = pads.state(slot);
+  if (!st) {
+    if (padGateDirty[s]) { padGates[s](null, false); padGateDirty[s] = false; }
+    if (s === 0 && fr > 0) {
+      for (let i = 1; i < 4; i++) if (padGateDirty[i]) { padGates[i](null, false); padGateDirty[i] = false; }
+      padIdleFrame = fr;
+    }
+    return null;
+  }
+  padIdleFrame = -1;
+  padGateDirty[s] = true;
   const captured = typeof window.isaacPadCaptured === 'function' && !!window.isaacPadCaptured();
-  return padGates[slot & 3](pads.state(slot), captured);
+  return padGates[s](st, captured);
 };
 window.isaacPadReader = pads;
 cfg.isaacPadRumble = (slot, left, right) => { rumble(pads.pad(slot), left, right); };
 window.isaacPads = () => ({ count: pads.count(), slots: [0, 1, 2, 3].map((i) => pads.state(i)) });
 if (typeof window.addEventListener === 'function') {
-  window.addEventListener('gamepadconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
-  window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} disconnected`); });
+  window.addEventListener('gamepadconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
+  window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} disconnected`); });
 }
 let lazyReads = 0, lazyBytes = 0;
 // round 107: the packed mods of this boot (mods.mjs createPackedMods), set up by 'register packed mods'
@@ -1058,7 +1075,7 @@ let audioTap = null;
 cfg.isaacAudioReady = (A) => {
   try {
     A.master.disconnect();
-    if (audioTap) { clearInterval(audioTap.timer); audioTap = null; }
+    if (audioTap) { audioTap.stop(); audioTap = null; }
     const an = A.ctx.createAnalyser();
     an.fftSize = 8192;                                   // 171 ms per read at 48 kHz
     const output = A.outputGain = A.ctx.createGain();
@@ -1068,23 +1085,38 @@ cfg.isaacAudioReady = (A) => {
     A.master.connect(an);
     an.connect(output);
     output.connect(A.ctx.destination);
-    const buf = new Float32Array(an.fftSize);
+    // Lazy sampling: keep the analyser wired so the first isaacAudioLevel() call
+    // reads live PCM immediately, and only run the 100 ms rolling timer while a
+    // caller is actively polling (auto-stops after 5 s of inactivity).
+    let buf = null, timer = null, lastAsk = 0;
     const blocks = [];
+    const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
     const sample = () => {
+      if (!buf) buf = new Float32Array(an.fftSize);
       an.getFloatTimeDomainData(buf);
       let ss = 0, pk = 0;
       for (let i = 0; i < buf.length; i++) { const v = buf[i]; ss += v * v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
-      const b = { t: performance.now(), ms: ss / buf.length, peak: pk };
+      const t = performance.now();
+      const b = { t, ms: ss / buf.length, peak: pk };
       blocks.push(b);
-      while (blocks.length && blocks[0].t < b.t - 1000) blocks.shift();
+      while (blocks.length && blocks[0].t < t - 1000) blocks.shift();
       return b;
     };
-    audioTap = { A, sample, blocks, timer: setInterval(sample, 100) };
+    const tick = () => {
+      if (performance.now() - lastAsk > 5000) { stop(); blocks.length = 0; return; }
+      sample();
+    };
+    const arm = () => {
+      lastAsk = performance.now();
+      if (timer === null) timer = setInterval(tick, 100);
+    };
+    audioTap = { A, sample, blocks, arm, stop };
     log(`  audio tap: analyser on the master output (${A.ctx.sampleRate} Hz, ${A.ctx.state})`);
   } catch (e) { log(`  audio tap failed: ${e.message}`); }
 };
 window.isaacAudioLevel = () => {
   if (!audioTap) return null;
+  audioTap.arm();
   const b = audioTap.sample();
   const bl = audioTap.blocks;
   let ms = 0, peak = 0;

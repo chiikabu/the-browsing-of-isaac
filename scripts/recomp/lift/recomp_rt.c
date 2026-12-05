@@ -13,6 +13,7 @@
 static double emscripten_get_now(void) { return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC; }
 static void emscripten_force_exit(int status) { exit(status); }
 #endif
+#define RECOMP_NO_IC 1
 #include "recomp_state.h"
 #include "recomp_rt.h"
 
@@ -80,6 +81,12 @@ __attribute__((weak)) void recomp_call_indirect(CpuState *s, uint32_t t) {
   (void)s;
   fprintf(stderr, "recomp: unresolved indirect call to %#x\n", t);
   abort();
+}
+
+__attribute__((weak)) void recomp_call_indirect_ic(CpuState *restrict s, uint32_t t,
+                                                   uint32_t *va_slot, recomp_ic_fn *fn_slot) {
+  (void)va_slot; (void)fn_slot;
+  recomp_call_indirect(s, t);
 }
 
 __attribute__((weak)) void recomp_jump_indirect(CpuState *s, uint32_t t) {

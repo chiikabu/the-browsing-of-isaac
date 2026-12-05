@@ -165,7 +165,7 @@ def split_function(name, lines, part_lines, sym_prefix=None):
         out.append("}")
     if name != pfx:
         out.append("void %s(CpuState *restrict s);" % name)
-    out.append("void %s(CpuState *restrict s) {   %s %s %s: %d parts, %d lines */" % (name, MARK, VERSION, name, len(parts), len(body)))
+    out.append("void %s(CpuState *restrict s) {   %s %s %s: %d parts, %d lines */" % (name, MARK, VERSION, pfx, len(parts), len(body)))
     out.append("  uint32_t nb = 0x%08xu;" % start)
     out.append("  if (g_reentry_eip != 0u) { nb = g_reentry_eip; g_reentry_eip = 0u; }")
     out.append("  for (;;) {")

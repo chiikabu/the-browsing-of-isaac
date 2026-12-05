@@ -94,10 +94,26 @@ int  isaac_gl_batch_blend_eq(uint32_t mode);
 int  isaac_gl_batch_blend_func(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da);
 int  isaac_gl_batch_uni_1i(int32_t loc, int32_t val);
 int  isaac_gl_batch_uni_fv(int32_t loc, uint8_t n, const void *vals);
+int  isaac_gl_batch_uni_iv(int32_t loc, uint8_t n, const void *vals);
+int  isaac_gl_batch_uni_uiv(int32_t loc, uint8_t n, const void *vals);
 int  isaac_gl_batch_uni_mat4(int32_t loc, uint8_t transpose, const void *vals);
+int  isaac_gl_batch_uni_mat_sq(int32_t loc, uint8_t dim, uint8_t transpose, const void *vals);
 int  isaac_gl_batch_cap(uint32_t cap, uint8_t on);
+int  isaac_gl_batch_viewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int  isaac_gl_batch_clear_color(uint32_t r, uint32_t g, uint32_t b, uint32_t a);
+int  isaac_gl_batch_clear_depth(uint32_t d_bits);
+int  isaac_gl_batch_clear(uint32_t mask);
+int  isaac_gl_batch_cull_face(uint32_t mode);
+int  isaac_gl_batch_depth_func(uint32_t func);
+int  isaac_gl_batch_bind_fbo(uint32_t target, uint32_t name);
+int  isaac_gl_batch_bind_rb(uint32_t target, uint32_t name);
+int  isaac_gl_batch_fbo_tex2d(uint32_t target, uint32_t attach, uint32_t textarget, uint32_t tex, int32_t level);
+int  isaac_gl_batch_fbo_rb(uint32_t target, uint32_t attach, uint32_t rb_target, uint32_t rb);
+int  isaac_gl_batch_tex_parami(uint32_t target, uint32_t pname, int32_t param);
+int  isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type);
+void isaac_gl_fast_report(void);
 int  isaac_web_gl_ready(void);
-static int gl_check_mode(void);
+static inline int gl_check_mode(void);
 /* the host-side GL cache (host_gl_cache.c, round 37) */
 void isaac_glc_rb_bind(uint32_t name);
 void isaac_glc_rb_storage(uint32_t fmt, uint32_t w, uint32_t h, uint32_t samples);
@@ -125,6 +141,7 @@ static uint32_t g_gl_calls, g_gl_errors;
 static uint32_t g_present_count;
 static uint32_t g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach;   /* round 97: where kept textures got their pixels */
 static uint32_t g_rgb_widened;                                        /* round 124: RGB rows widened for an RGBA texture */
+static uint32_t g_rp_throttled;                                       /* Release 31: 1x1 PBO re-issues skipped while fresh or in-flight */
 
 /* Round 44: redundant state calls are not forwarded. The engine re-issues
  * the same glUseProgram (73 a frame), glActiveTexture(GL_TEXTURE0) (30),
@@ -137,10 +154,14 @@ static uint32_t g_rgb_widened;                                        /* round 1
  * handed out again, so an equal name always is the same object. */
 #define GLS_UNITS 32
 static uint32_t gls_prog, gls_unit, gls_tex2d[GLS_UNITS], gls_texcube[GLS_UNITS];
+static uint32_t gls_lazy_bound_mask;                /* bit u set iff gls_tex2d[u]-1 is pending in host_gl_lazy */
 static uint32_t gls_blend[4], gls_blend_eq, gls_vp[4];
 static uint8_t gls_prog_ok, gls_unit_ok, gls_blend_ok, gls_blend_eq_ok, gls_vp_ok;
 static uint8_t gls_cap_known[4], gls_cap_on[4];
+static uint32_t gls_fbo_draw, gls_fbo_read, gls_rb, gls_cc[4], gls_cd, gls_dfunc, gls_cull;
+static uint8_t  gls_fbo_draw_ok, gls_fbo_read_ok, gls_rb_ok, gls_cc_ok, gls_cd_ok, gls_dfunc_ok, gls_cull_ok;
 static uint32_t gls_skip_prog, gls_skip_unit, gls_skip_tex, gls_skip_blend, gls_skip_vp, gls_skip_cap;
+static uint32_t gls_skip_fbo, gls_skip_rb, gls_skip_fbo_att, gls_skip_cc, gls_skip_misc, gls_skip_texparam;
 static int gls_cap_slot(uint32_t cap) {
     if (cap == GL_BLEND) return 0;
     if (cap == GL_DEPTH_TEST) return 1;
@@ -148,33 +169,131 @@ static int gls_cap_slot(uint32_t cap) {
     if (cap == GL_SCISSOR_TEST) return 3;
     return -1;
 }
-/* Round 48: the same idea for the vertex-attribute enables (the engine
- * enables its attributes before every draw) and for uniforms: the current
- * program's (location -> last value) is mirrored, and a glUniform* that
- * would set what the program already holds is skipped. Uniform values live
- * in the program object and reset on a link, so a link or a delete forgets
- * that program's entries; a call with no current program is forwarded (GL
- * reports the error). */
+
+/* Release 31: FBO attachment shadow cache (tracks up to 64 FBOs x 4 attachment
+ * points so redundant glFramebufferTexture2D / glFramebufferRenderbuffer calls
+ * emit zero commands). Invalidated on delete of the FBO, texture, or RB. */
+#define GLS_FBO_SLOTS 64
+#define GLS_FBO_ATTS  4
+typedef struct {
+    uint32_t attach, target, obj;
+    int32_t  level;
+    uint8_t  live, kind; /* 0 = renderbuffer, 1 = texture */
+} gls_fbo_att_ent;
+typedef struct {
+    uint32_t fb;
+    uint8_t  live;
+    gls_fbo_att_ent att[GLS_FBO_ATTS];
+} gls_fbo_ent;
+static gls_fbo_ent g_gls_fbo[GLS_FBO_SLOTS];
+
+static uint32_t gls_bound_fbo_for(uint32_t target, int *ok_out) {
+    if (target == GL_FRAMEBUFFER) {
+        *ok_out = gls_fbo_draw_ok && gls_fbo_read_ok && gls_fbo_draw == gls_fbo_read;
+        return gls_fbo_draw;
+    }
+    if (target == GL_DRAW_FRAMEBUFFER) { *ok_out = gls_fbo_draw_ok; return gls_fbo_draw; }
+    if (target == GL_READ_FRAMEBUFFER) { *ok_out = gls_fbo_read_ok; return gls_fbo_read; }
+    *ok_out = 0;
+    return 0u;
+}
+static int gls_fbo_att_same_or_set(uint32_t target, uint32_t attach, uint8_t kind,
+                                   uint32_t subtarget, uint32_t obj, int32_t level) {
+    int ok = 0;
+    uint32_t fb = gls_bound_fbo_for(target, &ok);
+    if (!ok || !fb) return 0;
+    gls_fbo_ent *fe = NULL, *free_fe = NULL;
+    for (unsigned i = 0; i < GLS_FBO_SLOTS; ++i) {
+        if (g_gls_fbo[i].live && g_gls_fbo[i].fb == fb) { fe = &g_gls_fbo[i]; break; }
+        if (!g_gls_fbo[i].live && !free_fe) free_fe = &g_gls_fbo[i];
+    }
+    if (!fe) {
+        if (!free_fe) return 0;
+        fe = free_fe;
+        memset(fe, 0, sizeof *fe);
+        fe->live = 1;
+        fe->fb = fb;
+    }
+    gls_fbo_att_ent *ae = NULL, *free_ae = NULL;
+    for (unsigned k = 0; k < GLS_FBO_ATTS; ++k) {
+        if (fe->att[k].live && fe->att[k].attach == attach) { ae = &fe->att[k]; break; }
+        if (!fe->att[k].live && !free_ae) free_ae = &fe->att[k];
+    }
+    if (ae) {
+        if (ae->kind == kind && ae->target == subtarget && ae->obj == obj && ae->level == level) return 1;
+        ae->kind = kind; ae->target = subtarget; ae->obj = obj; ae->level = level;
+        return 0;
+    }
+    if (free_ae) {
+        free_ae->live = 1; free_ae->attach = attach; free_ae->kind = kind;
+        free_ae->target = subtarget; free_ae->obj = obj; free_ae->level = level;
+    }
+    return 0;
+}
+static void gls_fbo_att_drop_fb(uint32_t fb) {
+    for (unsigned i = 0; i < GLS_FBO_SLOTS; ++i)
+        if (g_gls_fbo[i].live && g_gls_fbo[i].fb == fb) g_gls_fbo[i].live = 0;
+}
+static void gls_fbo_att_drop_obj(uint8_t kind, uint32_t obj) {
+    if (!obj) return;
+    for (unsigned i = 0; i < GLS_FBO_SLOTS; ++i) {
+        if (!g_gls_fbo[i].live) continue;
+        for (unsigned k = 0; k < GLS_FBO_ATTS; ++k)
+            if (g_gls_fbo[i].att[k].live && g_gls_fbo[i].att[k].kind == kind && g_gls_fbo[i].att[k].obj == obj)
+                g_gls_fbo[i].att[k].live = 0;
+    }
+}
+
+/* Release 31: 2D texture parameter shadow cache (MIN/MAG filter, WRAP S/T). */
+#define GLS_TEXPARAM_MAX 4096u
+static uint32_t g_tex_param[GLS_TEXPARAM_MAX][4];
+static uint8_t  g_tex_param_mask[GLS_TEXPARAM_MAX];
+static inline int texparam_slot(uint32_t pname) {
+    switch (pname) {
+    case 0x2800u: return 0; /* GL_TEXTURE_MAG_FILTER */
+    case 0x2801u: return 1; /* GL_TEXTURE_MIN_FILTER */
+    case 0x2802u: return 2; /* GL_TEXTURE_WRAP_S */
+    case 0x2803u: return 3; /* GL_TEXTURE_WRAP_T */
+    default: return -1;
+    }
+}
+
+/* Round 48 + Release 31: collision-free direct uniform shadow table for the
+ * common sequential WebGL program/location IDs (prog < 64, loc < 32), backed
+ * by a 2-way associative overflow table. Also skips loc == -1 on a live
+ * program (GLES3/WebGL2 guaranteed silent no-op). */
 #define GLS_ATTRIBS 16
 static uint8_t gls_attrib_on[GLS_ATTRIBS], gls_attrib_known[GLS_ATTRIBS];
 static uint32_t gls_skip_attrib, gls_skip_uniform;
-#define GLU_SLOTS 1024
+#define GLU_FAST_PROGS 64u
+#define GLU_FAST_LOCS  32u
+#define GLU_SLOTS      2048u
 typedef struct { uint32_t prog; int32_t loc; uint8_t kind, n, live; uint32_t v[16]; } glu_ent;
+static glu_ent g_glu_fast[GLU_FAST_PROGS][GLU_FAST_LOCS];
 static glu_ent g_glu[GLU_SLOTS];
-static glu_ent *glu_slot(int32_t loc) {
-    uint32_t h = (gls_prog * 2654435761u) ^ ((uint32_t)loc * 40503u);
-    return &g_glu[(h ^ (h >> 16)) & (GLU_SLOTS - 1u)];
-}
-/* 1 when the current program already holds these n words at loc (kind tells the call apart) */
-static int glu_same(int32_t loc, uint8_t kind, const void *vals, unsigned n) {
-    if (!gls_prog_ok || n > 16u) return 0;
-    glu_ent *e = glu_slot(loc);
-    if (e->live && e->prog == gls_prog && e->loc == loc && e->kind == kind && e->n == n && memcmp(e->v, vals, n * 4u) == 0) return 1;
+static inline int glu_match_or_put(glu_ent *e, int32_t loc, uint8_t kind, const void *vals, unsigned n) {
+    if (e->live && e->prog == gls_prog && e->loc == loc && e->kind == kind && e->n == n
+        && memcmp(e->v, vals, n * 4u) == 0) return 1;
     e->live = 1; e->prog = gls_prog; e->loc = loc; e->kind = kind; e->n = (uint8_t)n;
     memcpy(e->v, vals, n * 4u);
     return 0;
 }
+/* 1 when the current program already holds these n words at loc (kind tells the call apart) */
+static int glu_same(int32_t loc, uint8_t kind, const void *vals, unsigned n) {
+    if (!gls_prog_ok || n > 16u) return 0;
+    if (loc == -1 && gls_prog != 0u) return 1;
+    if (gls_prog < GLU_FAST_PROGS && (uint32_t)loc < GLU_FAST_LOCS)
+        return glu_match_or_put(&g_glu_fast[gls_prog][(uint32_t)loc], loc, kind, vals, n);
+    uint32_t h = (gls_prog * 2654435761u) ^ ((uint32_t)loc * 40503u);
+    uint32_t set = ((h ^ (h >> 16)) & ((GLU_SLOTS >> 1) - 1u)) << 1;
+    glu_ent *e0 = &g_glu[set], *e1 = &g_glu[set + 1u];
+    if (e0->live && e0->prog == gls_prog && e0->loc == loc) return glu_match_or_put(e0, loc, kind, vals, n);
+    if (e1->live && e1->prog == gls_prog && e1->loc == loc) return glu_match_or_put(e1, loc, kind, vals, n);
+    glu_ent *dst = !e0->live ? e0 : !e1->live ? e1 : ((h & 1u) ? e1 : e0);
+    return glu_match_or_put(dst, loc, kind, vals, n);
+}
 static void glu_forget(uint32_t prog) {
+    if (prog < GLU_FAST_PROGS) memset(g_glu_fast[prog], 0, sizeof g_glu_fast[prog]);
     for (unsigned i = 0; i < GLU_SLOTS; ++i) if (g_glu[i].live && g_glu[i].prog == prog) g_glu[i].live = 0;
 }
 
@@ -214,6 +333,10 @@ static void canonical_shader_loops(char *source) {
 }
 /* ---- context capability answers the shared shim delegates here ---------- */
 void isaac_web_get_integerv(uint32_t pname, uint32_t out) {
+    if (pname == GL_FRAMEBUFFER_BINDING && gls_fbo_draw_ok) {
+        if (isaac_is_guest_va(out)) isaac_w32(out, gls_fbo_draw);
+        return;
+    }
     GLint v[4] = {0, 0, 0, 0};
     if (isaac_web_gl_ready()) { isaac_gl_flush_batch(); glGetIntegerv((GLenum)pname, v); }
     if (isaac_is_guest_va(out)) isaac_w32(out, (uint32_t)v[0]);
@@ -277,6 +400,12 @@ void isaac_web_gl_report(void) {
     isaac_log("[isaac][gl] redundant state calls skipped: useProgram %u, activeTexture %u, bindTexture %u, blend %u, viewport %u, "
               "attrib enables %u, uniforms %u, caps %u",
               gls_skip_prog, gls_skip_unit, gls_skip_tex, gls_skip_blend, gls_skip_vp, gls_skip_attrib, gls_skip_uniform, gls_skip_cap);
+    if (gls_skip_fbo + gls_skip_rb + gls_skip_fbo_att + gls_skip_cc + gls_skip_texparam + gls_skip_misc)
+        isaac_log("[isaac][gl] extra state calls skipped: fbo %u, rb %u, fboAttach %u, clearState %u, texParam %u, misc %u",
+                  gls_skip_fbo, gls_skip_rb, gls_skip_fbo_att, gls_skip_cc, gls_skip_texparam, gls_skip_misc);
+    if (g_rp_throttled)
+        isaac_log("[isaac][gl] glReadPixels 1x1 PBO re-issues throttled: %u", g_rp_throttled);
+    isaac_gl_fast_report();
     if (g_rgb_widened)
         isaac_log("[isaac][gl] RGB rows widened to RGBA for an RGBA texture: %u glTexSubImage2D call(s)", g_rgb_widened);
     isaac_lazy_tex_report();
@@ -335,19 +464,43 @@ static uint32_t tex2d_bound(void) {
     uint32_t u = gls_unit_ok ? gls_unit - 0x84C0u : 0u;
     return u < GLS_UNITS && gls_tex2d[u] ? gls_tex2d[u] - 1u : 0u;
 }
-/* every kept texture bound on some unit gets its pixels before a draw samples it */
-static void lazy_before_draw(void) {
-    uint32_t pending = 0;
-    isaac_lazy_tex_stats(&pending, NULL, NULL, NULL, NULL, NULL);
-    if (!pending) return;
+/* Release 31: O(1) lazy-texture bitmask per bound texture unit. Avoids the
+ * 32-unit scan and isaac_lazy_tex_stats() call on every draw when no bound
+ * unit currently holds a deferred texture. */
+static inline void lazy_sync_unit_bit(uint32_t u) {
+    if (u >= GLS_UNITS) return;
+    uint32_t s = gls_tex2d[u];
+    if (s >= 2u && isaac_lazy_tex_pending(s - 1u)) gls_lazy_bound_mask |= (1u << u);
+    else gls_lazy_bound_mask &= ~(1u << u);
+}
+static void lazy_set_tex_bits(uint32_t name, int on) {
+    if (!name) return;
+    uint32_t want = name + 1u;
     for (unsigned u = 0; u < GLS_UNITS; ++u) {
+        if (gls_tex2d[u] == want) {
+            if (on) gls_lazy_bound_mask |= (1u << u);
+            else gls_lazy_bound_mask &= ~(1u << u);
+        }
+    }
+}
+/* every kept texture bound on some unit gets its pixels before a draw samples it */
+static inline void lazy_before_draw(void) {
+    if (!gls_lazy_bound_mask) return;
+    uint32_t mask = gls_lazy_bound_mask;
+    while (mask) {
+        unsigned u = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
         uint32_t s = gls_tex2d[u];
-        if (s < 2u || !isaac_lazy_tex_pending(s - 1u)) continue;
+        if (s < 2u || !isaac_lazy_tex_pending(s - 1u)) {
+            gls_lazy_bound_mask &= ~(1u << u);
+            continue;
+        }
         isaac_gl_flush_batch();
         uint32_t active = gls_unit_ok ? gls_unit : 0x84C0u;
         if (active != 0x84C0u + u) glActiveTexture(0x84C0u + u);
         isaac_lazy_tex_materialize(s - 1u, lazy_upload);
         if (active != 0x84C0u + u) glActiveTexture(active);
+        lazy_set_tex_bits(s - 1u, 0);
         ++g_lazy_at_draw;
     }
 }
@@ -407,13 +560,16 @@ static void tex_sub_rgb_as_rgba(uint32_t name, uint32_t x, uint32_t y, uint32_t 
 
 /* ---- the entry points ------------------------------------------------------ */
 /* ISAAC_GL_CHECK=1: glGetError after every forwarded call, naming it. */
-static int gl_check_mode(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("ISAAC_GL_CHECK"); v = (e && *e && *e != '0') ? 1 : 0; }
-    return v;
+static int g_gl_check_mode = -1;
+static inline int gl_check_mode(void) {
+    if (__builtin_expect(g_gl_check_mode < 0, 0)) {
+        const char *e = getenv("ISAAC_GL_CHECK");
+        g_gl_check_mode = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_gl_check_mode;
 }
-static void gl_check(const char *fn) {
-    if (!gl_check_mode()) return;
+static inline void gl_check(const char *fn) {
+    if (__builtin_expect(!gl_check_mode(), 1)) return;
     isaac_gl_flush_batch();
     GLenum err;
     while ((err = glGetError()) != GL_NO_ERROR) {
@@ -431,7 +587,12 @@ static void gl_check(const char *fn) {
 #define GL_SHADER_NAMES 4096
 static uint8_t g_shader_is_frag[GL_SHADER_NAMES];
 
-GLFN(glClear)                { ENTER; isaac_gl_flush_batch(); glClear(A(0)); RET0; }
+GLFN(glClear) {
+    ENTER;
+    if (isaac_gl_batch_clear(A(0))) RET0;
+    glClear(A(0));
+    RET0;
+}
 GLFN(glActiveTexture) {
     ENTER;
     isaac_glc_tex_active(A(0));
@@ -442,8 +603,36 @@ GLFN(glActiveTexture) {
     RET0;
 }
 GLFN(glAttachShader)         { ENTER; glAttachShader(A(0), A(1)); RET0; }
-GLFN(glBindFramebuffer)      { ENTER; isaac_gl_flush_batch(); isaac_glc_fbo_bind(A(0), A(1)); glBindFramebuffer(A(0), A(1)); RET0; }
-GLFN(glBindRenderbuffer)     { ENTER; isaac_gl_flush_batch(); isaac_glc_rb_bind(A(1)); glBindRenderbuffer(A(0), A(1)); RET0; }
+GLFN(glBindFramebuffer) {
+    ENTER;
+    uint32_t target = A(0), name = A(1);
+    isaac_glc_fbo_bind(target, name);
+    if (target == GL_FRAMEBUFFER) {
+        if (gls_fbo_draw_ok && gls_fbo_read_ok && gls_fbo_draw == name && gls_fbo_read == name) { ++gls_skip_fbo; RET0; }
+        gls_fbo_draw = gls_fbo_read = name; gls_fbo_draw_ok = gls_fbo_read_ok = 1;
+    } else if (target == GL_DRAW_FRAMEBUFFER) {
+        if (gls_fbo_draw_ok && gls_fbo_draw == name) { ++gls_skip_fbo; RET0; }
+        gls_fbo_draw = name; gls_fbo_draw_ok = 1;
+    } else if (target == GL_READ_FRAMEBUFFER) {
+        if (gls_fbo_read_ok && gls_fbo_read == name) { ++gls_skip_fbo; RET0; }
+        gls_fbo_read = name; gls_fbo_read_ok = 1;
+    }
+    if (isaac_gl_batch_bind_fbo(target, name)) RET0;
+    glBindFramebuffer(target, name);
+    RET0;
+}
+GLFN(glBindRenderbuffer) {
+    ENTER;
+    uint32_t target = A(0), name = A(1);
+    isaac_glc_rb_bind(name);
+    if (target == GL_RENDERBUFFER) {
+        if (gls_rb_ok && gls_rb == name) { ++gls_skip_rb; RET0; }
+        gls_rb = name; gls_rb_ok = 1;
+    }
+    if (isaac_gl_batch_bind_rb(target, name)) RET0;
+    glBindRenderbuffer(target, name);
+    RET0;
+}
 GLFN(glBindTexture) {
     ENTER;
     isaac_glc_tex_bind(A(0), A(1));
@@ -451,7 +640,10 @@ GLFN(glBindTexture) {
         uint32_t u = gls_unit_ok ? gls_unit - 0x84C0u : 0u;          /* GL_TEXTURE0 */
         uint32_t *slot = u < GLS_UNITS ? (A(0) == 0x0DE1u ? &gls_tex2d[u] : A(0) == 0x8513u ? &gls_texcube[u] : NULL) : NULL;
         if (slot && *slot == A(1) + 1u) { ++gls_skip_tex; RET0; }    /* stored as name + 1: 0 means unknown */
-        if (slot) *slot = A(1) + 1u;
+        if (slot) {
+            *slot = A(1) + 1u;
+            if (A(0) == 0x0DE1u) lazy_sync_unit_bit(u);
+        }
     }
     if (isaac_gl_batch_bind_tex(A(0), A(1))) RET0;
     glBindTexture(A(0), A(1));
@@ -483,15 +675,28 @@ GLFN(glCheckFramebufferStatus) {
     RETV(st);
 }
 GLFN(glClampColorARB)        { ENTER; RET0; }
-GLFN(glClearColor)           { ENTER; isaac_gl_flush_batch(); glClearColor(AF(0), AF(1), AF(2), AF(3)); RET0; }
+GLFN(glClearColor) {
+    ENTER;
+    uint32_t r = A(0), g = A(1), b = A(2), a = A(3);
+    if (gls_cc_ok && gls_cc[0] == r && gls_cc[1] == g && gls_cc[2] == b && gls_cc[3] == a) { ++gls_skip_cc; RET0; }
+    gls_cc[0] = r; gls_cc[1] = g; gls_cc[2] = b; gls_cc[3] = a; gls_cc_ok = 1;
+    if (isaac_gl_batch_clear_color(r, g, b, a)) RET0;
+    glClearColor(AF(0), AF(1), AF(2), AF(3));
+    RET0;
+}
 GLFN(glClearDepth) {
     ENTER;
-    isaac_gl_flush_batch();
     uint32_t lo = A(0), hi = A(1);
     uint64_t bits = ((uint64_t)hi << 32) | lo;
     double d;
     memcpy(&d, &bits, 8);
-    glClearDepthf((float)d);
+    float f = (float)d;
+    uint32_t fb;
+    memcpy(&fb, &f, 4);
+    if (gls_cd_ok && gls_cd == fb) { ++gls_skip_cc; RET0; }
+    gls_cd = fb; gls_cd_ok = 1;
+    if (isaac_gl_batch_clear_depth(fb)) RET0;
+    glClearDepthf(f);
     RET0;
 }
 GLFN(glCompileShader)        { ENTER; glCompileShader(A(0)); RET0; }
@@ -502,12 +707,25 @@ GLFN(glCreateShader) {
     if (sh < GL_SHADER_NAMES) g_shader_is_frag[sh] = (A(0) == 0x8B30u);
     RETV(sh);
 }
-GLFN(glCullFace)             { ENTER; isaac_gl_flush_batch(); glCullFace(A(0)); RET0; }
+GLFN(glCullFace) {
+    ENTER;
+    uint32_t m = A(0);
+    if (gls_cull_ok && gls_cull == m) { ++gls_skip_misc; RET0; }
+    gls_cull = m; gls_cull_ok = 1;
+    if (isaac_gl_batch_cull_face(m)) RET0;
+    glCullFace(m);
+    RET0;
+}
 GLFN(glDeleteFramebuffers) {
     ENTER;
     isaac_gl_flush_batch();
     const GLuint *names = (const GLuint *)AP(1);
-    for (uint32_t i = 0; names && i < A(0); ++i) isaac_glc_fbo_delete(names[i]);
+    for (uint32_t i = 0; names && i < A(0); ++i) {
+        isaac_glc_fbo_delete(names[i]);
+        gls_fbo_att_drop_fb(names[i]);
+        if (gls_fbo_draw_ok && gls_fbo_draw == names[i]) gls_fbo_draw = 0;
+        if (gls_fbo_read_ok && gls_fbo_read == names[i]) gls_fbo_read = 0;
+    }
     glDeleteFramebuffers((GLsizei)A(0), names);
     RET0;
 }
@@ -516,7 +734,11 @@ GLFN(glDeleteRenderbuffers) {
     ENTER;
     isaac_gl_flush_batch();
     const GLuint *names = (const GLuint *)AP(1);
-    for (uint32_t i = 0; names && i < A(0); ++i) isaac_glc_rb_delete(names[i]);
+    for (uint32_t i = 0; names && i < A(0); ++i) {
+        isaac_glc_rb_delete(names[i]);
+        gls_fbo_att_drop_obj(0, names[i]);
+        if (gls_rb_ok && gls_rb == names[i]) gls_rb = 0;
+    }
     glDeleteRenderbuffers((GLsizei)A(0), names);
     RET0;
 }
@@ -528,15 +750,26 @@ GLFN(glDeleteTextures) {
     for (uint32_t i = 0; names && i < A(0); ++i) {
         isaac_lazy_tex_drop(names[i]);
         isaac_glc_tex_delete(names[i]);
+        gls_fbo_att_drop_obj(1, names[i]);
+        if (names[i] < GLS_TEXPARAM_MAX) g_tex_param_mask[names[i]] = 0;
         for (unsigned u = 0; u < GLS_UNITS; ++u) {
             if (gls_tex2d[u] == names[i] + 1u) gls_tex2d[u] = 0;
+            if (!gls_tex2d[u]) gls_lazy_bound_mask &= ~(1u << u);
             if (gls_texcube[u] == names[i] + 1u) gls_texcube[u] = 0;
         }
     }
     glDeleteTextures((GLsizei)A(0), names);
     RET0;
 }
-GLFN(glDepthFunc)            { ENTER; isaac_gl_flush_batch(); glDepthFunc(A(0)); RET0; }
+GLFN(glDepthFunc) {
+    ENTER;
+    uint32_t f = A(0);
+    if (gls_dfunc_ok && gls_dfunc == f) { ++gls_skip_misc; RET0; }
+    gls_dfunc = f; gls_dfunc_ok = 1;
+    if (isaac_gl_batch_depth_func(f)) RET0;
+    glDepthFunc(f);
+    RET0;
+}
 /* round 124: GL_TEXTURE_2D (0x0DE1) is a fixed-function cap -- with shaders bound it changes nothing on
  * desktop GL, and WebGL2 has no such cap (GL_INVALID_ENUM; the video path enables it every frame) */
 GLFN(glDisable) {
@@ -605,8 +838,28 @@ GLFN(glEnableVertexAttribArray) {
     glEnableVertexAttribArray(A(0));
     RET0;
 }
-GLFN(glFramebufferRenderbuffer) { ENTER; isaac_gl_flush_batch(); isaac_glc_fbo_attach(A(0), A(1), 0, A(3), 0); glFramebufferRenderbuffer(A(0), A(1), A(2), A(3)); RET0; }
-GLFN(glFramebufferTexture2D) { ENTER; isaac_gl_flush_batch(); if (isaac_lazy_tex_pending(A(3))) { lazy_materialize_unbound(A(3)); ++g_lazy_at_attach; } isaac_glc_fbo_attach(A(0), A(1), 1, A(3), (A(2) << 8) ^ A(4)); glFramebufferTexture2D(A(0), A(1), A(2), A(3), (GLint)A(4)); RET0; }
+GLFN(glFramebufferRenderbuffer) {
+    ENTER;
+    isaac_glc_fbo_attach(A(0), A(1), 0, A(3), 0);
+    if (gls_fbo_att_same_or_set(A(0), A(1), 0, A(2), A(3), 0)) { ++gls_skip_fbo_att; RET0; }
+    if (isaac_gl_batch_fbo_rb(A(0), A(1), A(2), A(3))) RET0;
+    glFramebufferRenderbuffer(A(0), A(1), A(2), A(3));
+    RET0;
+}
+GLFN(glFramebufferTexture2D) {
+    ENTER;
+    if (isaac_lazy_tex_pending(A(3))) {
+        isaac_gl_flush_batch();
+        lazy_materialize_unbound(A(3));
+        lazy_set_tex_bits(A(3), 0);
+        ++g_lazy_at_attach;
+    }
+    isaac_glc_fbo_attach(A(0), A(1), 1, A(3), (A(2) << 8) ^ A(4));
+    if (gls_fbo_att_same_or_set(A(0), A(1), 1, A(2), A(3), (int32_t)A(4))) { ++gls_skip_fbo_att; RET0; }
+    if (isaac_gl_batch_fbo_tex2d(A(0), A(1), A(2), A(3), (int32_t)A(4))) RET0;
+    glFramebufferTexture2D(A(0), A(1), A(2), A(3), (GLint)A(4));
+    RET0;
+}
 GLFN(glGenFramebuffers)      { ENTER; glGenFramebuffers((GLsizei)A(0), (GLuint *)AP(1)); RET0; }
 GLFN(glGenRenderbuffers)     { ENTER; glGenRenderbuffers((GLsizei)A(0), (GLuint *)AP(1)); RET0; }
 GLFN(glGenTextures)          { ENTER; glGenTextures((GLsizei)A(0), (GLuint *)AP(1)); RET0; }
@@ -627,6 +880,7 @@ GLFN(glGetRenderbufferParameteriv) {
     uint32_t v;                      /* round 37: answered from the storage call */
     GLint *out = (GLint *)AP(2);
     if (out && A(0) == GL_RENDERBUFFER && isaac_glc_rb_param(A(1), &v)) { *out = (GLint)v; RET0; }
+    isaac_gl_flush_batch();
     glGetRenderbufferParameteriv(A(0), A(1), out);
     RET0;
 }
@@ -694,7 +948,7 @@ static GLsync g_rp_fence[RP_RING];
 static unsigned g_rp_next;                    /* the slot written next: the oldest */
 static uint8_t g_rp_px[4];
 static int g_rp_have;
-static uint32_t g_rp_async, g_rp_waited;
+static uint32_t g_rp_async, g_rp_waited, g_rp_inflight, g_rp_last_present;
 static int rp_mode(void) {                    /* 0 sync, 1 async, 2 async + a checking sync read */
     static int v = -1;
     if (v < 0) {
@@ -705,6 +959,7 @@ static int rp_mode(void) {                    /* 0 sync, 1 async, 2 async + a ch
 }
 /* the reads that have completed, oldest first, so the newest is kept */
 static void rp_harvest(void) {
+    if (!g_rp_inflight) return;
     for (unsigned k = 0; k < RP_RING; ++k) {
         unsigned s = (g_rp_next + k) % RP_RING;
         if (!g_rp_fence[s]) continue;
@@ -719,12 +974,24 @@ static void rp_harvest(void) {
         }
         glDeleteSync(g_rp_fence[s]);
         g_rp_fence[s] = 0;
+        if (g_rp_inflight) --g_rp_inflight;
     }
 }
 static void rp_issue(GLint x, GLint y) {
+    /* Release 31: Entity_Player::Update samples the 1x1 pixel under the player
+     * every walking tick, while only footprint/sprite tint uses it (~every 6
+     * ticks). Skip re-issuing PBO+fenceSync while a fence is in flight or fewer
+     * than 6 frames have presented since the last read (unless CHECK=1). Also
+     * avoids flushing the GL command batch on throttled ticks. */
+    if (rp_mode() == 1 && (g_rp_inflight > 0u || (g_present_count - g_rp_last_present) < 6u)) {
+        ++g_rp_throttled;
+        return;
+    }
+    isaac_gl_flush_batch();
+    g_rp_last_present = g_present_count;
     unsigned s = g_rp_next;
     g_rp_next = (g_rp_next + 1u) % RP_RING;
-    if (g_rp_fence[s]) { glDeleteSync(g_rp_fence[s]); g_rp_fence[s] = 0; }   /* four footsteps late: dropped */
+    if (g_rp_fence[s]) { glDeleteSync(g_rp_fence[s]); g_rp_fence[s] = 0; if (g_rp_inflight) --g_rp_inflight; }   /* four footsteps late: dropped */
     if (!g_rp_pbo[s]) {
         glGenBuffers(1, &g_rp_pbo[s]);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_rp_pbo[s]);
@@ -735,10 +1002,10 @@ static void rp_issue(GLint x, GLint y) {
     glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     g_rp_fence[s] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (g_rp_fence[s]) ++g_rp_inflight;
 }
 GLFN(glReadPixels) {
     ENTER;
-    isaac_gl_flush_batch();
     isaac_glc_count_readpixels(A(0), A(1), A(2), A(3), A(4), A(4) == 0x1908u ? 4u : A(4) == 0x1907u ? 3u : 1u);   /* GL_RGBA / GL_RGB */
     if (g_rp_logged < 3u) { ++g_rp_logged; isaac_readpixels_stack_js((int)A(0), (int)A(1), (int)A(2), (int)A(3)); }
     uint8_t *dst = (uint8_t *)AP(6);
@@ -758,16 +1025,26 @@ GLFN(glReadPixels) {
             }
             RET0;
         }
+        isaac_gl_flush_batch();
         glReadPixels((GLint)A(0), (GLint)A(1), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, dst);
         memcpy(g_rp_px, dst, 4);
         g_rp_have = 1;
+        g_rp_last_present = g_present_count;
         ++g_rp_waited;
         RET0;
     }
+    isaac_gl_flush_batch();
     glReadPixels((GLint)A(0), (GLint)A(1), (GLsizei)A(2), (GLsizei)A(3), A(4), A(5), AP(6));
     RET0;
 }
-GLFN(glRenderbufferStorage)  { ENTER; isaac_gl_flush_batch(); isaac_glc_rb_storage(A(1), A(2), A(3), 0); glRenderbufferStorage(A(0), A(1), (GLsizei)A(2), (GLsizei)A(3)); RET0; }
+GLFN(glRenderbufferStorage) {
+    ENTER;
+    isaac_gl_flush_batch();
+    isaac_glc_rb_storage(A(1), A(2), A(3), 0);
+    if (gls_rb_ok) gls_fbo_att_drop_obj(0, gls_rb);
+    glRenderbufferStorage(A(0), A(1), (GLsizei)A(2), (GLsizei)A(3));
+    RET0;
+}
 GLFN(glShaderSource) {
     ENTER;
     GLuint shader = A(0);
@@ -835,25 +1112,47 @@ GLFN(glTexImage2D) {
     if (A(8)) g_tex_image_bytes += (uint64_t)A(3) * A(4) * 4u;
     if (A(0) == GL_TEXTURE_2D) {
         uint32_t name = tex2d_bound();
+        if (name) gls_fbo_att_drop_obj(1, name);
         /* round 97: a kept texture uploaded again: level 0 replaces what was kept,
          * another level needs level 0 there first */
         if (name && isaac_lazy_tex_pending(name)) {
             if (A(1) == 0u) isaac_lazy_tex_drop(name);
             else isaac_lazy_tex_materialize(name, lazy_upload);
+            lazy_set_tex_bits(name, 0);
         }
-        if (name && isaac_lazy_tex_defer(name, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), (const uint8_t *)AP(8)))
+        if (name && isaac_lazy_tex_defer(name, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), (const uint8_t *)AP(8))) {
+            lazy_set_tex_bits(name, 1);
             RET0;
+        }
     }
     tex_upload(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), (const uint8_t *)AP(8));
     RET0;
 }
-GLFN(glTexParameteri)        { ENTER; isaac_gl_flush_batch(); glTexParameteri(A(0), A(1), (GLint)A(2)); RET0; }
+GLFN(glTexParameteri) {
+    ENTER;
+    uint32_t target = A(0), pname = A(1), param = A(2);
+    if (target == GL_TEXTURE_2D) {
+        int slot = texparam_slot(pname);
+        uint32_t tex = tex2d_bound();
+        if (slot >= 0 && tex && tex < GLS_TEXPARAM_MAX) {
+            uint8_t bit = (uint8_t)(1u << slot);
+            if ((g_tex_param_mask[tex] & bit) && g_tex_param[tex][slot] == param) {
+                ++gls_skip_texparam; RET0;
+            }
+            g_tex_param_mask[tex] |= bit;
+            g_tex_param[tex][slot] = param;
+        }
+    }
+    if (isaac_gl_batch_tex_parami(target, pname, (int32_t)param)) RET0;
+    glTexParameteri(target, pname, (GLint)param);
+    RET0;
+}
 GLFN(glTexSubImage2D) {
     ENTER;
     isaac_gl_flush_batch();
     if (A(0) == GL_TEXTURE_2D) {                       /* round 97: written into: it needs its pixels first */
         uint32_t name = tex2d_bound();
-        if (name && isaac_lazy_tex_materialize(name, lazy_upload)) ++g_lazy_at_write;
+        if (name && isaac_lazy_tex_materialize(name, lazy_upload)) { lazy_set_tex_bits(name, 0); ++g_lazy_at_write; }
         /* round 124 (issue 18): RGB rows into an RGBA texture (every ending video's frames) go up as RGBA */
         if (name && A(1) == 0u && AP(8) && rgb_widen_mode() && isaac_gl_sub_rgb_into_rgba(isaac_glc_tex_ifmt(name), A(6), A(7))) {
             tex_sub_rgb_as_rgba(name, A(2), A(3), A(4), A(5), (const uint8_t *)AP(8));
@@ -866,22 +1165,38 @@ GLFN(glTexSubImage2D) {
 }
 GLFN(glUniform1fv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 1, AP(2), 1)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_fv((GLint)A(0), 1, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform1fv((GLint)A(0), (GLsizei)A(1), (const GLfloat *)AP(2)); RET0; }
 GLFN(glUniform1i)            { ENTER; { uint32_t v = A(1); if (glu_same((GLint)A(0), 2, &v, 1)) { ++gls_skip_uniform; RET0; } } if (isaac_gl_batch_uni_1i((GLint)A(0), (GLint)A(1))) RET0; glUniform1i((GLint)A(0), (GLint)A(1)); RET0; }
-GLFN(glUniform1iv)           { ENTER; isaac_gl_flush_batch(); glUniform1iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
-GLFN(glUniform1uiv)          { ENTER; isaac_gl_flush_batch(); glUniform1uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
+GLFN(glUniform1iv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 8, AP(2), 1)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_iv((GLint)A(0), 1, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform1iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
+GLFN(glUniform1uiv)          { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 12, AP(2), 1)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_uiv((GLint)A(0), 1, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform1uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
 GLFN(glUniform2fv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 3, AP(2), 2)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_fv((GLint)A(0), 2, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform2fv((GLint)A(0), (GLsizei)A(1), (const GLfloat *)AP(2)); RET0; }
-GLFN(glUniform2iv)           { ENTER; isaac_gl_flush_batch(); glUniform2iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
-GLFN(glUniform2uiv)          { ENTER; isaac_gl_flush_batch(); glUniform2uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
+GLFN(glUniform2iv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 9, AP(2), 2)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_iv((GLint)A(0), 2, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform2iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
+GLFN(glUniform2uiv)          { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 13, AP(2), 2)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_uiv((GLint)A(0), 2, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform2uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
 GLFN(glUniform3fv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 4, AP(2), 3)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_fv((GLint)A(0), 3, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform3fv((GLint)A(0), (GLsizei)A(1), (const GLfloat *)AP(2)); RET0; }
-GLFN(glUniform3iv)           { ENTER; isaac_gl_flush_batch(); glUniform3iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
-GLFN(glUniform3uiv)          { ENTER; isaac_gl_flush_batch(); glUniform3uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
+GLFN(glUniform3iv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 10, AP(2), 3)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_iv((GLint)A(0), 3, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform3iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
+GLFN(glUniform3uiv)          { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 14, AP(2), 3)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_uiv((GLint)A(0), 3, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform3uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
 GLFN(glUniform4fv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 5, AP(2), 4)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_fv((GLint)A(0), 4, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform4fv((GLint)A(0), (GLsizei)A(1), (const GLfloat *)AP(2)); RET0; }
-GLFN(glUniform4iv)           { ENTER; isaac_gl_flush_batch(); glUniform4iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
-GLFN(glUniform4uiv)          { ENTER; isaac_gl_flush_batch(); glUniform4uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
+GLFN(glUniform4iv)           { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 11, AP(2), 4)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_iv((GLint)A(0), 4, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform4iv((GLint)A(0), (GLsizei)A(1), (const GLint *)AP(2)); RET0; }
+GLFN(glUniform4uiv)          { ENTER; if (A(1) == 1u && AP(2)) { if (glu_same((GLint)A(0), 15, AP(2), 4)) { ++gls_skip_uniform; RET0; } if (isaac_gl_batch_uni_uiv((GLint)A(0), 4, AP(2))) RET0; } else isaac_gl_flush_batch(); glUniform4uiv((GLint)A(0), (GLsizei)A(1), (const GLuint *)AP(2)); RET0; }
 #define UMAT(name, fn) GLFN(name) { ENTER; isaac_gl_flush_batch(); fn((GLint)A(0), (GLsizei)A(1), (GLboolean)A(2), (const GLfloat *)AP(3)); RET0; }
-UMAT(glUniformMatrix2fv, glUniformMatrix2fv)
+GLFN(glUniformMatrix2fv) {
+    ENTER;
+    if (A(1) == 1u && AP(3)) {
+        if (glu_same((GLint)A(0), (uint8_t)(A(2) ? 17 : 16), AP(3), 4)) { ++gls_skip_uniform; RET0; }
+        if (isaac_gl_batch_uni_mat_sq((GLint)A(0), 2, (uint8_t)(A(2) != 0u), AP(3))) RET0;
+    } else isaac_gl_flush_batch();
+    glUniformMatrix2fv((GLint)A(0), (GLsizei)A(1), (GLboolean)A(2), (const GLfloat *)AP(3));
+    RET0;
+}
 UMAT(glUniformMatrix2x3fv, glUniformMatrix2x3fv)
 UMAT(glUniformMatrix2x4fv, glUniformMatrix2x4fv)
-UMAT(glUniformMatrix3fv, glUniformMatrix3fv)
+GLFN(glUniformMatrix3fv) {
+    ENTER;
+    if (A(1) == 1u && AP(3)) {
+        if (glu_same((GLint)A(0), (uint8_t)(A(2) ? 19 : 18), AP(3), 9)) { ++gls_skip_uniform; RET0; }
+        if (isaac_gl_batch_uni_mat_sq((GLint)A(0), 3, (uint8_t)(A(2) != 0u), AP(3))) RET0;
+    } else isaac_gl_flush_batch();
+    glUniformMatrix3fv((GLint)A(0), (GLsizei)A(1), (GLboolean)A(2), (const GLfloat *)AP(3));
+    RET0;
+}
 UMAT(glUniformMatrix3x2fv, glUniformMatrix3x2fv)
 UMAT(glUniformMatrix3x4fv, glUniformMatrix3x4fv)
 GLFN(glUniformMatrix4fv) {          /* round 48: the projection matrix is re-sent per draw */
@@ -914,10 +1229,142 @@ GLFN(glVertexStream2fATI)    { ENTER; RET0; }
 GLFN(glViewport) {
     ENTER;
     if (gls_vp_ok && gls_vp[0] == A(0) && gls_vp[1] == A(1) && gls_vp[2] == A(2) && gls_vp[3] == A(3)) { ++gls_skip_vp; RET0; }
-    isaac_gl_flush_batch();
     gls_vp[0] = A(0); gls_vp[1] = A(1); gls_vp[2] = A(2); gls_vp[3] = A(3); gls_vp_ok = 1;
+    if (isaac_gl_batch_viewport(A(0), A(1), A(2), A(3))) RET0;
     glViewport((GLint)A(0), (GLint)A(1), (GLsizei)A(2), (GLsizei)A(3));
     RET0;
+}
+
+/* ---- direct C entry points for host_gl_fast.c (Release 31) ----------------
+ * Same shadow state and WebGL2 command-buffer batching as the GLFN wrappers,
+ * called directly from native QuadBatch::Flush (0x00a67bd0) without pushing
+ * synthetic guest stacks or bouncing through indirect shim tables. */
+int isaac_glw_check_mode(void) { return gl_check_mode(); }
+
+void isaac_glw_use_program(uint32_t prog) {
+    ++g_gl_calls;
+    if (gls_prog_ok && gls_prog == prog) { ++gls_skip_prog; return; }
+    gls_prog = prog; gls_prog_ok = 1;
+    if (isaac_gl_batch_use_prog(prog)) return;
+    glUseProgram(prog);
+}
+void isaac_glw_active_texture(uint32_t unit) {
+    ++g_gl_calls;
+    isaac_glc_tex_active(unit);
+    if (gls_unit_ok && gls_unit == unit) { ++gls_skip_unit; return; }
+    gls_unit = unit; gls_unit_ok = 1;
+    if (isaac_gl_batch_active_tex(unit)) return;
+    glActiveTexture(unit);
+}
+void isaac_glw_bind_texture_2d(uint32_t name) {
+    ++g_gl_calls;
+    isaac_glc_tex_bind(GL_TEXTURE_2D, name);
+    uint32_t u = gls_unit_ok ? gls_unit - 0x84C0u : 0u;
+    if (u < GLS_UNITS) {
+        if (gls_tex2d[u] == name + 1u) { ++gls_skip_tex; return; }
+        gls_tex2d[u] = name + 1u;
+        lazy_sync_unit_bit(u);
+    }
+    if (isaac_gl_batch_bind_tex(GL_TEXTURE_2D, name)) return;
+    glBindTexture(GL_TEXTURE_2D, name);
+}
+void isaac_glw_blend_equation(uint32_t mode) {
+    ++g_gl_calls;
+    if (gls_blend_eq_ok && gls_blend_eq == mode) { ++gls_skip_blend; return; }
+    gls_blend_eq = mode; gls_blend_eq_ok = 1;
+    if (isaac_gl_batch_blend_eq(mode)) return;
+    glBlendEquation(mode);
+}
+void isaac_glw_blend_func_separate(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da) {
+    ++g_gl_calls;
+    if (gls_blend_ok && gls_blend[0] == sr && gls_blend[1] == dr && gls_blend[2] == sa && gls_blend[3] == da) {
+        ++gls_skip_blend; return;
+    }
+    gls_blend[0] = sr; gls_blend[1] = dr; gls_blend[2] = sa; gls_blend[3] = da; gls_blend_ok = 1;
+    if (isaac_gl_batch_blend_func(sr, dr, sa, da)) return;
+    glBlendFuncSeparate(sr, dr, sa, da);
+}
+void isaac_glw_uniform_1i(int32_t loc, int32_t val) {
+    ++g_gl_calls;
+    uint32_t v = (uint32_t)val;
+    if (glu_same(loc, 2, &v, 1)) { ++gls_skip_uniform; return; }
+    if (isaac_gl_batch_uni_1i(loc, val)) return;
+    glUniform1i(loc, val);
+}
+void isaac_glw_uniform_fv(int32_t loc, uint8_t n, const void *vals) {
+    static const uint8_t kind_of[5] = { 0, 1, 3, 4, 5 };
+    ++g_gl_calls;
+    if (glu_same(loc, kind_of[n], vals, n)) { ++gls_skip_uniform; return; }
+    if (isaac_gl_batch_uni_fv(loc, n, vals)) return;
+    const GLfloat *p = (const GLfloat *)vals;
+    switch (n) {
+    case 1: glUniform1fv(loc, 1, p); break;
+    case 2: glUniform2fv(loc, 1, p); break;
+    case 3: glUniform3fv(loc, 1, p); break;
+    case 4: glUniform4fv(loc, 1, p); break;
+    }
+}
+void isaac_glw_uniform_iv(int32_t loc, uint8_t n, const void *vals) {
+    ++g_gl_calls;
+    if (glu_same(loc, (uint8_t)(7u + n), vals, n)) { ++gls_skip_uniform; return; }
+    if (isaac_gl_batch_uni_iv(loc, n, vals)) return;
+    const GLint *p = (const GLint *)vals;
+    switch (n) {
+    case 1: glUniform1iv(loc, 1, p); break;
+    case 2: glUniform2iv(loc, 1, p); break;
+    case 3: glUniform3iv(loc, 1, p); break;
+    case 4: glUniform4iv(loc, 1, p); break;
+    }
+}
+void isaac_glw_uniform_uiv(int32_t loc, uint8_t n, const void *vals) {
+    ++g_gl_calls;
+    if (glu_same(loc, (uint8_t)(11u + n), vals, n)) { ++gls_skip_uniform; return; }
+    if (isaac_gl_batch_uni_uiv(loc, n, vals)) return;
+    const GLuint *p = (const GLuint *)vals;
+    switch (n) {
+    case 1: glUniform1uiv(loc, 1, p); break;
+    case 2: glUniform2uiv(loc, 1, p); break;
+    case 3: glUniform3uiv(loc, 1, p); break;
+    case 4: glUniform4uiv(loc, 1, p); break;
+    }
+}
+void isaac_glw_uniform_mat4(int32_t loc, const void *vals) {
+    ++g_gl_calls;
+    if (glu_same(loc, 6, vals, 16)) { ++gls_skip_uniform; return; }
+    if (isaac_gl_batch_uni_mat4(loc, 0, vals)) return;
+    glUniformMatrix4fv(loc, 1, GL_FALSE, (const GLfloat *)vals);
+}
+void isaac_glw_uniform_mat_other(uint32_t utype, int32_t loc, const void *vals) {
+    ++g_gl_calls;
+    const GLfloat *p = (const GLfloat *)vals;
+    if (utype == 20u) {
+        if (glu_same(loc, 16, vals, 4)) { ++gls_skip_uniform; return; }
+        if (isaac_gl_batch_uni_mat_sq(loc, 2, 0, vals)) return;
+        glUniformMatrix2fv(loc, 1, GL_FALSE, p);
+        return;
+    }
+    if (utype == 24u) {
+        if (glu_same(loc, 18, vals, 9)) { ++gls_skip_uniform; return; }
+        if (isaac_gl_batch_uni_mat_sq(loc, 3, 0, vals)) return;
+        glUniformMatrix3fv(loc, 1, GL_FALSE, p);
+        return;
+    }
+    isaac_gl_flush_batch();
+    switch (utype) {
+    case 21u: glUniformMatrix2x3fv(loc, 1, GL_FALSE, p); break;
+    case 22u: glUniformMatrix2x4fv(loc, 1, GL_FALSE, p); break;
+    case 23u: glUniformMatrix3x2fv(loc, 1, GL_FALSE, p); break;
+    case 25u: glUniformMatrix3x4fv(loc, 1, GL_FALSE, p); break;
+    case 26u: glUniformMatrix4x2fv(loc, 1, GL_FALSE, p); break;
+    case 27u: glUniformMatrix4x3fv(loc, 1, GL_FALSE, p); break;
+    default: break;
+    }
+}
+void isaac_glw_draw_canonical_quads(uint32_t mode, uint32_t quads, uint32_t type, uint32_t fallback_ibo_va) {
+    ++g_gl_calls;
+    lazy_before_draw();
+    if (!isaac_gl_draw_canonical_quads((GLenum)mode, quads, (GLenum)type))
+        isaac_gl_draw_elements((GLenum)mode, (GLsizei)(quads * 6u), (GLenum)type, fallback_ibo_va);
 }
 
 #endif /* ISAAC_WEB */

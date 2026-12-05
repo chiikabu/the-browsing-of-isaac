@@ -1074,6 +1074,7 @@ int isaac_render_gate(void) {
 /* the frame's other duties when its render is skipped: what SwapBuffers does
  * besides presenting -- one audio-thread iteration, one slice per thread job */
 void isaac_render_skipped(CpuState *restrict cpu) {
+    isaac_audio_clock_invalidate();
     { extern void isaac_audio_pump(const CpuState *cpu); isaac_audio_pump(cpu); }
     { extern void isaac_threads_slice(CpuState *restrict cpu); isaac_threads_slice(cpu); }
     /* the next tick may not come early: wait out the rest (a JSPI suspension,
@@ -1081,7 +1082,9 @@ void isaac_render_skipped(CpuState *restrict cpu) {
     if (g_rg_wait >= 1.0) {
         double t0 = emscripten_get_now();
         gate_wait(g_rg_wait);                    /* round 107: wakes at the deadline */
-        g_rg_asked += g_rg_wait; g_rg_slept += emscripten_get_now() - t0; ++g_rg_sleeps;
+        double t1 = emscripten_get_now();
+        g_rg_asked += g_rg_wait; g_rg_slept += t1 - t0; ++g_rg_sleeps;
+        isaac_audio_clock_seed(t1);
     }
     isaac_render_gate_resumed(emscripten_get_now());
 }
@@ -1097,6 +1100,7 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
     (void)isaac_arg(cpu, 0);
     static double last_ms;
     double now = emscripten_get_now();
+    isaac_audio_clock_seed(now);
     isaac_render_gate_presenting(now);           /* round 93: the render that ends here, timed */
     ++g_frames_presented;
     /* The engine mixes on a thread this port does not have; one iteration
@@ -1160,6 +1164,7 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
             g_rg_pace_asked += pace; g_rg_pace_slept += t1 - t; ++g_rg_paces;
             t = t1;
         }
+        isaac_audio_clock_seed(t);
         isaac_render_gate_resumed(t);
     }
 #endif

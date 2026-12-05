@@ -380,9 +380,17 @@ void isaac_glc_fbo_set_status(uint32_t target, uint32_t status);
 int  isaac_glc_loc_get(uint32_t prog, uint8_t kind, const char *name, int32_t *loc);
 void isaac_glc_loc_put(uint32_t prog, uint8_t kind, const char *name, int32_t loc);
 void isaac_glc_loc_flush(uint32_t prog);
+uint32_t isaac_glc_loc_gen(void);
 void isaac_glc_count_readpixels(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp);
 void isaac_glc_report(void);
 void isaac_glc_reset(void);
+int  isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va, uint32_t count, uint32_t *out_dst);
+int  isaac_fast_quad_pack_verify_run(uint32_t self, uint32_t uvs_va, uint32_t quads_va, uint32_t count);
+void isaac_fast_quad_pack_verify_check(uint32_t lifted_dst);
+int  isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes);
+int  isaac_fast_shader_bind_attribs(uint32_t shader, uint32_t base_ptr_va, uint32_t stride);
+int  isaac_fast_shader_unbind_attribs(uint32_t shader);
+void isaac_gl_fast_report(void);
 /* Round 49: stb_vorbis's imdct butterfly, bit-exact on guest memory (host_fastpath.c) */
 void isaac_fast_imdct_r_loop(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off, uint32_t a_va, uint32_t k1);
 void isaac_fast_imdct_r_loop_range(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off, uint32_t *lo, uint32_t *len);
@@ -418,6 +426,9 @@ int      isaac_fast_6a8120(float x, uint32_t *out);
 int      isaac_fast_get_render_z(uint32_t self, uint32_t *out);
 int      isaac_fast_sp_copy(uint32_t dst, uint32_t src);
 int      isaac_fast_sp_dtor(uint32_t self);
+int      isaac_fast_sp_assign(uint32_t dst, uint32_t src);
+void     isaac_fast_texmap_invalidate(void);
+int      isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr);
 int      isaac_fast_roomdesc_init(uint32_t ptr, uint32_t count);
 int      isaac_fast_anm2_get_tex(uint32_t self, uint32_t out);
 int      isaac_fast_anm2_render_layer_skip(uint32_t layer, uint32_t frame, uint32_t anm2);
@@ -425,6 +436,31 @@ void     isaac_fast_entity_quad_snap(uint32_t quad_va, uint32_t s1_bits, uint32_
 int      isaac_fast_entitylist_find_z_slot(uint32_t list_va, uint32_t ent_va, uint32_t *out_idx);
 int      isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_c,
                                       uint32_t data_pp, int32_t d_offset, int32_t len);
+typedef int (*isaac_vorbis_get8_fn)(isaac_cpu *cpu, uint32_t f_va);
+int      isaac_vorbis_guest_get8(isaac_cpu *cpu, uint32_t f_va);
+int      isaac_fast_vorbis_finish_frame(uint32_t f_va, int32_t len, int32_t left, int32_t right,
+                                        int32_t *ret_out);
+int      isaac_fast_vorbis_compute_floor1(uint32_t f_va, uint32_t map_va, int32_t ch, int32_t n,
+                                          uint32_t output_va, uint32_t finalY_va, int32_t *ret_out);
+int      isaac_fast_vorbis_decode_residue(uint32_t f_va, uint32_t res_bufs_va, int32_t ch,
+                                          int32_t n2, uint32_t rn, uint32_t dnd_va,
+                                          isaac_cpu *cpu, isaac_vorbis_get8_fn refill_fn);
+int      isaac_fast_vorbis_decode_packet_rest(uint32_t f_va, uint32_t len_out_va, uint32_t m_va,
+                                              int32_t left_start, int32_t left_end,
+                                              int32_t right_start, int32_t right_end,
+                                              uint32_t p_left_va, isaac_cpu *cpu,
+                                              isaac_vorbis_get8_fn refill_fn, int32_t *eax_out);
+void    *isaac_fast_vorbis_res_snap(uint32_t f_va, uint32_t out0_va, uint32_t out1_va, int32_t n2);
+void     isaac_fast_vorbis_res_restore(const void *vp);
+int      isaac_fast_vorbis_res_equal(const void *vp);
+void    *isaac_fast_vorbis_pkt_snap(uint32_t f_va, uint32_t len_out_va, uint32_t p_left_va,
+                                    uint32_t m_va);
+void     isaac_fast_vorbis_pkt_restore(const void *vp);
+int      isaac_fast_vorbis_pkt_equal(const void *vp);
+void     isaac_audio_pcm_to_f32(const uint8_t *pcm, uint32_t frames, int channels, int bits,
+                                float *ch0, float *ch1);
+void     isaac_audio_clock_invalidate(void);
+void     isaac_audio_clock_seed(double now_ms);
 uint64_t isaac_time_qpc_ns(void);
 int  isaac_editfile_gate(uint32_t menu_va);   /* round 52 */
 void isaac_gl_quad_census(uint32_t *quad_draws, uint32_t *other_blocks, uint32_t *pattern);   /* round 53 */

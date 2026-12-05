@@ -95,8 +95,8 @@ test('Sleep is a real wall-clock wait when interactive, never from a thread slic
     'the helper is under ISAAC_WEB');
   assert.ok(/if \(ms && isaac_web_yield_enabled\(\) && !isaac_threads_slicing\(\)\) \{\s*double t0 = emscripten_get_now\(\);\s*emscripten_sleep\(ms > 50u \? 50u : ms\);/.test(helper.slice(0, 700)),
     'guarded on the runtime switch AND on not being inside a slice; capped at 50 ms');
-  assert.ok(/emscripten_sleep\(ms > 50u \? 50u : ms\);\s*\/\*[^]*?\*\/\s*isaac_render_gate_slept\(emscripten_get_now\(\) - t0\);\s*\}\s*\}/.test(helper.slice(0, 700)),
-    'round 97: the wait it slept is reported, so neither the render gate nor the present\'s yield counts it as work');
+  assert.ok(/emscripten_sleep\(ms > 50u \? 50u : ms\);\s*\/\*[^]*?\*\/\s*double t1 = emscripten_get_now\(\);\s*isaac_audio_clock_seed\(t1\);\s*isaac_render_gate_slept\(t1 - t0\);\s*\}\s*\}/.test(helper.slice(0, 700)),
+    'round 97 + R31: the wait it slept is reported (and seeds the burst audio clock), so neither the render gate nor the present\'s yield counts it as work');
   assert.ok(fwd.includes('#define sleep_yield_web(ms) ((void)(ms))'), 'a no-op in the node profile');
   const sleep = fwd.slice(fwd.indexOf('void imp_kernel32__Sleep(CpuState *restrict cpu) {'));
   const body = sleep.slice(0, sleep.indexOf('\n}') + 2);

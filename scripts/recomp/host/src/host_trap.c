@@ -520,6 +520,43 @@ __attribute__((weak)) int isaac_lifted_dispatch_cached(uint32_t va, CpuState *re
     (void)va; (void)cpu;
     return 0;
 }
+typedef void (*isaac_lifted_fn_t)(CpuState *restrict);
+__attribute__((weak)) int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu,
+                                                   uint32_t *ic_va, isaac_lifted_fn_t *ic_fn) {
+    (void)ic_va; (void)ic_fn;
+    if (isaac_lifted_dispatch_cached(va, cpu)) return 1;
+    return isaac_lifted_dispatch(va, cpu);
+}
+/* Strong definition lives in host_shims_module.c; weak fallback stays 0 in
+ * standalone builds without the thread-slicing module. */
+__attribute__((weak)) int g_isaac_threads_slicing = 0;
+static int g_shim_diag = -1;
+_Static_assert(ISAAC_SHIM_STRIDE == 16u, "ISAAC_SHIM_STRIDE must be 16 for shift indexing");
+
+static inline int shim_fast_dispatch(uint32_t target, CpuState *restrict s) {
+    if (__builtin_expect(g_shim_diag == 0 && !g_isaac_threads_slicing, 1)) {
+        if (__builtin_expect((target & (ISAAC_SHIM_STRIDE - 1u)) == 0u, 1)) {
+            uint32_t idx = (target - ISAAC_SHIM_BASE) >> 4;
+            if (__builtin_expect(idx < isaac_import_count, 1)) {
+                const isaac_import *imp = &isaac_imports[idx];
+                if (__builtin_expect(imp->shim_va == target && imp->arg_bytes != 0xFFFFu, 1)) {
+                    uint32_t ret = isaac_r32(s->ESP);
+                    imp->fn(s);
+                    s->ESP += 4u + imp->arg_bytes;
+                    s->EIP = ret;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (g_shim_diag < 0) {
+        const char *hb = getenv("ISAAC_HEARTBEAT");
+        const char *dsp = getenv("ISAAC_DSP_TRACE");
+        g_shim_diag = ((hb && *hb && atol(hb) > 0) || (dsp && *dsp && *dsp != '0')) ? 1 : 0;
+    }
+    return isaac_indirect_call(target, s);
+}
 
 /* Thunks the function-start scan never records (boot round 12: the static
  * destructor pass reached two of them through the atexit table): an
@@ -589,16 +626,25 @@ static __attribute__((noinline,cold)) void recomp_call_indirect_slow(CpuState *r
     abort();
 }
 
-void recomp_call_indirect(CpuState *restrict s, uint32_t target) {
-    /* Shim tokens (0x1b000000+, e.g. epoxy_gl*) can never be in g_dcache;
-     * check them first to avoid a guaranteed cache miss on every GL call. */
-    if (target >= ISAAC_SHIM_BASE && isaac_indirect_call(target, s))
+void recomp_call_indirect_ic(CpuState *restrict s, uint32_t target,
+                             uint32_t *va_slot, isaac_lifted_fn_t *fn_slot) {
+    /* Shim tokens (0x1b000000+, e.g. epoxy_gl*) take the 5-instruction fast
+     * path and never populate lifted inline-cache slots. */
+    if (target >= ISAAC_SHIM_BASE && shim_fast_dispatch(target, s))
         return;
-    if (isaac_lifted_dispatch_cached(target, s))
+    if (isaac_lifted_dispatch_ic(target, s, va_slot, fn_slot))
         return;
     if (isaac_indirect_call(target, s))
         return;
-    if (isaac_lifted_dispatch(target, s))
+    recomp_call_indirect_slow(s, target);
+}
+
+void recomp_call_indirect(CpuState *restrict s, uint32_t target) {
+    if (target >= ISAAC_SHIM_BASE && shim_fast_dispatch(target, s))
+        return;
+    if (isaac_lifted_dispatch_ic(target, s, NULL, NULL))
+        return;
+    if (isaac_indirect_call(target, s))
         return;
     recomp_call_indirect_slow(s, target);
 }
@@ -663,4 +709,21 @@ void recomp_run_pending(CpuState *restrict s) {
         calls_at_last = isaac_dispatch_calls();
         recomp_call_indirect(s, t);
     }
+}
+
+/* Slow-path byte refill bridge for native C stb_vorbis fastpaths: invokes
+ * lifted get8_packet_raw (0x00aa1b10) only when an ArchivedFile 1024-byte
+ * window or Ogg page boundary needs refilling. */
+int isaac_vorbis_guest_get8(isaac_cpu *s, uint32_t f_va) {
+    uint32_t saved_ecx = s->ECX, saved_eax = s->EAX, saved_edx = s->EDX;
+    uint32_t saved_esp = s->ESP, saved_eip = s->EIP;
+    s->ESP -= 4u;
+    isaac_w32(s->ESP, 0x00aa44d0u);
+    s->ECX = f_va;
+    recomp_call_indirect(s, 0x00aa1b10u);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    int r = (int)s->EAX;
+    s->ECX = saved_ecx; s->EAX = saved_eax; s->EDX = saved_edx;
+    s->ESP = saved_esp; s->EIP = saved_eip;
+    return r;
 }

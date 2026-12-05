@@ -842,3 +842,80 @@ test('Release 30 memory leak fixes across web modules: stream decode, log cap, w
   const closeCalls = (play.match(/db\.close\(\)/g) || []).length;
   assert.ok(openCalls >= 10 && closeCalls >= openCalls, `every openStore() (${openCalls}) has a matching db.close() (${closeCalls})`);
 });
+
+test('Release 31: web JS boundary optimizations preserve semantics while eliminating idle work', async () => {
+  const rdWeb = (f) => readFileSync(join(root, 'scripts', 'recomp', 'web', f), 'utf8');
+  const boot = rdWeb('boot_web.mjs');
+  const play = rdWeb('play.mjs');
+
+  // 1. Factored STOP_LINE in boot_web.mjs matches all fatal stop lines and ignores routine logs
+  const m = boot.match(/const STOP_LINE = \/(.+)\/;/);
+  assert.ok(m, 'STOP_LINE present in boot_web.mjs');
+  const stopRe = new RegExp(m[1]);
+  for (const hit of [
+    '[isaac][TRAP] out of bounds',
+    '[isaac] ==== STOPPING ====',
+    '[isaac] reason: bad call',
+    '[isaac][c++] throw of 0x123 from 0x456: no catch',
+    '[isaac][c++] _CxxThrowException',
+    '[isaac][crt] abort()',
+    '[isaac][k32] TerminateProcess(1)',
+    '[isaac][heap] OUT OF MEMORY (1000000 bytes)',
+    '[isaac][heap] double free at 0x1000',
+    '[isaac][lua] call stack exhausted',
+  ]) assert.ok(stopRe.test(hit), `STOP_LINE matches ${hit}`);
+  for (const miss of [
+    '[isaac][gl] frame 120',
+    '[isaac][fs] pread 1048576 bytes',
+    'plain console warning without prefix',
+  ]) assert.ok(!stopRe.test(miss), `STOP_LINE ignores ${miss}`);
+  assert.ok(boot.includes("s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)"), 'console.warn fast-rejects non-[isaac] warnings');
+  assert.ok(boot.includes('const logVisible = !!(logEl && !hooks.onLog && !logEl.hidden);'), 'boot_web skips hidden #log DOM writes on play.html');
+  assert.ok(boot.includes('if (fr > 0 && fr === padIdleFrame) return null;'), 'cfg.isaacPadState short-circuits idle slots within a frame');
+
+  // 2. createMenuTag skips redundant el.hidden DOM writes when already hidden
+  const { createMenuTag } = await import('../scripts/recomp/web/menu_overlay.mjs');
+  let hiddenWrites = 0, hiddenVal = false;
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const el = {
+        style: {}, width: 0, height: 0,
+        getContext: () => ({ imageSmoothingEnabled: true, clearRect() {}, drawImage() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {} }),
+      };
+      Object.defineProperty(el, 'hidden', {
+        get() { return hiddenVal; },
+        set(v) { hiddenVal = !!v; hiddenWrites++; },
+      });
+      return el;
+    },
+  };
+  try {
+    const stage = { appendChild() {} };
+    const tag = createMenuTag({ stage, assetsUrl: 'unused://r31-test', at: [10, 10], lines: () => ['A', 'B'] });
+    assert.equal(hiddenWrites, 1, 'initial surface hides canvas once');
+    hiddenWrites = 0;
+    for (let i = 0; i < 10; i++) tag.setShown(false);
+    assert.equal(hiddenWrites, 0, 'repeated setShown(false) while hidden performs zero DOM writes');
+  } finally {
+    globalThis.document = origDoc;
+  }
+
+  // 3. createPads calls now() only once per cache miss and reuses empty array when no pads are connected
+  const { createPads } = await import('../scripts/recomp/web/gamepad.mjs');
+  let nowCalls = 0, t = 0;
+  const pads = createPads(() => [null, null, null, null], { memoMs: 2, idleMs: 500, now: () => { nowCalls++; return t; } });
+  assert.equal(pads.state(0), null);
+  assert.equal(nowCalls, 1, 'cache miss reads now() once instead of twice');
+  assert.equal(pads.state(1), null);
+  assert.equal(nowCalls, 2, 'cache hit reads now() once');
+
+  // 4. play.mjs desktop & live-run polling guards
+  const touchCheckAt = play.indexOf('if (!touchOn) { sticksTag.setShown(false); return; }');
+  const readTouchAt = play.indexOf('const ts = readTouchState();', touchCheckAt);
+  assert.ok(touchCheckAt > 0 && readTouchAt > touchCheckAt, 'refreshPageTags bails on desktop before readTouchState()');
+  assert.ok(play.includes('if (!paper && !padHadPaper && !onMods)'), '50 ms menu gamepad poller bails during live gameplay');
+  assert.ok(play.includes('if (STATS) {') && play.includes('fpsEl.textContent = line;'), 'hidden #fps/#status DOM writes guarded by STATS');
+  assert.ok(play.includes('if (x !== lastVx || y !== lastVy)'), 'menuView caches camera string across identical polls');
+  assert.ok(play.includes('if (!stages.boot.done && line.indexOf(\'isaac_boot_init -> \') >= 0'), 'hooks.onLog skips boot regex after boot finishes');
+});

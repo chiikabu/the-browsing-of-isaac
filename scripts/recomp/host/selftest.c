@@ -7015,6 +7015,541 @@ int main(int argc, char **argv) {
         isaac_guest_free(lyr);
     }
 
+    /* Release 31 Hog #3/#4/#5: SIMD128 audio/Vorbis parity, SmartPointer assign,
+     * 0x00a66e30 texture-map gen cache, and shim fastpath IC isolation. */
+    {
+        /* 1. isaac_audio_pcm_to_f32: stereo16 (unaligned + tail), mono16, 8-bit */
+        uint8_t raw[64];
+        int16_t s16_in[22] = {
+            -32768, 32767, -1, 0, 1, 16384, -16384, 12345, -23456, 32766, -32767,
+            4096, -4096, 8192, -8192, 512, -512, 7, -7, 30000, -30000, 256
+        };
+        memcpy(raw + 1, s16_in, sizeof s16_in); /* deliberate unaligned offset */
+        float c0[16], c1[16];
+        memset(c0, 0xaa, sizeof c0); memset(c1, 0xbb, sizeof c1);
+        isaac_audio_pcm_to_f32(raw + 1, 11u, 2, 16, c0, c1);
+        int pcm_ok = 1;
+        for (int i = 0; i < 11; ++i) {
+            float e0 = (float)s16_in[i * 2] / 32768.0f;
+            float e1 = (float)s16_in[i * 2 + 1] / 32768.0f;
+            if (memcmp(&c0[i], &e0, 4) != 0 || memcmp(&c1[i], &e1, 4) != 0) pcm_ok = 0;
+        }
+        check(pcm_ok, "r31 pcm_to_f32: unaligned stereo16 (SIMD + tail) bit-exact");
+        isaac_audio_pcm_to_f32(raw + 1, 11u, 1, 16, c0, NULL);
+        pcm_ok = 1;
+        for (int i = 0; i < 11; ++i) {
+            float e0 = (float)s16_in[i] / 32768.0f;
+            if (memcmp(&c0[i], &e0, 4) != 0) pcm_ok = 0;
+        }
+        check(pcm_ok, "r31 pcm_to_f32: unaligned mono16 (SIMD + tail) bit-exact");
+        uint8_t u8_in[6] = { 0u, 255u, 128u, 64u, 192u, 1u };
+        isaac_audio_pcm_to_f32(u8_in, 3u, 2, 8, c0, c1);
+        check(c0[0] == -1.0f && c1[0] == 127.0f / 128.0f && c0[1] == 0.0f && c1[1] == -0.5f
+              && c0[2] == 0.5f && c1[2] == -127.0f / 128.0f,
+              "r31 pcm_to_f32: stereo8 exact");
+
+        /* 2. SIMD128 isaac_fast_vorbis_interleave: 11 stereo frames (SIMD 4+4 + 3 tail) */
+        {
+            uint32_t vb = isaac_guest_alloc(64u), vc0 = isaac_guest_alloc(64u),
+                     vc1 = isaac_guest_alloc(64u), vpp = isaac_guest_alloc(16u);
+            float f0[11] = { -0.0f, 0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 2.5f, -2.5f, 0.125f, -0.25f, 0.75f };
+            float f1[11] = { 0.25f, -0.125f, -1.5f, 1.5f, 0.0f, -0.0f, -0.75f, 0.5f, 3.0f, -3.0f, 0.0625f };
+            memcpy(isaac_g(vc0), f0, sizeof f0);
+            memcpy(isaac_g(vc1), f1, sizeof f1);
+            isaac_w32(vpp, vc0); isaac_w32(vpp + 4u, vc1);
+            int ok = isaac_fast_vorbis_interleave(2, vb, 2, vpp, 0, 11);
+            int16_t got[22], want[22];
+            memcpy(got, isaac_g(vb), sizeof got);
+            for (int j = 0; j < 11; ++j) {
+                float a = f0[j] + 384.0f, b = f1[j] + 384.0f;
+                int32_t ba, bb; memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
+                int32_t sa = (int32_t)((uint32_t)ba + 0xbc400000u);
+                int32_t sb = (int32_t)((uint32_t)bb + 0xbc400000u);
+                if ((uint32_t)(sa + 0x8000) > 0xffffu) sa = ((sa >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+                if ((uint32_t)(sb + 0x8000) > 0xffffu) sb = ((sb >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+                want[j * 2] = (int16_t)sa; want[j * 2 + 1] = (int16_t)sb;
+            }
+            check(ok == 1 && memcmp(got, want, sizeof want) == 0,
+                  "r31 vorbis_interleave: SIMD128 11-frame stereo bit-exact vs scalar bias trick");
+            isaac_guest_free(vb); isaac_guest_free(vc0); isaac_guest_free(vc1); isaac_guest_free(vpp);
+        }
+
+        /* 3. SIMD128 isaac_fast_inverse_mdct vs scalar reference across n=64,256,512,2048 */
+        {
+            const uint32_t sizes[4] = { 64u, 256u, 512u, 2048u };
+            int all_imdct_ok = 1;
+            for (int si = 0; si < 4; ++si) {
+                const uint32_t n = sizes[si], n2 = n >> 1, n4 = n >> 2, n8 = n >> 3;
+                uint32_t mem = isaac_guest_alloc(0x800u + (n + n2 * 3u + n4 + n8) * 4u + 64u);
+                memset(isaac_g(mem), 0, 0x800u);
+                uint32_t fva = mem;
+                uint32_t buf_va = mem + 0x800u;
+                uint32_t a_va = buf_va + n * 4u;
+                uint32_t b_va = a_va + n2 * 4u;
+                uint32_t c_va = b_va + n2 * 4u;
+                uint32_t br_va = c_va + n4 * 4u;
+                isaac_w32(fva + 0x43cu, a_va);
+                isaac_w32(fva + 0x444u, b_va);
+                isaac_w32(fva + 0x44cu, c_va);
+                isaac_w32(fva + 0x45cu, br_va);
+                float *in = (float *)isaac_g(buf_va);
+                float *A = (float *)isaac_g(a_va), *B = (float *)isaac_g(b_va), *C = (float *)isaac_g(c_va);
+                uint16_t *br = (uint16_t *)isaac_g(br_va);
+                uint32_t rng = 0x13579bdfu ^ (n * 2654435761u);
+                for (uint32_t i = 0; i < n; ++i) { rng = rng * 1664525u + 1013904223u; in[i] = ((int32_t)rng / 2147483648.0f) * 0.5f; }
+                for (uint32_t i = 0; i < n2; ++i) { rng = rng * 1664525u + 1013904223u; A[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n2; ++i) { rng = rng * 1664525u + 1013904223u; B[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n4; ++i) { rng = rng * 1664525u + 1013904223u; C[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n8; ++i) br[i] = (uint16_t)(((i * 7u) % (n8)) * 4u);
+                /* Scalar reference matching stb_vorbis Steps 1..8 */
+                float *ref = (float *)malloc(n * 4u), *ref2 = (float *)malloc(n2 * 4u);
+                memcpy(ref, in, n * 4u);
+                {
+                    float *d = ref2 + n2 - 2; const float *AA = A, *e = ref, *es = ref + n2;
+                    for (; e != es; e += 4, AA += 2, d -= 2) { d[1] = AA[0]*e[0] - AA[1]*e[2]; d[0] = AA[0]*e[2] + AA[1]*e[0]; }
+                    for (e = ref + n2 - 3; ref2 <= d; d -= 2, AA += 2, e -= 4) { d[1] = -e[2]*AA[0] - -e[0]*AA[1]; d[0] = -e[0]*AA[0] - AA[1]*e[2]; }
+                }
+                {
+                    const float *AA = A + n2 - 8;
+                    if (A <= AA) {
+                        const float *e0 = ref2 + n4 + 2, *e1 = ref2 + 2; float *d0 = ref + n4, *d1 = ref + 1;
+                        do {
+                            float a = e0[-2], b = e1[-2], v41 = e0[-1] - e1[-1], c = e0[0], dv = e1[0], v43 = e0[1] - e1[1];
+                            d0[1] = e0[-1]+e1[-1]; d0[0] = e1[-2]+e0[-2]; d1[0] = v41*AA[4]-(a-b)*AA[5]; d1[-1] = (a-b)*AA[4]+v41*AA[5];
+                            d0[3] = e1[1]+e0[1]; d0[2] = e0[0]+e1[0]; d1[2] = v43*AA[0]-(c-dv)*AA[1]; d1[1] = v43*AA[1]+(c-dv)*AA[0];
+                            e1 += 4; e0 += 4; AA -= 8; d1 += 4; d0 += 4;
+                        } while (A <= AA);
+                    }
+                }
+                /* Step 3 scalar helpers */
+                {
+                    int ld = 0; for (uint32_t t = n; t; t >>= 1) ++ld;
+                    /* iter0 x2 */
+                    for (int h = 0; h < 2; ++h) {
+                        float *e2 = ref + (int)(h == 0 ? n2 - 1 : n2 - n4 - 1) - (int)n8, *e0 = e2 + (int)n8 - 2;
+                        const float *Ap = A;
+                        for (int ii = (int)(n >> 4) >> 2; ii > 0; --ii, Ap += 32, e2 -= 8, e0 -= 8) {
+                            for (int p = 0; p < 4; ++p) {
+                                int o0 = 2 - p*2, o2 = -p*2;
+                                float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                e2[o2] = k00*Ap[p*8] - k01*Ap[p*8+1]; e2[o2-1] = k01*Ap[p*8] + k00*Ap[p*8+1];
+                            }
+                        }
+                    }
+                    /* r_loop x4 at k1=16 + loop */
+                    for (int h = 0; h < 4; ++h) {
+                        float *e2 = ref + (int)(n2 - n8 * (uint32_t)h - 1) - (int)(n >> 4), *e0 = e2 + (int)(n >> 4) - 2;
+                        const float *Ap = A;
+                        for (int ii = (int)(n >> 5) >> 2; ii > 0; --ii, e2 -= 8, e0 -= 8) {
+                            for (int p = 0; p < 4; ++p, Ap += 16) {
+                                int o0 = 2 - p*2, o2 = -p*2;
+                                float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                e2[o2] = k00*Ap[0] - k01*Ap[1]; e2[o2-1] = k00*Ap[1] + k01*Ap[0];
+                            }
+                        }
+                    }
+                    int l = 2, lim = 4, bound = (ld - 4) >> 1;
+                    while (l < bound) {
+                        int k0 = (int)n >> (l + 2); lim <<= 1;
+                        int i_off = (int)n2 - 1;
+                        for (int h = lim; h != 0; --h, i_off -= k0) {
+                            float *e2 = ref + i_off - (k0 >> 1), *e0 = e2 + (k0 >> 1) - 2;
+                            const float *Ap = A; int k1 = 1 << (l + 3);
+                            for (int ii = ((int)n >> (l + 4)) >> 2; ii > 0; --ii, e2 -= 8, e0 -= 8) {
+                                for (int p = 0; p < 4; ++p, Ap += k1) {
+                                    int o0 = 2 - p*2, o2 = -p*2;
+                                    float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                    e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                    e2[o2] = k00*Ap[0] - k01*Ap[1]; e2[o2-1] = k00*Ap[1] + k01*Ap[0];
+                                }
+                            }
+                        }
+                        ++l;
+                    }
+                    if (l < ld - 7) {
+                        int kbase = 1 << l, sh = l + 6, count = (ld - 7) - l;
+                        do {
+                            int k0 = (int)n >> (sh - 4), k1 = kbase << 3, rlim = (int)n >> sh; kbase <<= 1;
+                            const float *A0 = A; int i_off = (int)n2 - 1;
+                            for (; rlim > 0; --rlim, A0 += k1 * 4, i_off -= 8) {
+                                float *e2 = ref + i_off - (k0 >> 1), *e0 = e2 + (k0 >> 1) - 2;
+                                for (int c = kbase; c > 0; --c, e2 -= k0, e0 -= k0) {
+                                    for (int p = 0; p < 4; ++p) {
+                                        int o0 = 2 - p*2, o2 = -p*2;
+                                        float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                        e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                        e2[o2] = k00*A0[p*k1] - k01*A0[p*k1+1]; e2[o2-1] = k00*A0[p*k1+1] + k01*A0[p*k1];
+                                    }
+                                }
+                            }
+                            ++sh; --count;
+                        } while (count != 0);
+                    }
+                    /* ld654 */
+                    {
+                        const float A2 = A[n >> 3]; float *z = ref + n2 - 1, *base = z - 16 * (int)(n >> 5);
+                        for (; base < z; z -= 16) {
+                            float f13=z[-1]-z[-9], f10=z[-9]+z[-1], f4=z[0]-z[-8], f6=z[-8]+z[0];
+                            float f17=z[-3]-z[-11], f11=z[-11]+z[-3], f7=z[-2]-z[-10], f14=z[-10]+z[-2];
+                            float f15=z[-14]-z[-6], f12=z[-6]+z[-14], f5=(f17+f7)*A2, f8=z[-5]-z[-13];
+                            float f18=(f17-f7)*A2; f7=z[-12]-z[-4]; float f20=z[-4]+z[-12];
+                            f17=z[-7]-z[-15]; float f16=z[-15]+z[-7], f21=z[-13]+z[-5], f9=f6-f20; f20+=f6;
+                            float f19=(f17+f15)*A2; f17=(f15-f17)*A2; f6=f12+f14; f14-=f12; f12=f11-f16; f16+=f11;
+                            z[0]=f6+f20; z[-2]=f20-f6; f6=f10-f21; f21+=f10; z[-4]=f12+f9; z[-6]=f9-f12;
+                            f9=f4+f8; f4-=f8; z[-1]=f16+f21; z[-3]=f21-f16; z[-7]=f6+f14; f12=f19+f5; z[-5]=f6-f14;
+                            f5-=f19; f14=f18-f17; f17+=f18; z[-8]=f12+f9; z[-10]=f9-f12; z[-12]=f14+f4; z[-14]=f4-f14;
+                            f4=f13+f7; f13-=f7; z[-9]=f17+f4; z[-11]=f4-f17; z[-13]=f13-f5; z[-15]=f13+f5;
+                        }
+                    }
+                    /* step 4 + step 7 + step 8 */
+                    {
+                        float *d0 = ref2 + n2 - 4, *d1 = ref2 + n4 - 4, *d2 = ref2 + n2 - 2;
+                        const uint16_t *bp = br;
+                        for (; ref2 <= d1; d1 -= 4, bp += 2, d2 -= 4) {
+                            unsigned k = bp[0]; d2[1]=ref[k]; d2[0]=ref[k+1]; d1[3]=ref[k+2]; d1[2]=ref[k+3];
+                            k = bp[1]; d2[-1]=ref[k]; d2[-2]=ref[k+1]; d1[1]=ref[k+2]; d1[0]=ref[k+3];
+                        }
+                        const float *Cp = C + 2; float *d = ref2 + 2;
+                        do {
+                            float a02=d[-1]+d0[3], a11=d[-2]-d0[2], b0=d[-2]+d0[2];
+                            float b1=Cp[-2]*a02+Cp[-1]*a11, b2=Cp[-1]*a02-Cp[-2]*a11, a13=d[-1]-d0[3];
+                            d[-2]=b0+b1; d[-1]=a13+b2; d0[2]=b0-b1; d0[3]=b2-a13;
+                            float s=d[1]+d0[1], t=d[0]-d0[0], v=d[0]+d0[0], w=d[1]-d0[1];
+                            float u=Cp[1]*s-Cp[0]*t, x=Cp[1]*t+Cp[0]*s;
+                            d[0]=v+x; d[1]=w+u; d0[0]=v-x; d0[1]=u-w;
+                            Cp += 4; d0 -= 4; d += 4;
+                        } while (d - 2 < d0);
+                    }
+                    {
+                        float *d0 = ref + n2 - 4, *d1 = ref + 2, *d2 = ref + n2 + 2, *d3 = d0 + n2 + 2;
+                        const float *e = ref2 + n2 - 8, *Bp = B + n2 - 2;
+                        for (; ref2 <= e; e -= 8, Bp -= 8, d1 += 4, d2 += 4, d0 -= 4, d3 -= 4) {
+                            float p0 = Bp[1]*e[6]-Bp[0]*e[7], p1 = -e[6]*Bp[0]-Bp[1]*e[7];
+                            d1[-2]=p0; d0[3]=-p0; d2[-2]=p1; d3[1]=p1;
+                            p0 = Bp[-1]*e[4]-Bp[-2]*e[5]; p1 = -e[4]*Bp[-2]-Bp[-1]*e[5];
+                            d1[-1]=p0; d0[2]=-p0; d2[-1]=p1; d3[0]=p1;
+                            p0 = Bp[-3]*e[2]-Bp[-4]*e[3]; p1 = -e[2]*Bp[-4]-Bp[-3]*e[3];
+                            d1[0]=p0; d0[1]=-p0; d2[0]=p1; d3[-1]=p1;
+                            p0 = Bp[-5]*e[0]-Bp[-6]*e[1]; p1 = -e[0]*Bp[-6]-Bp[-5]*e[1];
+                            d1[1]=p0; d0[0]=-p0; d2[1]=p1; d3[-2]=p1;
+                        }
+                    }
+                }
+                isaac_fast_inverse_mdct(buf_va, n, fva, 0u);
+                if (memcmp(in, ref, n * 4u) != 0) all_imdct_ok = 0;
+                free(ref); free(ref2);
+                isaac_guest_free(mem);
+            }
+            check(all_imdct_ok, "r31 inverse_mdct: SIMD128 Steps 1-8 bit-exact vs scalar for n=64,256,512,2048");
+        }
+
+        /* 4. isaac_fast_vorbis_finish_frame (0x00aa4f20) */
+        {
+            uint32_t mem = isaac_guest_alloc(4096u);
+            memset(isaac_g(mem), 0, 4096u);
+            uint32_t fva = mem, cb0 = mem + 0x600u, cb1 = mem + 0x700u,
+                     pw0 = mem + 0x800u, pw1 = mem + 0x900u, win0 = mem + 0xa00u;
+            isaac_w32(fva + 4u, 2u);
+            isaac_w32(fva + 0x80u, 18u); /* blocksize_0 = 18 -> prev = 9 (SIMD 4+4 + 1 tail) */
+            isaac_w32(fva + 0x330u, cb0); isaac_w32(fva + 0x334u, cb1);
+            isaac_w32(fva + 0x3b0u, pw0); isaac_w32(fva + 0x3b4u, pw1);
+            isaac_w32(fva + 0x454u, win0);
+            float *fc0 = (float *)isaac_g(cb0), *fc1 = (float *)isaac_g(cb1);
+            float *fp0 = (float *)isaac_g(pw0), *fp1 = (float *)isaac_g(pw1), *fw = (float *)isaac_g(win0);
+            for (int i = 0; i < 20; ++i) { fc0[i] = (float)(i + 1) * 0.25f; fc1[i] = (float)(i + 1) * -0.5f; }
+            for (int i = 0; i < 9; ++i) { fp0[i] = (float)(i + 2); fp1[i] = (float)(i + 3); fw[i] = (float)(i + 1) * 0.1f; }
+            /* prev == 0: returns 0, copies len-right to pw */
+            int32_t ret0 = -1;
+            int ok0 = isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret0);
+            check(ok0 == 1 && ret0 == 0 && isaac_r32(fva + 0x3f0u) == 7u && fp0[0] == fc0[11] && fp1[6] == fc1[17],
+                  "r31 vorbis_finish_frame: prev=0 returns 0 and copies tail to previous_window");
+            /* prev == 9: SIMD overlap-add + samples_output update */
+            isaac_w32(fva + 0x3f0u, 9u);
+            isaac_w32(fva + 0x598u, 100u);
+            for (int i = 0; i < 20; ++i) { fc0[i] = (float)(i + 1) * 0.25f; fc1[i] = (float)(i + 1) * -0.5f; }
+            for (int i = 0; i < 9; ++i) { fp0[i] = (float)(i + 2); fp1[i] = (float)(i + 3); }
+            float want0[9], want1[9];
+            for (int i = 0; i < 9; ++i) {
+                want0[i] = fp0[i] * fw[8 - i] + fc0[2 + i] * fw[i];
+                want1[i] = fp1[i] * fw[8 - i] + fc1[2 + i] * fw[i];
+            }
+            int32_t ret1 = -1;
+            int ok1 = isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret1);
+            check(ok1 == 1 && ret1 == 9 && isaac_r32(fva + 0x598u) == 109u
+                  && memcmp(fc0 + 2, want0, sizeof want0) == 0
+                  && memcmp(fc1 + 2, want1, sizeof want1) == 0,
+                  "r31 vorbis_finish_frame: SIMD128 overlap-add & samples_output bit-exact");
+            isaac_w32(fva + 0x3f0u, 5u); /* mismatch blocksize -> decline */
+            check(isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret1) == 0,
+                  "r31 vorbis_finish_frame: invalid prev window declines to lifted");
+            isaac_guest_free(mem);
+        }
+
+        /* 5. isaac_fast_vorbis_compute_floor1 (0x00aa40e0) */
+        {
+            float saved_inv[256];
+            memcpy(saved_inv, isaac_g(0x00b4e8a0u), sizeof saved_inv);
+            for (int i = 0; i < 256; ++i) ((float *)isaac_g(0x00b4e8a0u))[i] = (float)(i + 1) * 0.01f;
+            uint32_t mem = isaac_guest_alloc(4096u);
+            memset(isaac_g(mem), 0, 4096u);
+            uint32_t fva = mem, map_va = mem + 0x200u, chan_va = mem + 0x240u,
+                     fl_va = mem + 0x300u, out_va = mem + 0xa00u, fy_va = mem + 0xc00u;
+            isaac_w32(fva + 0x114u, fl_va);
+            isaac_w16(fva + 0x94u, 1u); /* floor_type[0] = 1 */
+            isaac_w32(map_va + 4u, chan_va);
+            *(uint8_t *)isaac_g(chan_va + 2u) = 0u;
+            *(uint8_t *)isaac_g(map_va + 9u) = 0u;
+            *(uint8_t *)isaac_g(fl_va + 0x634u) = 2u; /* mult = 2 */
+            isaac_w32(fl_va + 0x638u, 4u);            /* values = 4 */
+            /* Xlist: [0]=0, [1]=10, [2]=4, [3]=7; sorted_order: 0, 2, 3, 1 */
+            uint16_t xl[4] = { 0u, 10u, 4u, 7u };
+            uint8_t ord[4] = { 0u, 2u, 3u, 1u };
+            int16_t fy[4]  = { 10, 40, 25, -1 }; /* point 3 skipped (-1) */
+            memcpy(isaac_g(fl_va + 0x152u), xl, sizeof xl);
+            memcpy(isaac_g(fl_va + 0x346u), ord, sizeof ord);
+            memcpy(isaac_g(fy_va), fy, sizeof fy);
+            float *out = (float *)isaac_g(out_va), want[20];
+            for (int i = 0; i < 20; ++i) { out[i] = 1.0f; want[i] = 1.0f; }
+            /* Scalar reference: (0,20)->(4,50)->(10,80), flat tail 10..19 at 80 */
+            {
+                const float *inv = (const float *)isaac_g(0x00b4e8a0u);
+                int lx = 0, ly = 20;
+                int segx[2] = { 4, 10 }, segy[2] = { 50, 80 };
+                for (int s = 0; s < 2; ++s) {
+                    int hx = segx[s], hy = segy[s], dy = hy - ly, dx = hx - lx;
+                    int base = dy / dx, sy = (dy < 0 ? -1 : 1) + base;
+                    int ady = (dy < 0 ? -dy : dy) - (base < 0 ? -base : base) * dx;
+                    int err = 0, y = ly, x = lx;
+                    want[x] *= inv[y]; ++x;
+                    while (x < hx) { err += ady; if (err >= dx) { err -= dx; y += sy; } else y += base; want[x] *= inv[y]; ++x; }
+                    lx = hx; ly = hy;
+                }
+                for (int x = lx; x < 20; ++x) want[x] *= inv[ly];
+            }
+            int32_t fret = 0;
+            int fok = isaac_fast_vorbis_compute_floor1(fva, map_va, 0, 40, out_va, fy_va, &fret);
+            check(fok == 1 && fret == 1 && memcmp(out, want, sizeof want) == 0,
+                  "r31 compute_floor1: Bresenham + skipped point + SIMD128 flat tail bit-exact");
+            /* floor_type == 0 sets f->error = 0x15 and returns 0 */
+            isaac_w16(fva + 0x94u, 0u);
+            fok = isaac_fast_vorbis_compute_floor1(fva, map_va, 0, 40, out_va, fy_va, &fret);
+            check(fok == 1 && fret == 0 && isaac_r32(fva + 0x74u) == 0x15u,
+                  "r31 compute_floor1: floor_type=0 reports VORBIS_feature_not_supported");
+            memcpy(isaac_g(0x00b4e8a0u), saved_inv, sizeof saved_inv);
+            isaac_guest_free(mem);
+        }
+
+        /* 6. isaac_fast_vorbis_decode_residue (slow Huffman + in-page segment) & packet_rest */
+        {
+            uint32_t saved_rl[5];
+            float saved_inv[256];
+            memcpy(saved_rl, isaac_g(0x00ba8c3cu), sizeof saved_rl);
+            memcpy(saved_inv, isaac_g(0x00b4e8a0u), sizeof saved_inv);
+            uint32_t rl[5] = { 0u, 256u, 128u, 86u, 64u };
+            memcpy(isaac_g(0x00ba8c3cu), rl, sizeof rl);
+            for (int i = 0; i < 256; ++i) ((float *)isaac_g(0x00b4e8a0u))[i] = 1.0f;
+
+            uint32_t mem = isaac_guest_alloc(32768u);
+            memset(isaac_g(mem), 0, 32768u);
+            uint32_t fva = mem;
+            uint32_t cb_va = mem + 0x800u;     /* 2 codebooks x 0x830 = 0x1060 */
+            uint32_t cb0 = cb_va, cb1 = cb_va + 0x830u;
+            uint32_t rcfg = mem + 0x2000u;
+            uint32_t cwlen0 = mem + 0x2100u, cwlen1 = mem + 0x2120u;
+            uint32_t scw1 = mem + 0x2140u, sval1 = mem + 0x2160u;
+            uint32_t mult1 = mem + 0x2200u;
+            uint32_t cdata = mem + 0x2400u, cdat0 = mem + 0x2420u, rbooks = mem + 0x2440u;
+            uint32_t out0 = mem + 0x2800u, out1 = mem + 0x2c00u, rbufs = mem + 0x3000u, dnd = mem + 0x3010u;
+            uint32_t strm = mem + 0x3100u;
+            /* Codebook 0 (classbook): dims=1, entries=2, fast_huff 1-bit code 0 -> sym 0 */
+            isaac_w32(cb0, 1u); isaac_w32(cb0 + 4u, 2u); isaac_w32(cb0 + 8u, cwlen0);
+            *(uint8_t *)isaac_g(cwlen0) = 1u; *(uint8_t *)isaac_g(cwlen0 + 1u) = 1u;
+            for (uint32_t k = 0; k < 1024u; ++k) isaac_w16(cb0 + 0x24u + k * 2u, (uint16_t)(k & 1u));
+            /* Codebook 1 (residue book, dims=8): entry 0 = fast 1-bit '0', entry 1 = SLOW 12-bit 0xfff! */
+            isaac_w32(cb1, 8u); isaac_w32(cb1 + 4u, 10u); isaac_w32(cb1 + 8u, cwlen1);
+            *(uint8_t *)isaac_g(cb1 + 0x15u) = 1u; /* lookup_type */
+            isaac_w32(cb1 + 0x1cu, mult1);
+            isaac_w32(cb1 + 0x824u, scw1); isaac_w32(cb1 + 0x828u, sval1); isaac_w32(cb1 + 0x82cu, 2u);
+            for (uint32_t k = 0; k < 10u; ++k) *(uint8_t *)isaac_g(cwlen1 + k) = 12u;
+            *(uint8_t *)isaac_g(cwlen1 + 0u) = 1u;
+            *(uint8_t *)isaac_g(cwlen1 + 1u) = 12u;
+            /* sorted_codewords (MSB-aligned bit-reversed): 0x00000000 -> sym 0, 0xfff00000 -> sym 1 */
+            isaac_w32(scw1, 0x00000000u); isaac_w32(scw1 + 4u, 0xfff00000u);
+            isaac_w32(sval1, 0u); isaac_w32(sval1 + 4u, 1u);
+            /* fast_huff: even -> 0 (1-bit), odd -> -1 (triggers slow Huffman!) */
+            for (uint32_t k = 0; k < 1024u; ++k)
+                isaac_w16(cb1 + 0x24u + k * 2u, (k & 1u) ? (uint16_t)0xffffu : 0u);
+            float m1_vals[16] = {
+                1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
+                10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f
+            };
+            memcpy(isaac_g(mult1), m1_vals, sizeof m1_vals);
+            /* Residue 0: type=2, begin=0, end=16, part_size=8 (2 partitions), nclass=1, classbook=0 */
+            isaac_w32(fva + 4u, 2u);
+            isaac_w32(fva + 0x8cu, cb_va);
+            isaac_w16(fva + 0x11cu, 2u);
+            isaac_w32(fva + 0x19cu, rcfg);
+            isaac_w32(rcfg, 0u); isaac_w32(rcfg + 4u, 16u); isaac_w32(rcfg + 8u, 8u);
+            *(uint8_t *)isaac_g(rcfg + 0xcu) = 1u; *(uint8_t *)isaac_g(rcfg + 0xdu) = 0u;
+            isaac_w32(rcfg + 0x10u, cdata); isaac_w32(rcfg + 0x14u, rbooks);
+            isaac_w32(cdata, cdat0); isaac_w32(cdata + 4u, cdat0);
+            *(uint8_t *)isaac_g(cdat0) = 0u;
+            for (int p = 0; p < 8; ++p) isaac_w16(rbooks + (uint32_t)p * 2u, p == 0 ? 1u : (uint16_t)0xffffu);
+            /* Bitstream across 2 in-page segments (seg0=1 byte, seg1=4 bytes):
+             * part0: classbit=0 (1b), res sym0=0 (1b) -> bits 0,0
+             * part1: classbit=0 (1b), res sym1=0xfff (12b) -> bit 0, then twelve 1s!
+             * Total 15 bits = 0b0111_1111_1111_1000 = 0x7ff8 -> bytes 0xf8, 0x7f, 0x00, 0x00, 0x00 */
+            uint8_t pkt[5] = { 0xf8u, 0x7fu, 0x00u, 0x00u, 0x00u };
+            memcpy(isaac_g(strm), pkt, sizeof pkt);
+            isaac_w32(fva + 0x20u, strm); isaac_w32(fva + 0x28u, strm + 5u);
+            isaac_w32(fva + 0x46cu, 2u); /* segment_count = 2 */
+            *(uint8_t *)isaac_g(fva + 0x470u) = 1u;
+            *(uint8_t *)isaac_g(fva + 0x471u) = 4u;
+            *(uint8_t *)isaac_g(fva + 0x570u) = 1u; /* bytes_in_seg = 1 */
+            isaac_w32(fva + 0x574u, 1u);            /* next_seg = 1 */
+            isaac_w32(fva + 0x578u, 0u);            /* last_seg = 0 */
+            isaac_w32(rbufs, out0); isaac_w32(rbufs + 4u, out1);
+            *(uint8_t *)isaac_g(dnd) = 0u; *(uint8_t *)isaac_g(dnd + 1u) = 0u;
+            void *rsn = isaac_fast_vorbis_res_snap(fva, out0, out1, 16);
+            int rok = isaac_fast_vorbis_decode_residue(fva, rbufs, 2, 16, 0u, dnd, NULL, NULL);
+            float *fo0 = (float *)isaac_g(out0), *fo1 = (float *)isaac_g(out1);
+            check(rok == 1 && fo0[0] == 1.0f && fo1[0] == 2.0f && fo0[3] == 7.0f && fo1[3] == 8.0f
+                  && fo0[4] == 10.0f && fo1[4] == 20.0f && fo0[7] == 70.0f && fo1[7] == 80.0f
+                  && isaac_r32(fva + 0x578u) == 1u,
+                  "r31 decode_residue: dims=8 SIMD + 12-bit slow Huffman + in-page segment crossing");
+            check(rsn && !isaac_fast_vorbis_res_equal(rsn), "r31 res_snap detects decode state change");
+            isaac_fast_vorbis_res_restore(rsn);
+            check(isaac_fast_vorbis_res_equal(rsn), "r31 res_restore returns exact pre-call state");
+            free(rsn);
+
+            memcpy(isaac_g(0x00ba8c3cu), saved_rl, sizeof saved_rl);
+            memcpy(isaac_g(0x00b4e8a0u), saved_inv, sizeof saved_inv);
+            isaac_guest_free(mem);
+        }
+
+        /* 7. isaac_fast_sp_assign (0x0040c3b0) */
+        {
+            uint32_t mem = isaac_guest_alloc(1024u);
+            memset(isaac_g(mem), 0, 1024u);
+            uint32_t vt_h = mem, vt_m = mem + 0x20u, cs1 = mem + 0x40u, cs2 = mem + 0x60u,
+                     h1 = mem + 0x80u, h2 = mem + 0xa0u, sp_dst = mem + 0xc0u, sp_src = mem + 0xd0u;
+            uint32_t saved_cb = isaac_r32(0x00c7163cu);
+            isaac_w32(0x00c7163cu, 0x00a12240u);
+            isaac_w32(vt_h + 4u, 0x0040c6b0u); isaac_w32(vt_h + 8u, 0x0040c690u); isaac_w32(vt_h + 0xcu, 0x0040c630u);
+            isaac_w32(vt_m + 0xcu, 0x00a157f0u); isaac_w32(vt_m + 0x10u, 0x00a159a0u);
+            isaac_w32(h1, vt_h); isaac_w16(h1 + 4u, 4u); isaac_w32(h1 + 8u, vt_m); *(uint8_t *)isaac_g(h1 + 0xcu) = 1u; isaac_w32(h1 + 0x10u, cs1);
+            isaac_w32(h2, vt_h); isaac_w16(h2 + 4u, 3u); isaac_w32(h2 + 8u, vt_m); *(uint8_t *)isaac_g(h2 + 0xcu) = 1u; isaac_w32(h2 + 0x10u, cs2);
+            isaac_w32(sp_dst, 0x1111u); isaac_w32(sp_dst + 4u, h1);
+            isaac_w32(sp_src, 0x2222u); isaac_w32(sp_src + 4u, h2);
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 1
+                  && isaac_r32(sp_dst) == 0x2222u && isaac_r32(sp_dst + 4u) == h2
+                  && isaac_r16(h1 + 4u) == 3u && isaac_r16(h2 + 4u) == 4u,
+                  "r31 sp_assign: swaps handles and updates both refcounts");
+            /* Same-handle assign (cnt >= 2) keeps refcount invariant */
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 1 && isaac_r16(h2 + 4u) == 4u,
+                  "r31 sp_assign: same-handle assign preserves refcount");
+            /* old_cnt == 2 must decline so owner-check runs in lifted */
+            isaac_w16(h2 + 4u, 2u);
+            isaac_w32(sp_src, 0x1111u); isaac_w32(sp_src + 4u, h1);
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 0 && isaac_r16(h2 + 4u) == 2u && isaac_r16(h1 + 4u) == 3u,
+                  "r31 sp_assign: old_cnt==2 declines untouched for owner-check");
+            isaac_w32(0x00c7163cu, saved_cb);
+            isaac_guest_free(mem);
+        }
+
+        /* 8. isaac_fast_a66e30 (0x00a66e30) + 0x00c37988 gen-cache invalidation */
+        {
+            uint32_t saved_m0 = isaac_r32(0x00c37988u), saved_m1 = isaac_r32(0x00c3798cu),
+                     saved_sh = isaac_r32(0x00c379b8u), saved_cb = isaac_r32(0x00c7163cu);
+            uint32_t saved_b[5];
+            for (uint32_t i = 0; i < 5u; ++i) saved_b[i] = isaac_r32(0x00c79900u + i * 4u);
+            uint32_t mem = isaac_guest_alloc(2048u);
+            memset(isaac_g(mem), 0, 2048u);
+            uint32_t sent = mem, n1 = mem + 0x40u, n2 = mem + 0x80u,
+                     tex1 = mem + 0x100u, tex2 = mem + 0x180u,
+                     vt_h = mem + 0x200u, vt_m = mem + 0x220u, cs1 = mem + 0x240u,
+                     h1 = mem + 0x280u, h2 = mem + 0x2a0u,
+                     shader = mem + 0x300u, svec = mem + 0x380u, dvec = mem + 0x3c0u,
+                     batch = mem + 0x400u;
+            isaac_w32(0x00c7163cu, 0x00a12240u);
+            isaac_w32(vt_h + 4u, 0x0040c6b0u); isaac_w32(vt_h + 8u, 0x0040c690u); isaac_w32(vt_h + 0xcu, 0x0040c630u);
+            isaac_w32(vt_m + 0xcu, 0x00a157f0u); isaac_w32(vt_m + 0x10u, 0x00a159a0u);
+            isaac_w32(h1, vt_h); isaac_w16(h1 + 4u, 5u); isaac_w32(h1 + 8u, vt_m); *(uint8_t *)isaac_g(h1 + 0xcu) = 1u; isaac_w32(h1 + 0x10u, cs1);
+            isaac_w32(h2, vt_h); isaac_w16(h2 + 4u, 5u); isaac_w32(h2 + 8u, vt_m); *(uint8_t *)isaac_g(h2 + 0xcu) = 1u; isaac_w32(h2 + 0x10u, cs1);
+            /* Multimap with colliding key 0x42 -> n1 (tex1) -> right child n2 (tex2) */
+            isaac_w32(sent, n1); isaac_w32(sent + 4u, n1); isaac_w32(sent + 8u, n2); *(uint8_t *)isaac_g(sent + 0xdu) = 1u;
+            isaac_w32(n1, sent); isaac_w32(n1 + 4u, sent); isaac_w32(n1 + 8u, n2); *(uint8_t *)isaac_g(n1 + 0xdu) = 0u;
+            isaac_w32(n1 + 0x10u, 0x42u); isaac_w32(n1 + 0x14u, tex1); isaac_w32(n1 + 0x18u, h1);
+            isaac_w32(n2, sent); isaac_w32(n2 + 4u, n1); isaac_w32(n2 + 8u, sent); *(uint8_t *)isaac_g(n2 + 0xdu) = 0u;
+            isaac_w32(n2 + 0x10u, 0x42u); isaac_w32(n2 + 0x14u, tex2); isaac_w32(n2 + 0x18u, h2);
+            isaac_w32(tex1 + 0x48u, 0x42u); isaac_w32(tex2 + 0x48u, 0x42u);
+            isaac_w32(0x00c37988u, sent); isaac_w32(0x00c3798cu, 2u);
+            /* Shader uniform vector + blend {0,1,0,1,0} */
+            isaac_w32(0x00c379b8u, shader);
+            isaac_w32(svec, 0xaau); isaac_w32(svec + 4u, 0xbbu);
+            isaac_w32(shader + 0x40u, svec); isaac_w32(shader + 0x44u, svec + 8u); isaac_w32(shader + 0x48u, svec + 8u);
+            isaac_w32(batch + 0x28u, dvec); isaac_w32(batch + 0x2cu, dvec); isaac_w32(batch + 0x30u, dvec + 16u);
+            isaac_w32(0x00c79900u, 0u); isaac_w32(0x00c79904u, 1u); isaac_w32(0x00c79908u, 0u);
+            isaac_w32(0x00c7990cu, 1u); isaac_w32(0x00c79910u, 0u);
+            isaac_fast_texmap_invalidate();
+            /* Miss -> duplicate key walk finds tex2; sets flag bit 0 & copies vector */
+            check(isaac_fast_a66e30(batch, tex2) == 1
+                  && isaac_r32(batch + 8u) == tex2 && isaac_r32(batch + 0xcu) == h2
+                  && isaac_r16(h2 + 4u) == 6u && (isaac_r8(batch + 4u) & 1u) == 1u
+                  && isaac_r32(batch + 0x2cu) == dvec + 8u
+                  && isaac_r32(dvec) == 0xaau && isaac_r32(dvec + 4u) == 0xbbu,
+                  "r31 a66e30: multimap duplicate-key lookup, SmartPointer, blend flag & vector copy");
+            /* Cache hit with non-default blend clears flag bit 0 */
+            isaac_w32(0x00c79900u, 2u);
+            check(isaac_fast_a66e30(batch, tex2) == 1 && (isaac_r8(batch + 4u) & 1u) == 0u
+                  && isaac_r16(h2 + 4u) == 6u,
+                  "r31 a66e30: O(1) cache hit clears blend flag bit 0 & keeps refcount stable");
+            /* Mutate map (remove tex2) + invalidate -> declines cleanly */
+            isaac_w32(n1 + 8u, sent); isaac_w32(0x00c3798cu, 1u);
+            isaac_fast_texmap_invalidate();
+            check(isaac_fast_a66e30(batch, tex2) == 0,
+                  "r31 a66e30: invalidated cache notices removed texture and declines");
+            /* Insufficient dst vector capacity declines without mutating refcount */
+            isaac_w32(batch + 0x30u, dvec + 4u);
+            check(isaac_fast_a66e30(batch, tex1) == 0 && isaac_r16(h1 + 4u) == 5u && isaac_r16(h2 + 4u) == 6u,
+                  "r31 a66e30: small dst vector capacity declines untouched");
+            isaac_w32(0x00c37988u, saved_m0); isaac_w32(0x00c3798cu, saved_m1);
+            isaac_w32(0x00c379b8u, saved_sh); isaac_w32(0x00c7163cu, saved_cb);
+            for (uint32_t i = 0; i < 5u; ++i) isaac_w32(0x00c79900u + i * 4u, saved_b[i]);
+            isaac_fast_texmap_invalidate();
+            isaac_guest_free(mem);
+        }
+
+        /* 9. recomp_call_indirect_ic shim fastpath never populates lifted IC slot */
+        {
+            extern void recomp_call_indirect_ic(CpuState *restrict s, uint32_t target,
+                                                uint32_t *va_slot, void (**fn_slot)(CpuState *restrict));
+            uint32_t stk = isaac_guest_alloc(64u);
+            CpuState sc;
+            memset(&sc, 0, sizeof sc);
+            sc.ESP = stk + 32u;
+            isaac_w32(sc.ESP, 0x00401234u);
+            uint32_t shim_va = 0u;
+            for (unsigned i = 0; i < isaac_import_count; ++i) {
+                if (isaac_imports[i].symbol && strcmp(isaac_imports[i].symbol, "GetCurrentThreadId") == 0) {
+                    shim_va = isaac_imports[i].shim_va;
+                    break;
+                }
+            }
+            uint32_t ic_va = 0u;
+            void (*ic_fn)(CpuState *restrict) = NULL;
+            if (shim_va) {
+                recomp_call_indirect_ic(&sc, shim_va, &ic_va, &ic_fn);
+                check(sc.EAX == 1u && sc.EIP == 0x00401234u && sc.ESP == stk + 36u
+                      && ic_va == 0u && ic_fn == NULL,
+                      "r31 shim_fast_dispatch: executes shim, purges stack, and leaves lifted IC empty");
+            }
+            isaac_guest_free(stk);
+        }
+    }
+
     isaac_module_report();
 
     isaac_heap_report();

@@ -404,21 +404,30 @@ uint32_t isaac_glc_fbo_shape_hits(void) { return g_shape_hit; }
 
 /* ---- program locations --------------------------------------------------- */
 #define GLC_LOC 4096
-#define GLC_LOC_PTR 1024
+#define GLC_LOC_PTR 2048
 #define GLC_NAME 48
 typedef struct { uint32_t prog; uint8_t kind, live, len; char name[GLC_NAME]; int32_t loc; } glc_loc;
 typedef struct { uint32_t prog; const char *ptr; uint8_t kind, live, len, rdata; char name[GLC_NAME]; int32_t loc; } glc_loc_ptr;
 static glc_loc g_loc[GLC_LOC];
 static glc_loc g_loc_scratch[GLC_LOC];    /* the rebuild buffer for a flush (not the wasm stack) */
 static glc_loc_ptr g_loc_ptr[GLC_LOC_PTR]; /* L1 pointer-keyed cache (0-loop hit for .rdata strings) */
+static uint32_t g_loc_gen = 1u;           /* bumped on every flush/reset for external attrib/sampler caches */
+uint32_t isaac_glc_loc_gen(void) { return g_loc_gen; }
 static inline uint32_t loc_ptr_slot(uint32_t prog, uint8_t kind, const char *name) {
     uint32_t p = (uint32_t)(uintptr_t)name;
     uint32_t h = (prog * 2654435761u) ^ (p >> 2) ^ (p << 7) ^ ((uint32_t)kind << 9);
-    return (h ^ (h >> 10)) & (GLC_LOC_PTR - 1u);
+    return (h ^ (h >> 11)) & (GLC_LOC_PTR - 1u);
 }
 static inline uint8_t loc_is_rdata(const char *name) {
     uintptr_t u = (uintptr_t)name;
     return (uint8_t)(u >= (uintptr_t)ISAAC_RDATA_VA && u < (uintptr_t)ISAAC_DATA_VA);
+}
+/* Byte-wise inline equality up to and including a[len] == '\0'; never reads
+ * past the first mismatching byte of b and avoids a libc memcmp call. */
+static inline int loc_eq_nul(const char *a, const char *b, uint8_t len) {
+    for (uint32_t i = 0; i <= (uint32_t)len; ++i)
+        if (a[i] != b[i]) return 0;
+    return 1;
 }
 /* Single-pass FNV-1a hash + length (< GLC_NAME); returns -1 if NULL or too long. */
 static inline int loc_hash_len(uint32_t prog, uint8_t kind, const char *name, uint32_t *h_out) {
@@ -436,7 +445,7 @@ int isaac_glc_loc_get(uint32_t prog, uint8_t kind, const char *name, int32_t *lo
     if (!name) { ++g_loc_miss; return 0; }
     glc_loc_ptr *pe = &g_loc_ptr[loc_ptr_slot(prog, kind, name)];
     if (pe->live && pe->prog == prog && pe->kind == kind && pe->ptr == name) {
-        if (pe->rdata || memcmp(pe->name, name, (size_t)pe->len + 1u) == 0) {
+        if (pe->rdata || loc_eq_nul(pe->name, name, pe->len)) {
             *loc = pe->loc; ++g_loc_hit; return 1;
         }
     }
@@ -447,7 +456,7 @@ int isaac_glc_loc_get(uint32_t prog, uint8_t kind, const char *name, int32_t *lo
         const glc_loc *e = &g_loc[h];
         if (!e->live) break;
         if (e->prog == prog && e->kind == kind && e->len == (uint8_t)len &&
-            memcmp(e->name, name, (size_t)len) == 0) {
+            loc_eq_nul(e->name, name, (uint8_t)len)) {
             pe->live = 1; pe->prog = prog; pe->ptr = name; pe->kind = kind;
             pe->len = (uint8_t)len; pe->rdata = loc_is_rdata(name); pe->loc = e->loc;
             if (!pe->rdata) memcpy(pe->name, e->name, (size_t)len + 1u);
@@ -464,7 +473,7 @@ void isaac_glc_loc_put(uint32_t prog, uint8_t kind, const char *name, int32_t lo
     for (uint32_t n = 0; n < GLC_LOC; ++n, h = (h + 1u) & (GLC_LOC - 1u)) {
         glc_loc *e = &g_loc[h];
         if (!e->live || (e->prog == prog && e->kind == kind && e->len == (uint8_t)len &&
-                         memcmp(e->name, name, (size_t)len) == 0)) {
+                         loc_eq_nul(e->name, name, (uint8_t)len))) {
             e->live = 1; e->prog = prog; e->kind = kind; e->len = (uint8_t)len; e->loc = loc;
             memcpy(e->name, name, (size_t)len + 1u);
             glc_loc_ptr *pe = &g_loc_ptr[loc_ptr_slot(prog, kind, name)];
@@ -481,6 +490,7 @@ void isaac_glc_loc_flush(uint32_t prog) {           /* a link or a delete: every
     memset(g_loc, 0, sizeof g_loc);
     for (unsigned i = 0; i < n; ++i) isaac_glc_loc_put(g_loc_scratch[i].prog, g_loc_scratch[i].kind, g_loc_scratch[i].name, g_loc_scratch[i].loc);
     memset(g_loc_ptr, 0, sizeof g_loc_ptr);         /* drop flushed & scratch pointers; repopulates on next get */
+    ++g_loc_gen;
 }
 
 /* ---- census -------------------------------------------------------------- */
@@ -506,6 +516,7 @@ void isaac_glc_reset(void) {                        /* the selftest starts clean
     memset(g_fbo, 0, sizeof g_fbo); g_fbo_draw = g_fbo_read = 0;
     memset(g_loc, 0, sizeof g_loc);
     memset(g_loc_ptr, 0, sizeof g_loc_ptr);
+    ++g_loc_gen;
     memset(g_tex_bound, 0, sizeof g_tex_bound); g_tex_unit = 0;
     g_rb_hit = g_rb_miss = g_fbo_hit = g_fbo_miss = g_loc_hit = g_loc_miss = g_readpixels = 0;
     g_att_same = g_att_change = g_sto_same = g_sto_change = g_tex_forget = g_del_forget = 0;

@@ -213,9 +213,11 @@ function renderMeasured(bar, fill, percentage, trail, stats) {
 }
 // Technical preparation details are visible only with ?stats=1.
 function setStatus(text, detail) {
-  statusEl.textContent = STATS ? (detail || text)
+  const next = STATS ? (detail || text)
     : gameReady || overlay.classList.contains('ready-to-play') ? '' : 'Loading...';
-  statusEl.title = STATS ? (detail || text) : '';
+  const nextTitle = STATS ? (detail || text) : '';
+  if (statusEl.textContent !== next) statusEl.textContent = next;
+  if (statusEl.title !== nextTitle) statusEl.title = nextTitle;
 }
 
 // ---- the portable provider (round 70) ----------------------------------------
@@ -480,24 +482,27 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
     // browser's default attributes (antialias and alpha on, no stencil, no
     // preserved drawing buffer), and the engine's own request was then ignored.
     const machine = ` -- ${navigator.hardwareConcurrency || '?'} cores, ${navigator.deviceMemory || '?'} GB, ${gpuRenderer}`;
+    const fpsEl = $('fps');
     setInterval(() => {
       const f = window.isaacFrame || 0, t = performance.now();
       if (f <= 0) return;
       const nr = window.isaacYieldNoRaf || 0, nrDelta = nr - lastNoRaf; lastNoRaf = nr;
       const fps = (f - last) * 1000 / Math.max(1, t - lastT);
       last = f; lastT = t;
-      recent.push(fps); if (recent.length > 10) recent.shift();
-      const med = [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 2)];
       if (first) { first = false; render(); }
-      const note = document.hidden ? ' -- paused while hidden' : (nrDelta > 0 ? ` -- no animation frames (${nrDelta} timer tick(s) this second: occluded?)` : '');
       // the game's logic counter (Game+0x264f8): 30 a second at full speed, whatever the frame count says
       let ticks = null;
       try { const G = window.isaacGuest, game = G && G.u32(0x00c71678); if (game) ticks = G.u32(game + 0x264f8); } catch { /* the guest is not up */ }
       const { speed } = sampleReadout(readout, { frames: f, ticks, ms: t });
-      const slow = speed == null ? '' : `, the game at ${Math.round(speed * 100)}% speed`;
-      const line = `${fps.toFixed(0)} fps${slow} (median of the last ${recent.length} s: ${med.toFixed(0)}) -- frame ${f}${note}`;
-      if (gameReady) setStatus('running', line + machine);
-      const fpsEl = $('fps'); fpsEl.textContent = line; fpsEl.title = line + machine;   // the header's, live during play
+      if (STATS) {
+        recent.push(fps); if (recent.length > 10) recent.shift();
+        const med = [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 2)];
+        const note = document.hidden ? ' -- paused while hidden' : (nrDelta > 0 ? ` -- no animation frames (${nrDelta} timer tick(s) this second: occluded?)` : '');
+        const slow = speed == null ? '' : `, the game at ${Math.round(speed * 100)}% speed`;
+        const line = `${fps.toFixed(0)} fps${slow} (median of the last ${recent.length} s: ${med.toFixed(0)}) -- frame ${f}${note}`;
+        if (gameReady) setStatus('running', line + machine);
+        fpsEl.textContent = line; fpsEl.title = line + machine;   // the header's, live during play
+      }
       editMenu.setFps(fps, speed);                                                          // the in-game FPS VIEWER, when on
     }, 1000);
     watchScreen();
@@ -510,8 +515,10 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
   playBtn.focus();
   playBtn.addEventListener('click', start, { once: true });
 });
+const FATAL_LOG = /^\s*TRAP in |^RESULT: aborted|module instantiation failed|lazy (read|pread) FAILED/;
 hooks.onLog = (line) => {
-  if (line.startsWith('=== ')) {
+  if (!line) return;
+  if (line.charCodeAt(0) === 61 && line.startsWith('=== ')) {
     const name = line.slice(4, -4);
     if (name === 'layout') { stages.image.done = true; }
     else if (name === 'host boot (IAT + TEB + TLS + _initterm)') { stages.archives.done = true; stages.boot.received = 1; }
@@ -521,8 +528,8 @@ hooks.onLog = (line) => {
     render();
     return;
   }
-  if (/^\s*isaac_boot_init -> /.test(line)) { stages.boot.done = true; render(); }
-  if (/^\s*TRAP in |^RESULT: aborted|module instantiation failed|lazy (read|pread) FAILED/.test(line)) showError('The module stopped', line.trim());
+  if (!stages.boot.done && line.indexOf('isaac_boot_init -> ') >= 0 && /^\s*isaac_boot_init -> /.test(line)) { stages.boot.done = true; render(); }
+  if ((line.indexOf('TRAP') >= 0 || line.indexOf('RESULT') >= 0 || line.indexOf('failed') >= 0 || line.indexOf('FAILED') >= 0) && FATAL_LOG.test(line)) showError('The module stopped', line.trim());
 };
 window.isaacPageHooks = hooks;
 
@@ -849,7 +856,17 @@ const readMenuId = () => {
 // four bytes every 200 ms: the credit appears within a frame or two of the
 // paper and is gone the moment a run starts
 // The menu camera's position: the tag waits for the MODS screen to stop sliding in.
-const menuView = () => { const G = window.isaacGuest; try { const mgr = G && G.u32(MENU_MGR_PTR); return mgr ? `${G.u32(mgr + 0x44)}:${G.u32(mgr + 0x48)}` : ''; } catch { return ''; } };
+let lastVx = -1, lastVy = -1, lastVstr = '';
+const menuView = () => {
+  const G = window.isaacGuest;
+  try {
+    const mgr = G && G.u32(MENU_MGR_PTR);
+    if (!mgr) return '';
+    const x = G.u32(mgr + 0x44), y = G.u32(mgr + 0x48);
+    if (x !== lastVx || y !== lastVy) { lastVx = x; lastVy = y; lastVstr = `${x}:${y}`; }
+    return lastVstr;
+  } catch { return ''; }
+};
 let lastView = '', stillPolls = 0;
 const watchScreen = () => setInterval(() => {
   // still for two polls running: a pan can hold one position across a single poll
@@ -1227,15 +1244,15 @@ function toggleTouchSticksLocked() {
   return next;
 }
 function refreshPageTags(screen = readMenuId(), still = lastStill) {
+  if (!sticksTag || typeof sticksTagShown !== 'function') return;
+  const touchOn = !!(touchControls && typeof touchControls.isEnabled === 'function' && touchControls.isEnabled()) || touchLayer();
+  if (!touchOn) { sticksTag.setShown(false); return; }
   const ts = readTouchState();
   const modalOpen = modsMenu.isOpen() || editMenu.isOpen() || $('saves').open;
-  if (sticksTag && typeof sticksTagShown === 'function') {
-    const touchOn = !!(touchControls && typeof touchControls.isEnabled === 'function' && touchControls.isEnabled()) || touchLayer();
-    sticksTag.setShown(sticksTagShown({
-      enabled: touchOn, ready: ts.ready, modalOpen,
-      running: ts.running, paused: ts.paused, screen, still,
-    }));
-  }
+  sticksTag.setShown(sticksTagShown({
+    enabled: touchOn, ready: ts.ready, modalOpen,
+    running: ts.running, paused: ts.paused, screen, still,
+  }));
 }
 
 // ---- the game's debug console: a row of its OPTIONS list (rounds 124, 125) ----------------
@@ -1356,14 +1373,23 @@ window.isaacConsoleRow = { state: () => rowState, on: consoleOn, tend: tendConso
 // (the game's own Y there turns a mod on or off).
 window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen();
 const padKeys = typeof createPadKeys === 'function' ? createPadKeys() : null;
-let padSeen = false, padHadPaper = false;
+let padSeen = false, padHadPaper = false, padWasMods = false;
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('gamepadconnected', () => { padSeen = true; });
+}
 const PAD_CODES = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', a: 'Enter', b: 'Escape' };
 setInterval(() => {
   const reader = window.isaacPadReader;
   if (!padKeys || !reader || !gameReady || errorShown) return;
+  const paper = window.isaacPadCaptured();
+  const onMods = !paper && readMenuId() === MODS_SCREEN && modsBrowsable();
+  if (!paper && !padHadPaper && !onMods) {
+    if (padWasMods) { padWasMods = false; padKeys.settle(null, 0); }
+    return;
+  }
+  padWasMods = onMods;
   const st = reader.state(0), now = performance.now();
   if (st) padSeen = true;
-  const paper = window.isaacPadCaptured();
   // a paper that just opened (A on a file, under a held A) starts from what is held
   if (paper !== padHadPaper) { padHadPaper = paper; padKeys.settle(st, now); return; }
   for (const k of padKeys.read(st, now)) {
@@ -1373,7 +1399,7 @@ setInterval(() => {
       const ev = { code, key: code, repeat: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} };
       window.isaacKeyCapture(ev, true);
       window.isaacKeyCapture(ev, false);
-    } else if (k === 'x' && readMenuId() === MODS_SCREEN && modsBrowsable()) openModBrowser();
+    } else if (k === 'x' && onMods) openModBrowser();
   }
 }, 50);
 // Touch: the page's own papers take their taps here, before the game's screens.

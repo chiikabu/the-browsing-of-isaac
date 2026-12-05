@@ -141,6 +141,8 @@ extern int  isaac_lua_getclass_fast(lua_State *L, int index, const void *key_ptr
                                     const void *flag_ptr, int may_be_const, void **ud_out);
 extern int  isaac_lua_index_fast(lua_State *L, lua_CFunction *getter_fn, void **getter_uv0);
 extern int  isaac_lua_endclass_lookup(lua_State *L);
+extern int  isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
+                                          void **getter_uv0, int *was_endclass);
 extern int  isaac_lua_index_static_fast(lua_State *L, lua_CFunction *getter_fn, void **getter_uv0);
 extern int  isaac_lua_newindex_fast(lua_State *L);
 extern void *isaac_lua_new_ud_fast(lua_State *L, size_t sz, const void *reg_key, int nofin);
@@ -1096,7 +1098,8 @@ static int lb_index_native(lua_State *L) {
 }
 /* the selftest's handles */
 lua_CFunction isaac_lua_native_index(void) { return lb_index_native; }
-void isaac_lua_native_set_mode(int mode) { g_native_mode = mode; }
+void isaac_lua_native_set_mode(int mode) { g_native_mode = mode; isaac_lua_cache_invalidate(); }
+int  isaac_lua_vm_cache_enabled(void) { return g_native_mode == 1; }
 void isaac_lua_native_set_guest(int (*fn)(lua_State *L, uint32_t va, unsigned slot)) { g_lb_guest = fn ? fn : call_guest_fn; }
 void isaac_lua_native_counts(uint32_t out[6]) {
     for (int i = 0; i < 4; ++i) out[i] = g_ix_n[i];
@@ -1386,6 +1389,9 @@ static int lb_same_deep(lua_State *L, int a, int b) {
     return lb_same(L, a, b);
 }
 
+static char g_lb_verify_tmp_key[16];
+static unsigned g_lb_verify_depth;
+
 static int lb_thunk_run(lua_State *L, uint32_t va, const char *name,
                         int (*impl)(lua_State *L, const void *uv0), const void *uv0, int verify_double) {
     const int mode = lua_native_mode();
@@ -1398,18 +1404,27 @@ static int lb_thunk_run(lua_State *L, uint32_t va, const char *name,
     if (!verify_double) { ++g_lbt_guest; return g_lb_guest(L, va, LUA_TRAMPOLINES); }
     const int top0 = lua_gettop(L);
     if (!impl(L, uv0)) { lua_settop(L, top0); ++g_lbt_guest; return g_lb_guest(L, va, LUA_TRAMPOLINES); }
-    const int nat = lua_gettop(L);
+    /* Stash native result out of the argument stack so g_lb_guest sees exact
+     * top0 (prevents optional args like FindByType's arg 4 `cache` from reading
+     * the stashed native return value as truthy). */
+    const unsigned vslot = (g_lb_verify_depth++) & 15u;
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &g_lb_verify_tmp_key[vslot]);
     const int nres = g_lb_guest(L, va, LUA_TRAMPOLINES);
     const int res = lua_gettop(L);
-    const int ok = (nres == 1 && res > nat && lb_same_deep(L, nat, res));
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &g_lb_verify_tmp_key[vslot]);
+    const int nat = lua_gettop(L);
+    const int ok = (nres == 1 && res > top0 && lb_same_deep(L, nat, res));
     ++g_lbt_checked;
     if (!ok && ++g_lbt_bad <= 20u)
         isaac_log("[isaac][lua] native thunk MISMATCH #%u (%s 0x%08x): native %s, lifted %d result(s) %s",
-                  g_lbt_bad, name, va, luaL_typename(L, nat), nres, res > nat ? luaL_typename(L, res) : "-");
+                  g_lbt_bad, name, va, luaL_typename(L, nat), nres, res > top0 ? luaL_typename(L, res) : "-");
     if (g_lbt_checked == 1000u || g_lbt_checked == 10000u || g_lbt_checked % 200000u == 0u)
         isaac_log("[isaac][lua] native thunk verify: %u calls compared, %u mismatch(es)", g_lbt_checked, g_lbt_bad);
-    if (nres > 0) lua_remove(L, nat);
-    else lua_settop(L, top0);
+    lua_pop(L, 1); /* pop nat */
+    lua_pushnil(L);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &g_lb_verify_tmp_key[vslot]);
+    if (g_lb_verify_depth > 0u) --g_lb_verify_depth;
+    if (nres <= 0) lua_settop(L, top0);
     return nres;
 }
 
@@ -1706,15 +1721,27 @@ static int impl_thunk_8b40a0(lua_State *L, const void *uv0) {
     int ok2 = 0;
     const lua_Integer a2 = lua_tointegerx(L, 2, &ok2);
     if (!ok2) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    const uint32_t args[1] = { (uint32_t)(int32_t)a2 };
-    isaac_lua_guest_invoke(fn, &cpu, args, 1u);
-    if (!cpu.EAX) { lua_pushnil(L); return 1; }
+    uint32_t res_ptr = 0u;
+    if (fn == 0x00436060u && self) {
+        /* Room::GetGridEntity(int idx): idx <= 0x1bf ? self->grid[idx] : NULL */
+        const uint32_t idx = (uint32_t)(int32_t)a2;
+        if (idx <= 0x1bfu) {
+            const uint32_t slot_va = self + idx * 4u + 0x24u;
+            if (!isaac_is_guest_va(slot_va) || !isaac_is_guest_va(slot_va + 3u)) return 0;
+            res_ptr = isaac_r32(slot_va);
+        }
+    } else {
+        CpuState cpu;
+        cpu_init_fast(&cpu);
+        cpu.ECX = self;
+        const uint32_t args[1] = { (uint32_t)(int32_t)a2 };
+        isaac_lua_guest_invoke(fn, &cpu, args, 1u);
+        res_ptr = cpu.EAX;
+    }
+    if (!res_ptr) { lua_pushnil(L); return 1; }
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c82a1eu), nofin_enabled());
     u[0] = 0x00b753c8u;
-    u[1] = cpu.EAX;
+    u[1] = res_ptr;
     return 1;
 }
 static int lb_thunk_8b40a0_native(lua_State *L) {
@@ -1822,18 +1849,25 @@ static int impl_thunk_8b8410(lua_State *L, const void *uv0) {
     if (!isaac_in_image(fn)) return 0;
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c82a13u, 0, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    if (!cpu.EAX) { lua_pushnil(L); return 1; }
+    uint32_t res_ptr = 0u;
+    if (fn == 0x00407480u && self && isaac_is_guest_va(self + 0x18300u) && isaac_is_guest_va(self + 0x18303u)) {
+        /* Game::GetRoom(): mov eax, [ecx + 0x18300]; ret */
+        res_ptr = isaac_r32(self + 0x18300u);
+    } else {
+        CpuState cpu;
+        cpu_init_fast(&cpu);
+        cpu.ECX = self;
+        isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+        res_ptr = cpu.EAX;
+    }
+    if (!res_ptr) { lua_pushnil(L); return 1; }
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c82a07u), nofin_enabled());
     u[0] = 0x00b753c8u;
-    u[1] = cpu.EAX;
+    u[1] = res_ptr;
     return 1;
 }
 static int lb_thunk_8b8410_native(lua_State *L) {
-    return lb_thunk_run(L, 0x008b8410u, "thunk_8b8410", impl_thunk_8b8410, lb_uv0_ud(L), 0);
+    return lb_thunk_run(L, 0x008b8410u, "thunk_8b8410", impl_thunk_8b8410, lb_uv0_ud(L), 1);
 }
 
 /* 0x0085c810: luabridge static/namespace __index */
@@ -1888,15 +1922,31 @@ static int impl_thunk_8a8740(lua_State *L, const void *uv0) {
     uint32_t self = 0, v2_va = 0;
     if (!lb_get_self(L, 0x00c82980u, 1, &self)) return 0;
     if (!lb_get_vec_nonnull(L, 2, &v2_va)) return 0;
-    uint32_t v2_copy[2];
-    memcpy(v2_copy, isaac_g(v2_va), 8u);
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    /* scratch[0..7] = out Vector, scratch[8..15] = v2 copy; args = (&out, &v2) */
-    const uint32_t offs[2] = { 0u, 8u };
-    const uint32_t out_va = lua_guest_invoke_scratch_ptrs(fn, &cpu, 16u, 8u, v2_copy, 8u, offs, 2u);
-    uint32_t w0 = isaac_r32(out_va), w1 = isaac_r32(out_va + 4u);
+    uint32_t w0, w1;
+    if ((fn == 0x00a10420u || fn == 0x00a10480u) && self && isaac_is_guest_va(self) && isaac_is_guest_va(self + 7u)) {
+        /* 0x00a10420 Vector::__add (movss [edx]; addss [ecx]),
+         * 0x00a10480 Vector::__sub (movss [ecx]; subss [edx]). */
+        float ax, ay, bx, by, rx, ry;
+        memcpy(&ax, isaac_g(self), 4);
+        memcpy(&ay, isaac_g(self + 4u), 4);
+        memcpy(&bx, isaac_g(v2_va), 4);
+        memcpy(&by, isaac_g(v2_va + 4u), 4);
+        if (fn == 0x00a10420u) { rx = bx + ax; ry = by + ay; }
+        else                   { rx = ax - bx; ry = ay - by; }
+        memcpy(&w0, &rx, 4);
+        memcpy(&w1, &ry, 4);
+    } else {
+        uint32_t v2_copy[2];
+        memcpy(v2_copy, isaac_g(v2_va), 8u);
+        CpuState cpu;
+        cpu_init_fast(&cpu);
+        cpu.ECX = self;
+        /* scratch[0..7] = out Vector, scratch[8..15] = v2 copy; args = (&out, &v2) */
+        const uint32_t offs[2] = { 0u, 8u };
+        const uint32_t out_va = lua_guest_invoke_scratch_ptrs(fn, &cpu, 16u, 8u, v2_copy, 8u, offs, 2u);
+        w0 = isaac_r32(out_va);
+        w1 = isaac_r32(out_va + 4u);
+    }
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 0x10u, isaac_g(0x00c82980u), nofin_enabled());
     u[0] = 0x00b73574u;
     u[1] = isaac_va(u) + 8u;
@@ -2066,13 +2116,20 @@ static int impl_thunk_898e70(lua_State *L, const void *uv0) {
     if (!uv0) return 0;
     const uint32_t fn = *(const uint32_t *)uv0;
     if (!isaac_in_image(fn)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    if (!cpu.EAX) { lua_pushnil(L); return 1; }
+    uint32_t res_ptr = 0u;
+    if (fn == 0x0086fc60u) {
+        /* Game(): mov eax, [0x00c71678]; ret */
+        res_ptr = isaac_r32(0x00c71678u);
+    } else {
+        CpuState cpu;
+        cpu_init_fast(&cpu);
+        isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+        res_ptr = cpu.EAX;
+    }
+    if (!res_ptr) { lua_pushnil(L); return 1; }
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c82a13u), nofin_enabled());
     u[0] = 0x00b753c8u;
-    u[1] = cpu.EAX;
+    u[1] = res_ptr;
     return 1;
 }
 static int lb_thunk_898e70_native(lua_State *L) {
@@ -2122,6 +2179,148 @@ static int impl_thunk_8ada20(lua_State *L, const void *uv0) {
 }
 static int lb_thunk_8ada20_native(lua_State *L) {
     return lb_thunk_run(L, 0x008ada20u, "thunk_8ada20", impl_thunk_8ada20, lb_uv0_ud(L), 1);
+}
+
+/* ---- Release 31 native property getters (top lb_index_native -> lua_callk) ---- */
+
+/* 0x0089f590: float thiscall(const Color* self:0xc8298c const=1) -> lua_pushnumber */
+static int impl_thunk_89f590(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    if (!isaac_in_image(fn)) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c8298cu, 1, &self)) return 0;
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+    double st0;
+    memcpy(&st0, cpu.ST0, 8);
+    lua_pushnumber(L, (lua_Number)(float)st0);
+    return 1;
+}
+static int lb_thunk_89f590_native(lua_State *L) {
+    return lb_thunk_run(L, 0x0089f590u, "thunk_89f590", impl_thunk_89f590, lb_uv0_ud(L), 1);
+}
+
+/* 0x0089bf10: uint32 thiscall(const EntityPlayer* self:0xc829c8 const=1) -> lua_pushinteger (u32) */
+static int impl_thunk_89bf10(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    if (!isaac_in_image(fn)) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c829c8u, 1, &self)) return 0;
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+    lua_pushinteger(L, (lua_Integer)(uint32_t)cpu.EAX);
+    return 1;
+}
+static int lb_thunk_89bf10_native(lua_State *L) {
+    return lb_thunk_run(L, 0x0089bf10u, "thunk_89bf10", impl_thunk_89bf10, lb_uv0_ud(L), 1);
+}
+
+/* 0x0089a5d0: Vector thiscall(const GridEntity* self:0xc82a1e const=1, Vector* out) */
+static int impl_thunk_89a5d0(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    if (!isaac_in_image(fn)) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c82a1eu, 1, &self)) return 0;
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    const uint32_t out_va = lua_guest_invoke_with_scratch(fn, &cpu, 16u, NULL, 0u);
+    uint32_t w0 = isaac_r32(out_va), w1 = isaac_r32(out_va + 4u);
+    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 0x10u, isaac_g(0x00c82980u), nofin_enabled());
+    u[0] = 0x00b73574u;
+    u[1] = isaac_va(u) + 8u;
+    u[2] = w0;
+    u[3] = w1;
+    return 1;
+}
+static int lb_thunk_89a5d0_native(lua_State *L) {
+    return lb_thunk_run(L, 0x0089a5d0u, "thunk_89a5d0", impl_thunk_89a5d0, lb_uv0_ud(L), 1);
+}
+
+/* 0x0089bac0: ptr* thiscall(const EntityFamiliar* self:0xc829d1 const=1) -> UserdataPtr(0xc829c8) | nil */
+static int impl_thunk_89bac0(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    if (!isaac_in_image(fn)) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c829d1u, 1, &self)) return 0;
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+    if (!cpu.EAX) { lua_pushnil(L); return 1; }
+    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c829c8u), nofin_enabled());
+    u[0] = 0x00b753c8u;
+    u[1] = cpu.EAX;
+    return 1;
+}
+static int lb_thunk_89bac0_native(lua_State *L) {
+    return lb_thunk_run(L, 0x0089bac0u, "thunk_89bac0", impl_thunk_89bac0, lb_uv0_ud(L), 1);
+}
+
+/* 0x0089d760: ptr* thiscall(const Entity* self:0xc8297a const=1) -> UserdataPtr(0xc8297a) | nil */
+static int impl_thunk_89d760(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    if (!isaac_in_image(fn)) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c8297au, 1, &self)) return 0;
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+    if (!cpu.EAX) { lua_pushnil(L); return 1; }
+    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c8297au), nofin_enabled());
+    u[0] = 0x00b753c8u;
+    u[1] = cpu.EAX;
+    return 1;
+}
+static int lb_thunk_89d760_native(lua_State *L) {
+    return lb_thunk_run(L, 0x0089d760u, "thunk_89d760", impl_thunk_89d760, lb_uv0_ud(L), 1);
+}
+
+/* 0x008c2470: 0xc82a04 pointer property getter -> UserdataPtr(0xc82a00) | nil (zero guest calls) */
+static int impl_prop_c82a04_ptr_a00(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c82a04u, 1, &self) || !self) return 0;
+    const uint32_t off = *(const uint32_t *)uv0;
+    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 3u)) return 0;
+    const uint32_t ptr = isaac_r32(self + off);
+    if (!ptr) { lua_pushnil(L); return 1; }
+    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c82a00u), nofin_enabled());
+    u[0] = 0x00b753c8u;
+    u[1] = ptr;
+    return 1;
+}
+static int lb_prop_c82a04_ptr_a00_native(lua_State *L) {
+    return lb_thunk_run(L, 0x008c2470u, "c82a04.ptr_a00", impl_prop_c82a04_ptr_a00, lb_uv0_ud(L), 1);
+}
+
+/* 0x008c2220: 0xc82a01 MSVC std::string property getter -> lua_pushlstring (zero guest calls) */
+static int impl_prop_c82a01_stdstr(lua_State *L, const void *uv0) {
+    if (!uv0) return 0;
+    uint32_t self = 0;
+    if (!lb_get_self(L, 0x00c82a01u, 1, &self) || !self) return 0;
+    const uint32_t off = *(const uint32_t *)uv0;
+    const uint32_t s_va = self + off;
+    if (!isaac_is_guest_va(s_va) || !isaac_is_guest_va(s_va + 0x17u)) return 0;
+    const uint32_t len = isaac_r32(s_va + 0x10u);
+    const uint32_t cap = isaac_r32(s_va + 0x14u);
+    const uint32_t buf_va = (cap >= 0x10u) ? isaac_r32(s_va) : s_va;
+    if (len > 0u && (!buf_va || !isaac_is_guest_va(buf_va) || !isaac_is_guest_va(buf_va + len - 1u))) return 0;
+    lua_pushlstring(L, len ? (const char *)isaac_g(buf_va) : "", (size_t)len);
+    return 1;
+}
+static int lb_prop_c82a01_stdstr_native(lua_State *L) {
+    return lb_thunk_run(L, 0x008c2220u, "c82a01.stdstr", impl_prop_c82a01_stdstr, lb_uv0_ud(L), 1);
 }
 
 /* Direct getter dispatch from lb_index_native (skips lua_callk/luaD_precall/poscall). */
@@ -2477,8 +2676,19 @@ static int lb_knife_clr_tf_native(lua_State *L) { return lb_main_run0(L, impl_kn
 static int lb_endclass_index_native(lua_State *L) {
     const int mode = lua_native_mode();
     if (mode == 1) {
-        if (isaac_lua_endclass_lookup(L)) { ++g_main_native; return 1; }
-        return lb_index_native(L);
+        lua_CFunction gfn = NULL;
+        void *guv = NULL;
+        int was_ec = 0;
+        const int kind = isaac_lua_endclass_index_fast(L, &gfn, &guv, &was_ec);
+        if (was_ec) { ++g_main_native; return 1; }
+        ++g_ix_n[kind];
+        if (kind == IX_GUEST) return g_lb_guest(L, ISAAC_LB_INDEX_VA, 0);
+        if (kind == IX_GETTER) {
+            if (gfn && lb_try_direct_getter(L, gfn, guv)) return 1;
+            lua_pushvalue(L, 1);
+            lua_callk(L, 1, 1, 0, NULL);
+        }
+        return 1;
     }
     if (mode == 0) {
         ++g_main_fallback;
@@ -2647,21 +2857,58 @@ static void isaac_lua_install_main_natives(lua_State *L) {
     isaac_log("[isaac][lua] main.lua native accelerators installed (BitSet128, Vector.__mul, TearFlags, %u EndClass __index)", upgraded);
 }
 
+/* Classify pure non-allocating native property getters for host_lua_gcstate's
+ * VM-level OP_GETTABLE fastpath (must never allocate/GC/longjmp). */
+void isaac_lua_classify_getter(lua_CFunction gfn, const void *guv,
+                               uint8_t *fast_prop_out, uint32_t *prop_off_out,
+                               uint32_t *class_key_out) {
+    if (guv) {
+        if (gfn == lb_prop_vec_f32_native) {
+            *fast_prop_out = 1u;
+            *prop_off_out = *(const uint32_t *)guv;
+            *class_key_out = 0x00c82980u;
+            return;
+        }
+        if (gfn == lb_prop_c829e3_i32_native) {
+            *fast_prop_out = 2u;
+            *prop_off_out = *(const uint32_t *)guv;
+            *class_key_out = 0x00c829e3u;
+            return;
+        }
+        if (gfn == lb_prop_bs_i64_native) {
+            *fast_prop_out = 3u;
+            *prop_off_out = *(const uint32_t *)guv;
+            *class_key_out = 0x00c8299bu;
+            return;
+        }
+    }
+    *fast_prop_out = 0u;
+    *prop_off_out = 0u;
+    *class_key_out = 0u;
+}
+
 static int lb_try_direct_getter(lua_State *L, lua_CFunction gfn, const void *uv0) {
-    if (gfn == lb_prop_vec_f32_native)      return impl_prop_vec_f32(L, uv0);
-    if (gfn == lb_prop_c829e3_i32_native)   return impl_prop_c829e3_i32(L, uv0);
-    if (gfn == lb_prop_entity_color32_native) return impl_prop_entity_color32(L, uv0);
-    if (gfn == lb_prop_bs_i64_native)       return impl_prop_bs_i64(L, uv0);
-    if (gfn == lb_prop_player_bs_native)    return impl_prop_player_bs(L, uv0);
-    if (gfn == lb_prop_tear_bs_native)      return impl_prop_tear_bs(L, uv0);
-    if (gfn == lb_prop_bomb_bs_native)      return impl_prop_bomb_bs(L, uv0);
-    if (gfn == lb_prop_laser_bs_native)     return impl_prop_laser_bs(L, uv0);
-    if (gfn == lb_prop_knife_bs_native)     return impl_prop_knife_bs(L, uv0);
-    if (gfn == lb_thunk_89c460_native)      return impl_thunk_89c460(L, uv0);
-    if (gfn == lb_thunk_89de30_native)      return impl_thunk_89de30(L, uv0);
-    if (gfn == lb_thunk_89de90_native)      return impl_thunk_89de90(L, uv0);
-    if (gfn == lb_thunk_8adb50_native)      return impl_thunk_8adb50(L, uv0);
-    if (gfn == lb_thunk_8b8410_native)      return impl_thunk_8b8410(L, uv0);
+    if (gfn == lb_prop_vec_f32_native)         return impl_prop_vec_f32(L, uv0);
+    if (gfn == lb_prop_c829e3_i32_native)      return impl_prop_c829e3_i32(L, uv0);
+    if (gfn == lb_prop_entity_color32_native)  return impl_prop_entity_color32(L, uv0);
+    if (gfn == lb_prop_c82a04_ptr_a00_native)  return impl_prop_c82a04_ptr_a00(L, uv0);
+    if (gfn == lb_prop_c82a01_stdstr_native)   return impl_prop_c82a01_stdstr(L, uv0);
+    if (gfn == lb_prop_bs_i64_native)          return impl_prop_bs_i64(L, uv0);
+    if (gfn == lb_prop_player_bs_native)       return impl_prop_player_bs(L, uv0);
+    if (gfn == lb_prop_tear_bs_native)         return impl_prop_tear_bs(L, uv0);
+    if (gfn == lb_prop_bomb_bs_native)         return impl_prop_bomb_bs(L, uv0);
+    if (gfn == lb_prop_laser_bs_native)        return impl_prop_laser_bs(L, uv0);
+    if (gfn == lb_prop_knife_bs_native)        return impl_prop_knife_bs(L, uv0);
+    if (gfn == lb_thunk_89f590_native)         return impl_thunk_89f590(L, uv0);
+    if (gfn == lb_thunk_89bf10_native)         return impl_thunk_89bf10(L, uv0);
+    if (gfn == lb_thunk_89a5d0_native)         return impl_thunk_89a5d0(L, uv0);
+    if (gfn == lb_thunk_89bac0_native)         return impl_thunk_89bac0(L, uv0);
+    if (gfn == lb_thunk_89d760_native)         return impl_thunk_89d760(L, uv0);
+    if (gfn == lb_thunk_89c460_native)         return impl_thunk_89c460(L, uv0);
+    if (gfn == lb_thunk_89de30_native)         return impl_thunk_89de30(L, uv0);
+    if (gfn == lb_thunk_89de90_native)         return impl_thunk_89de90(L, uv0);
+    if (gfn == lb_thunk_8adb50_native)         return impl_thunk_8adb50(L, uv0);
+    if (gfn == lb_thunk_8b8410_native)         return impl_thunk_8b8410(L, uv0);
     return 0;
 }
 
@@ -2704,6 +2951,17 @@ static lua_CFunction native_thunk_for(uint32_t va) {
     static const uint8_t p_898e70b[] = { 0x68, 0x13, 0x2a, 0xc8, 0x00 };
     static const uint8_t p_ad660b[]  = { 0x99, 0x52, 0x50, 0x57, 0xff, 0x15, 0xf8, 0x83, 0xb1, 0x00 };
     static const uint8_t p_ada20b[]  = { 0xff, 0x15, 0xe8, 0x83, 0xb1, 0x00 };
+    static const uint8_t p_c8298c_1[]= { 0x6a, 0x01, 0x68, 0x8c, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_89f590b[] = { 0xd9, 0x5d, 0xfc, 0xf3, 0x0f, 0x10, 0x4d, 0xfc, 0x8b, 0xce, 0xe8, 0x62, 0xca, 0xfb, 0xff };
+    static const uint8_t p_89bf10b[] = { 0x8b, 0xd0, 0x8b, 0xce, 0xe8, 0x8d, 0x00, 0xfc, 0xff };
+    static const uint8_t p_89a5d0b[] = { 0x8d, 0x47, 0x08, 0xc7, 0x07, 0x74, 0x35, 0xb7, 0x00 };
+    static const uint8_t p_c829d1_1[]= { 0x6a, 0x01, 0x68, 0xd1, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_89bac0b[] = { 0x68, 0xc8, 0x29, 0xc8, 0x00, 0x68, 0xd8, 0xb9, 0xf0, 0xff, 0x56, 0xc7, 0x00, 0xc8, 0x53, 0xb7 };
+    static const uint8_t p_89d760b[] = { 0x68, 0x7a, 0x29, 0xc8, 0x00, 0x68, 0xd8, 0xb9, 0xf0, 0xff, 0x56, 0xc7, 0x00, 0xc8, 0x53, 0xb7 };
+    static const uint8_t p_c82a04_1[]= { 0x6a, 0x01, 0x68, 0x04, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_8c2470b[] = { 0x68, 0x00, 0x2a, 0xc8, 0x00, 0x68, 0xd8, 0xb9, 0xf0, 0xff, 0x56, 0xc7, 0x00, 0xc8, 0x53, 0xb7 };
+    static const uint8_t p_c82a01_1[]= { 0x6a, 0x01, 0x68, 0x01, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_8c2220b[] = { 0x8b, 0x08, 0x03, 0xcf, 0x83, 0x79, 0x14, 0x10, 0x8b, 0x51, 0x10, 0x72, 0x02, 0x8b, 0x09 };
     switch (va) {
     case 0x0085c810u: return (lb_pe_match(va, 0x00u, p_statix0, sizeof p_statix0) &&
                               lb_pe_match(va, 0x4eu, p_statix1, sizeof p_statix1)) ? lb_index_static_native : NULL;
@@ -2713,15 +2971,25 @@ static lua_CFunction native_thunk_for(uint32_t va) {
     case 0x008978d0u: return lb_pe_match(va, 0x09u, p_8978d0, sizeof p_8978d0)   ? lb_thunk_8978d0_native       : NULL;
     case 0x00898e70u: return (lb_pe_match(va, 0x08u, p_898e70, sizeof p_898e70) &&
                               lb_pe_match(va, 0x2au, p_898e70b, sizeof p_898e70b)) ? lb_thunk_898e70_native     : NULL;
+    case 0x0089a5d0u: return (lb_pe_match(va, 0x1fu, p_c82a1e_1, sizeof p_c82a1e_1) &&
+                              lb_pe_match(va, 0x67u, p_89a5d0b, sizeof p_89a5d0b)) ? lb_thunk_89a5d0_native     : NULL;
     case 0x0089a810u: return lb_pe_match(va, 0x1fu, p_c829e0_1, sizeof p_c829e0_1) ? lb_prop_knife_bs_native    : NULL;
     case 0x0089abf0u: return lb_pe_match(va, 0x1fu, p_c829dd_1, sizeof p_c829dd_1) ? lb_prop_laser_bs_native    : NULL;
     case 0x0089aff0u: return lb_pe_match(va, 0x1fu, p_c829da_1, sizeof p_c829da_1) ? lb_prop_bomb_bs_native     : NULL;
+    case 0x0089bac0u: return (lb_pe_match(va, 0x1cu, p_c829d1_1, sizeof p_c829d1_1) &&
+                              lb_pe_match(va, 0x59u, p_89bac0b, sizeof p_89bac0b)) ? lb_thunk_89bac0_native     : NULL;
+    case 0x0089bf10u: return (lb_pe_match(va, 0x1cu, p_c829c8_1, sizeof p_c829c8_1) &&
+                              lb_pe_match(va, 0x4au, p_89bf10b, sizeof p_89bf10b)) ? lb_thunk_89bf10_native     : NULL;
     case 0x0089c460u: return lb_pe_match(va, 0x1cu, p_c829c8_1, sizeof p_c829c8_1) ? lb_thunk_89c460_native     : NULL;
     case 0x0089c890u: return lb_pe_match(va, 0x1fu, p_c829c5_1, sizeof p_c829c5_1) ? lb_prop_tear_bs_native     : NULL;
+    case 0x0089d760u: return (lb_pe_match(va, 0x1cu, p_c8297a_1, sizeof p_c8297a_1) &&
+                              lb_pe_match(va, 0x59u, p_89d760b, sizeof p_89d760b)) ? lb_thunk_89d760_native     : NULL;
     case 0x0089de30u: return lb_pe_match(va, 0x1cu, p_c8297a_1, sizeof p_c8297a_1) ? lb_thunk_89de30_native     : NULL;
     case 0x0089de90u: return lb_pe_match(va, 0x1cu, p_c8297a_1, sizeof p_c8297a_1) ? lb_thunk_89de90_native     : NULL;
     case 0x0089e6b0u: return (lb_pe_match(va, 0x23u, p_c8298f_0, sizeof p_c8298f_0) &&
                               lb_pe_match(va, 0x54u, p_89e6b0b, sizeof p_89e6b0b)) ? lb_thunk_89e6b0_native     : NULL;
+    case 0x0089f590u: return (lb_pe_match(va, 0x1du, p_c8298c_1, sizeof p_c8298c_1) &&
+                              lb_pe_match(va, 0x4fu, p_89f590b, sizeof p_89f590b)) ? lb_thunk_89f590_native     : NULL;
     case 0x008a8740u: return (lb_pe_match(va, 0x20u, p_c82980_1, sizeof p_c82980_1) &&
                               lb_pe_match(va, 0x9bu, p_vecvt, sizeof p_vecvt))   ? lb_thunk_8a8740_native       : NULL;
     case 0x008a8ec0u: return lb_pe_match(va, 0x23u, p_c82989_1, sizeof p_c82989_1) ? lb_thunk_8a8ec0_native     : NULL;
@@ -2747,6 +3015,10 @@ static lua_CFunction native_thunk_for(uint32_t va) {
     case 0x008be780u: return lb_pe_match(va, 0x1du, p_c829c8_1, sizeof p_c829c8_1) ? lb_prop_player_bs_native   : NULL;
     case 0x008c05c0u: return lb_pe_match(va, 0x1cu, p_c829e3_1, sizeof p_c829e3_1) ? lb_prop_c829e3_i32_native  : NULL;
     case 0x008c07b0u: return lb_pe_match(va, 0x1du, p_c82a1e_1, sizeof p_c82a1e_1) ? lb_prop_entity_color32_native : NULL;
+    case 0x008c2220u: return (lb_pe_match(va, 0x1cu, p_c82a01_1, sizeof p_c82a01_1) &&
+                              lb_pe_match(va, 0x44u, p_8c2220b, sizeof p_8c2220b)) ? lb_prop_c82a01_stdstr_native : NULL;
+    case 0x008c2470u: return (lb_pe_match(va, 0x1cu, p_c82a04_1, sizeof p_c82a04_1) &&
+                              lb_pe_match(va, 0x56u, p_8c2470b, sizeof p_8c2470b)) ? lb_prop_c82a04_ptr_a00_native : NULL;
     default: return NULL;
     }
 }
@@ -2824,6 +3096,7 @@ static void isaac_lua_gc_reset_on_close(void);
 LUA_SHIM(lua_close)      {
     lua_State *L = L_ARG(0);
     if (g_main_lua_pending == L) g_main_lua_pending = NULL;
+    g_lb_verify_depth = 0u;
     isaac_rgon_on_close(L);
     isaac_lua_keys_reset();
     memset(g_nofin_cache, 0, sizeof g_nofin_cache);
@@ -3170,7 +3443,7 @@ void isaac_lua_getclass_verify(const CpuState *cpu) {
  * is freed, and its finalizers run, seconds after the room appears and not
  * before its first frame, and "Lua mem usage" reports the heap as it is.
  * At or under the threshold the collection is always made as asked. */
-#define ISAAC_GC_DEFAULT_PCT 25
+#define ISAAC_GC_DEFAULT_PCT 40
 #define ISAAC_GC_FULL_NOW_KB 4096
 #define ISAAC_GC_ROOM_CAP_KB (32 * 1024)
 #define ISAAC_GC_SPREAD      128

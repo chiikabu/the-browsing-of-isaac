@@ -52,12 +52,39 @@ int isaac_fastpath_mode(void) { return fastpath_mode(); }
  * so the results are bit-identical; ISAAC_FASTPATH_VERIFY=1 compares them
  * against the lifted body on the game's own data. lim, e are the register
  * arguments (ecx, edx), d0 / k_off / A / k1 the stack arguments. */
-void isaac_fast_imdct_r_loop(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off,
-                             uint32_t a_va, uint32_t k1) {
-    int n = (int)lim >> 2;
-    float *e2 = (float *)isaac_g(e_va + (d0 + k_off) * 4u);   /* pfVar4: e2 = e + d0 + k_off */
-    float *e0 = e2 - (int)k_off - 2;                            /* pfVar3: e0[2] is the source's e0[-0] */
-    const float *A = (const float *)isaac_g(a_va);
+static void imdct_r_loop_ptr(int lim, float *e, int i_off, int k_off, const float *A, int k1) {
+    int n = lim >> 2;
+    float *e2 = e + i_off + k_off;                              /* pfVar4: e2 = e + d0 + k_off */
+    float *e0 = e2 - k_off - 2;                                 /* pfVar3: e0[2] is the source's e0[-0] */
+#ifdef __wasm_simd128__
+    if (k_off <= -8 || k_off >= 8) {
+        for (; n > 0; --n) {
+            const float *A1 = A + k1;
+            const float *A2 = A1 + k1;
+            const float *A3 = A2 + k1;
+            v128_t v0 = wasm_v128_load(e0 - 1);
+            v128_t v2 = wasm_v128_load(e2 - 3);
+            v128_t d  = wasm_f32x4_sub(v0, v2);
+            v128_t ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            v128_t ae = wasm_f32x4_make(A1[0], A1[0], A[0], A[0]);
+            v128_t ao = wasm_f32x4_make(A1[1], -A1[1], A[1], -A[1]);
+            wasm_v128_store(e0 - 1, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 3, wasm_f32x4_add(wasm_f32x4_mul(d, ae), wasm_f32x4_mul(ds, ao)));
+
+            v0 = wasm_v128_load(e0 - 5);
+            v2 = wasm_v128_load(e2 - 7);
+            d  = wasm_f32x4_sub(v0, v2);
+            ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            ae = wasm_f32x4_make(A3[0], A3[0], A2[0], A2[0]);
+            ao = wasm_f32x4_make(A3[1], -A3[1], A2[1], -A2[1]);
+            wasm_v128_store(e0 - 5, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 7, wasm_f32x4_add(wasm_f32x4_mul(d, ae), wasm_f32x4_mul(ds, ao)));
+            A = A3 + k1;
+            e0 -= 8; e2 -= 8;
+        }
+        return;
+    }
+#endif
     for (; n > 0; --n) {
         float k00, k01;
         const float *A1, *A2, *A3;
@@ -83,6 +110,12 @@ void isaac_fast_imdct_r_loop(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t 
         A = A3 + k1;
         e0 -= 8; e2 -= 8;
     }
+}
+
+void isaac_fast_imdct_r_loop(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off,
+                             uint32_t a_va, uint32_t k1) {
+    imdct_r_loop_ptr((int)lim, (float *)isaac_g(e_va), (int)d0, (int)k_off,
+                     (const float *)isaac_g(a_va), (int)k1);
 }
 
 /* Round 50: the whole of stb_vorbis's inverse_mdct (0x00aa38a0) -- the
@@ -127,6 +160,31 @@ static void imdct_iter0_loop(int cnt, float *e, int i_off, int k_off, const floa
     float *e2 = e + i_off + k_off;
     float *e0 = e2 - k_off - 2;
     int i;
+#ifdef __wasm_simd128__
+    if (k_off <= -8 || k_off >= 8) {
+        for (i = cnt >> 2; i > 0; --i) {
+            v128_t v0 = wasm_v128_load(e0 - 1);
+            v128_t v2 = wasm_v128_load(e2 - 3);
+            v128_t d  = wasm_f32x4_sub(v0, v2);
+            v128_t ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            v128_t ae = wasm_f32x4_make(A[8], A[8], A[0], A[0]);
+            v128_t ao = wasm_f32x4_make(A[9], -A[9], A[1], -A[1]);
+            wasm_v128_store(e0 - 1, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 3, wasm_f32x4_add(wasm_f32x4_mul(d, ae), wasm_f32x4_mul(ds, ao)));
+
+            v0 = wasm_v128_load(e0 - 5);
+            v2 = wasm_v128_load(e2 - 7);
+            d  = wasm_f32x4_sub(v0, v2);
+            ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            ae = wasm_f32x4_make(A[24], A[24], A[16], A[16]);
+            ao = wasm_f32x4_make(A[25], -A[25], A[17], -A[17]);
+            wasm_v128_store(e0 - 5, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 7, wasm_f32x4_add(wasm_f32x4_mul(d, ae), wasm_f32x4_mul(ds, ao)));
+            A += 32; e2 -= 8; e0 -= 8;
+        }
+        return;
+    }
+#endif
     for (i = cnt >> 2; i > 0; --i) {
         float k00, k01;
         k00 = e0[2] - e2[0];  k01 = e0[1] - e2[-1];
@@ -150,8 +208,7 @@ static void imdct_iter0_loop(int cnt, float *e, int i_off, int k_off, const floa
 }
 
 static void imdct_r_loop(int lim, float *e, int i_off, int k_off, const float *A, int k1) {
-    isaac_fast_imdct_r_loop((uint32_t)lim, isaac_va((void *)e), (uint32_t)i_off, (uint32_t)k_off,
-                            isaac_va((void *)A), (uint32_t)k1);
+    imdct_r_loop_ptr(lim, e, i_off, k_off, A, k1);
 }
 
 static void imdct_s_loop(int cnt, float *e, int i_off, int k_off, const float *A, int k1, int k0) {
@@ -159,6 +216,31 @@ static void imdct_s_loop(int cnt, float *e, int i_off, int k_off, const float *A
                 A4 = A[k1 * 2], A5 = A[k1 * 2 + 1], A6 = A[k1 * 3], A7 = A[k1 * 3 + 1];
     float *e2 = e + i_off + k_off;
     float *e0 = e2 - k_off - 2;
+#ifdef __wasm_simd128__
+    if (k_off <= -8 || k_off >= 8) {
+        const v128_t ae_hi = wasm_f32x4_make(A2, A2, A0, A0);
+        const v128_t ao_hi = wasm_f32x4_make(A3, -A3, A1, -A1);
+        const v128_t ae_lo = wasm_f32x4_make(A6, A6, A4, A4);
+        const v128_t ao_lo = wasm_f32x4_make(A7, -A7, A5, -A5);
+        for (; cnt > 0; --cnt) {
+            v128_t v0 = wasm_v128_load(e0 - 1);
+            v128_t v2 = wasm_v128_load(e2 - 3);
+            v128_t d  = wasm_f32x4_sub(v0, v2);
+            v128_t ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            wasm_v128_store(e0 - 1, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 3, wasm_f32x4_add(wasm_f32x4_mul(d, ae_hi), wasm_f32x4_mul(ds, ao_hi)));
+
+            v0 = wasm_v128_load(e0 - 5);
+            v2 = wasm_v128_load(e2 - 7);
+            d  = wasm_f32x4_sub(v0, v2);
+            ds = wasm_i32x4_shuffle(d, d, 1, 0, 3, 2);
+            wasm_v128_store(e0 - 5, wasm_f32x4_add(v0, v2));
+            wasm_v128_store(e2 - 7, wasm_f32x4_add(wasm_f32x4_mul(d, ae_lo), wasm_f32x4_mul(ds, ao_lo)));
+            e2 -= k0; e0 -= k0;
+        }
+        return;
+    }
+#endif
     for (; cnt > 0; --cnt) {
         float k00, k01;
         k00 = e0[2] - e2[0];  k01 = e0[1] - e2[-1];
@@ -295,6 +377,31 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
         const float *AA = A;
         const float *e = buffer;
         const float *e_stop = buffer + n2;
+#ifdef __wasm_simd128__
+        const v128_t sgn_odd  = wasm_u32x4_const(0u, 0x80000000u, 0u, 0x80000000u);
+        const v128_t sgn_even = wasm_u32x4_const(0x80000000u, 0u, 0x80000000u, 0u);
+        for (; e != e_stop; e += 8, AA += 4, d -= 4) {
+            v128_t ea = wasm_v128_load(e);
+            v128_t eb = wasm_v128_load(e + 4);
+            v128_t a4 = wasm_v128_load(AA);
+            v128_t ev = wasm_i32x4_shuffle(eb, ea, 2, 0, 6, 4);
+            v128_t ew = wasm_i32x4_shuffle(eb, ea, 0, 2, 4, 6);
+            v128_t ae = wasm_i32x4_shuffle(a4, a4, 2, 2, 0, 0);
+            v128_t ao = wasm_v128_xor(wasm_i32x4_shuffle(a4, a4, 3, 3, 1, 1), sgn_odd);
+            wasm_v128_store(d - 2, wasm_f32x4_add(wasm_f32x4_mul(ae, ev), wasm_f32x4_mul(ao, ew)));
+        }
+        e = buffer + n2 - 3;
+        for (; buf2 <= d; d -= 4, AA += 4, e -= 8) {
+            v128_t ehi = wasm_v128_load(e - 1);
+            v128_t elo = wasm_v128_load(e - 5);
+            v128_t a4  = wasm_v128_load(AA);
+            v128_t nev = wasm_f32x4_neg(wasm_i32x4_shuffle(elo, ehi, 1, 3, 5, 7));
+            v128_t esw = wasm_i32x4_shuffle(elo, ehi, 3, 1, 7, 5);
+            v128_t ae  = wasm_i32x4_shuffle(a4, a4, 2, 2, 0, 0);
+            v128_t ao  = wasm_v128_xor(wasm_i32x4_shuffle(a4, a4, 3, 3, 1, 1), sgn_even);
+            wasm_v128_store(d - 2, wasm_f32x4_add(wasm_f32x4_mul(nev, ae), wasm_f32x4_mul(esw, ao)));
+        }
+#else
         for (; e != e_stop; e += 4) {
             d[1] = AA[0] * e[0] - AA[1] * e[2];
             d[0] = AA[0] * e[2] + AA[1] * e[0];
@@ -306,6 +413,7 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
             d[0] = -e[0] * AA[0] - AA[1] * e[2];
             AA += 2; e -= 4;
         }
+#endif
     }
     /* step 2: back into the buffer, the paper's w -> u */
     {
@@ -315,6 +423,20 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
             const float *e1 = buf2 + 2;
             float *d0 = buffer + n4;
             float *d1 = buffer + 1;
+#ifdef __wasm_simd128__
+            do {
+                v128_t v0 = wasm_v128_load(e0 - 2);
+                v128_t v1 = wasm_v128_load(e1 - 2);
+                v128_t df = wasm_f32x4_sub(v0, v1);
+                v128_t ds = wasm_i32x4_shuffle(df, df, 1, 0, 3, 2);
+                v128_t ae = wasm_f32x4_make(AA[4], AA[4], AA[0], AA[0]);
+                v128_t ao = wasm_f32x4_make(AA[5], -AA[5], AA[1], -AA[1]);
+                wasm_v128_store(d0, wasm_f32x4_add(v0, v1));
+                wasm_v128_store(d1 - 1, wasm_f32x4_add(wasm_f32x4_mul(df, ae), wasm_f32x4_mul(ds, ao)));
+                e1 += 4; e0 += 4;
+                AA -= 8; d1 += 4; d0 += 4;
+            } while (A <= AA);
+#else
             do {
                 float a = e0[-2], b = e1[-2];
                 float v41 = e0[-1] - e1[-1];
@@ -331,6 +453,7 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
                 d1[1] = v43 * AA[1] + (c - d) * AA[0];
                 AA -= 8; d1 += 4; d0 += 4;
             } while (A <= AA);
+#endif
         }
     }
     /* step 3: the butterflies -- two iter0 stages, four r loops at k1 16,
@@ -395,6 +518,27 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
             const float *Cp = C + 2;
             float *d = buf2 + 2;
             const float *dm;
+#ifdef __wasm_simd128__
+            const v128_t sgn_odd  = wasm_u32x4_const(0u, 0x80000000u, 0u, 0x80000000u);
+            const v128_t sgn_even = wasm_u32x4_const(0x80000000u, 0u, 0x80000000u, 0u);
+            do {
+                v128_t vd   = wasm_v128_load(d - 2);
+                v128_t vd0r = wasm_v128_load(d0);
+                v128_t vd0  = wasm_i32x4_shuffle(vd0r, vd0r, 2, 3, 0, 1);
+                v128_t vsum = wasm_f32x4_add(vd, vd0);
+                v128_t vdif = wasm_f32x4_sub(vd, vd0);
+                v128_t pev  = wasm_i32x4_shuffle(vsum, vdif, 0, 5, 2, 7);
+                v128_t qa   = wasm_i32x4_shuffle(vsum, vsum, 1, 1, 3, 3);
+                v128_t qb   = wasm_i32x4_shuffle(vdif, vdif, 0, 0, 2, 2);
+                v128_t vc   = wasm_v128_load(Cp - 2);
+                v128_t vcsw = wasm_v128_xor(wasm_i32x4_shuffle(vc, vc, 1, 0, 3, 2), sgn_odd);
+                v128_t b12  = wasm_f32x4_add(wasm_f32x4_mul(vc, qa), wasm_f32x4_mul(vcsw, qb));
+                wasm_v128_store(d - 2, wasm_f32x4_add(pev, b12));
+                v128_t d0p  = wasm_f32x4_add(wasm_v128_xor(pev, sgn_odd), wasm_v128_xor(b12, sgn_even));
+                wasm_v128_store(d0, wasm_i32x4_shuffle(d0p, d0p, 2, 3, 0, 1));
+                Cp += 4; d0 -= 4; dm = d + 2; d += 4;
+            } while (dm < d0);
+#else
             do {
                 float a02 = d[-1] + d0[3];
                 float a11 = d[-2] - d0[2];
@@ -422,6 +566,7 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
                 d0[1] = u - w;
                 d0 -= 4; dm = d + 2; d += 4;
             } while (dm < d0);
+#endif
         }
     }
     /* step 8: the B window, four outputs per scratch pair, into the buffer */
@@ -433,6 +578,25 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
             const float *Bp = B + n2 - 2;
             float *d3 = d0 + (n - n2) + 2;
             float *d2 = buffer + n2 + 2;
+#ifdef __wasm_simd128__
+            do {
+                v128_t elo = wasm_v128_load(e);
+                v128_t ehi = wasm_v128_load(e + 4);
+                v128_t blo = wasm_v128_load(Bp - 6);
+                v128_t bhi = wasm_v128_load(Bp - 2);
+                v128_t ee  = wasm_i32x4_shuffle(ehi, elo, 2, 0, 6, 4);
+                v128_t eo  = wasm_i32x4_shuffle(ehi, elo, 3, 1, 7, 5);
+                v128_t be  = wasm_i32x4_shuffle(bhi, blo, 2, 0, 6, 4);
+                v128_t bo  = wasm_i32x4_shuffle(bhi, blo, 3, 1, 7, 5);
+                v128_t p0  = wasm_f32x4_sub(wasm_f32x4_mul(bo, ee), wasm_f32x4_mul(be, eo));
+                v128_t p1  = wasm_f32x4_sub(wasm_f32x4_mul(wasm_f32x4_neg(ee), be), wasm_f32x4_mul(bo, eo));
+                wasm_v128_store(d1 - 2, p0);
+                wasm_v128_store(d0, wasm_f32x4_neg(wasm_i32x4_shuffle(p0, p0, 3, 2, 1, 0)));
+                wasm_v128_store(d2 - 2, p1);
+                wasm_v128_store(d3 - 2, wasm_i32x4_shuffle(p1, p1, 3, 2, 1, 0));
+                e -= 8; Bp -= 8; d1 += 4; d2 += 4; d0 -= 4; d3 -= 4;
+            } while (buf2 <= e);
+#else
             do {
                 float p0, p1, e0v;
                 const float *B5, *B6, *e1p;
@@ -451,6 +615,7 @@ void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint3
                 p1 = -e0v * B6[0] - B5[0] * e1p[0];
                 d1[1] = p0; d0[0] = -p0; d1 += 4; d2[1] = p1; d0 -= 4; d3[-2] = p1; d3 -= 4; d2 += 4;
             } while (buf2 <= e);
+#endif
         }
     }
     /* temp_offset is left as it was (the original restores what it took) */
@@ -604,7 +769,7 @@ uint32_t isaac_fastpath_mismatches(void) { return g_mismatches; }
  * "0 mismatches" comes with the number of calls it was measured over. The
  * host path itself is not counted -- for a dispatched wrapper it is the
  * dispatch census minus the lifted count -- to keep the hot path free of it. */
-#define FP_CENSUS_MAX 32
+#define FP_CENSUS_MAX 64
 static uint32_t g_fp_va[FP_CENSUS_MAX], g_fp_lifted[FP_CENSUS_MAX], g_fp_verified[FP_CENSUS_MAX];
 static unsigned g_fp_n;
 /* Round 64: what the archive inflater decodes -- calls, bytes in and out,
@@ -2623,6 +2788,232 @@ int isaac_fast_sp_dtor(uint32_t self) {
     return 1;
 }
 
+/* KAGE SmartPointer::operator= (0x0040c3b0): ECX = dst, [esp+4] = src, ret 4.
+ * Copy-constructs from src into tmp, swaps tmp with dst, then destroys tmp
+ * (releasing dst's previous handle). Declines whenever dst/src overlap a
+ * handle, a handle is non-standard, or the release would drop refcount to 1
+ * (where 0x00a12240 owner-check invokes 0x00a121b0) or 0 (destruction). */
+int isaac_fast_sp_assign(uint32_t dst, uint32_t src) {
+    if (!fast_guest_ok(dst, 8u) || !fast_guest_ok(src, 8u)) return 0;
+    const uint32_t old_h = isaac_r32(dst + 4u);
+    const uint32_t new_ptr = isaac_r32(src), new_h = isaac_r32(src + 4u);
+    if (old_h == new_h) {
+        if (old_h == 0u) {
+            isaac_w32(dst, 0u);
+            isaac_w32(dst + 4u, 0u);
+            return 1;
+        }
+        if (isaac_fast_pack_overlap(dst, 8u, old_h, 0x18u)) return 0;
+        if (!fast_guest_ok(old_h, 0x18u)) return 0;
+        const uint32_t vt = isaac_r32(old_h);
+        if (!fast_guest_ok(vt, 0x10u)
+            || isaac_r32(vt + 4u) != 0x0040c6b0u
+            || isaac_r32(vt + 8u) != 0x0040c690u
+            || isaac_r32(vt + 0xcu) != 0x0040c630u)
+            return 0;
+        if (!isaac_fast_mutex_std(old_h + 8u)) return 0;
+        const uint16_t cnt = isaac_r16(old_h + 4u);
+        if (cnt < 2u || cnt == 0xffffu) return 0;
+        const uint32_t cb = isaac_r32(0x00c7163cu);
+        if (cb != 0u && cb != 0x00a12240u) return 0;
+        isaac_fast_mutex_take(old_h + 8u);
+        isaac_fast_mutex_drop(old_h + 8u);
+        isaac_w32(dst, new_ptr);
+        isaac_w32(dst + 4u, new_h);
+        return 1;
+    }
+    uint16_t new_cnt = 0u, old_cnt = 0u;
+    if (new_h != 0u) {
+        if (isaac_fast_pack_overlap(dst, 8u, new_h, 0x18u)) return 0;
+        if (!fast_guest_ok(new_h, 0x18u)) return 0;
+        const uint32_t vt = isaac_r32(new_h);
+        if (!fast_guest_ok(vt, 0x10u) || isaac_r32(vt + 4u) != 0x0040c6b0u) return 0;
+        if (!isaac_fast_mutex_std(new_h + 8u)) return 0;
+        new_cnt = isaac_r16(new_h + 4u);
+        if (new_cnt == 0xffffu) return 0;
+        if (new_cnt != 0u && isaac_r32(vt + 8u) != 0x0040c690u) return 0;
+    }
+    uint32_t cb = 0u;
+    if (old_h != 0u) {
+        if (isaac_fast_pack_overlap(dst, 8u, old_h, 0x18u)) return 0;
+        if (!fast_guest_ok(old_h, 0x18u)) return 0;
+        const uint32_t vt = isaac_r32(old_h);
+        if (!fast_guest_ok(vt, 0x10u) || isaac_r32(vt + 0xcu) != 0x0040c630u) return 0;
+        if (!isaac_fast_mutex_std(old_h + 8u)) return 0;
+        old_cnt = isaac_r16(old_h + 4u);
+        if (old_cnt <= 2u) return 0;
+        cb = isaac_r32(0x00c7163cu);
+        if (cb != 0u && cb != 0x00a12240u) return 0;
+    }
+    uint32_t res_ptr = 0u, res_h = 0u;
+    if (new_h != 0u) {
+        isaac_fast_mutex_take(new_h + 8u);
+        isaac_fast_mutex_drop(new_h + 8u);
+        if (new_cnt != 0u) {
+            isaac_fast_mutex_take(new_h + 8u);
+            isaac_w16(new_h + 4u, (uint16_t)(isaac_r16(new_h + 4u) + 1u));
+            isaac_fast_mutex_drop(new_h + 8u);
+            res_ptr = new_ptr;
+            res_h = new_h;
+        }
+    }
+    isaac_w32(dst, res_ptr);
+    isaac_w32(dst + 4u, res_h);
+    if (old_h != 0u) {
+        isaac_fast_mutex_take(old_h + 8u);
+        isaac_w16(old_h + 4u, (uint16_t)(old_cnt - 1u));
+        isaac_fast_mutex_drop(old_h + 8u);
+        if (cb == 0x00a12240u) {
+            isaac_fast_mutex_take(old_h + 8u);
+            isaac_fast_mutex_drop(old_h + 8u);
+        }
+    }
+    return 1;
+}
+
+/* ---- Global texture multimap (0x00c37988) O(1) gen-checked cache ---------
+ * 0x00a66e30 accounts for 99% of std::map<u32>::find (0x00a12280) calls.
+ * Only 5 mutator functions touch 0x00c37988 (0x00a11f30, 0x00a120f0,
+ * 0x00a121b0, 0x00a12c00, 0x00a13060); each calls isaac_fast_texmap_invalidate
+ * before and after running. Entries also re-verify sentinel, size, key, and
+ * node->tex_ptr on hit so stale entries are impossible. */
+#define TEXMAP_CACHE_SIZE 256u
+typedef struct {
+    uint32_t tex_va, key, node_va, sentinel, map_size, gen;
+} texmap_cache_ent;
+static texmap_cache_ent g_texmap_cache[TEXMAP_CACHE_SIZE];
+static uint32_t g_texmap_gen = 1u;
+
+void isaac_fast_texmap_invalidate(void) {
+    if (++g_texmap_gen == 0u) {
+        memset(g_texmap_cache, 0, sizeof g_texmap_cache);
+        g_texmap_gen = 1u;
+    }
+}
+
+static uint32_t texmap_rbtree_find_key(uint32_t map_va, uint32_t key) {
+    const uint32_t sentinel = isaac_r32(map_va);
+    if (!fast_guest_ok(sentinel, 0x10u)) return 0u;
+    uint32_t cand = sentinel;
+    uint32_t cur = isaac_r32(sentinel + 4u);
+    if (cur == sentinel) return sentinel;
+    if (!fast_guest_ok(cur, 0x14u)) return 0u;
+    if (isaac_r8(cur + 0xdu) == 0u) {
+        for (unsigned step = 0u; step < 256u; ++step) {
+            if (isaac_r32(cur + 0x10u) < key) cur = isaac_r32(cur + 8u);
+            else { cand = cur; cur = isaac_r32(cur); }
+            if (cur == sentinel) break;
+            if (!fast_guest_ok(cur, 0x14u)) return 0u;
+            if (isaac_r8(cur + 0xdu) != 0u) break;
+            if (step == 255u) return 0u;
+        }
+    }
+    if (cand != sentinel && isaac_r8(cand + 0xdu) == 0u && key >= isaac_r32(cand + 0x10u))
+        return cand;
+    return sentinel;
+}
+
+static uint32_t texmap_rbtree_next(uint32_t node) {
+    uint32_t r = isaac_r32(node + 8u);
+    if (!fast_guest_ok(r, 0x10u)) return 0u;
+    if (isaac_r8(r + 0xdu) == 0u) {
+        uint32_t l = isaac_r32(r);
+        for (unsigned step = 0u; step < 256u; ++step) {
+            if (!fast_guest_ok(l, 0x10u)) return 0u;
+            if (isaac_r8(l + 0xdu) != 0u) return r;
+            r = l;
+            l = isaac_r32(l);
+        }
+        return 0u;
+    }
+    uint32_t p = isaac_r32(node + 4u);
+    for (unsigned step = 0u; step < 256u; ++step) {
+        if (!fast_guest_ok(p, 0x10u)) return 0u;
+        if (isaac_r8(p + 0xdu) != 0u || node != isaac_r32(p + 8u)) return p;
+        node = p;
+        p = isaac_r32(p + 4u);
+    }
+    return 0u;
+}
+
+/* QuadBatch::SetTexture/State (0x00a66e30): ECX = self, [esp+4] = tex_ptr, ret 4. */
+int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
+    if (!tex_ptr || !fast_guest_ok(self, 0x38u) || !fast_guest_ok(tex_ptr, 0x4cu))
+        return 0;
+    const uint32_t key = isaac_r32(tex_ptr + 0x48u);
+    const uint32_t sentinel = isaac_r32(0x00c37988u);
+    const uint32_t map_size = isaac_r32(0x00c3798cu);
+    const uint32_t slot = ((tex_ptr >> 4) ^ (tex_ptr >> 12)) & (TEXMAP_CACHE_SIZE - 1u);
+    texmap_cache_ent *ce = &g_texmap_cache[slot];
+    uint32_t node = 0u;
+    if (__builtin_expect(ce->gen == g_texmap_gen && ce->tex_va == tex_ptr && ce->key == key
+                         && ce->sentinel == sentinel && ce->map_size == map_size
+                         && ce->node_va != 0u && fast_guest_ok(ce->node_va, 0x1cu)
+                         && isaac_r8(ce->node_va + 0xdu) == 0u
+                         && isaac_r32(ce->node_va + 0x10u) == key
+                         && isaac_r32(ce->node_va + 0x14u) == tex_ptr, 1)) {
+        node = ce->node_va;
+    } else {
+        uint32_t cur = texmap_rbtree_find_key(0x00c37988u, key);
+        if (!cur || cur == sentinel) return 0;
+        for (unsigned step = 0u; step < 256u && cur != sentinel; ++step) {
+            if (!fast_guest_ok(cur, 0x1cu)) return 0;
+            const uint32_t ctex = isaac_r32(cur + 0x14u);
+            if (!ctex || !fast_guest_ok(ctex, 0x4cu)) return 0;
+            if (isaac_r32(ctex + 0x48u) != key) return 0;
+            if (ctex == tex_ptr) { node = cur; break; }
+            cur = texmap_rbtree_next(cur);
+            if (!cur) return 0;
+        }
+        if (!node) return 0;
+        ce->tex_va = tex_ptr; ce->key = key; ce->node_va = node;
+        ce->sentinel = sentinel; ce->map_size = map_size; ce->gen = g_texmap_gen;
+    }
+    /* Preflight shader + uniform-id vector capacity before mutating SmartPointer. */
+    const uint32_t shader = isaac_r32(0x00c379b8u);
+    if (!shader || !fast_guest_ok(shader, 0x4cu)) return 0;
+    const uint32_t dst_vec = self + 0x28u;
+    const uint32_t src_vec = shader + 0x40u;
+    uint32_t src_beg = 0u, dst_beg = 0u, src_bytes = 0u;
+    if (dst_vec != src_vec) {
+        src_beg = isaac_r32(src_vec);
+        const uint32_t src_end = isaac_r32(src_vec + 4u);
+        dst_beg = isaac_r32(dst_vec);
+        const uint32_t dst_cap = isaac_r32(dst_vec + 8u);
+        if (src_end < src_beg || dst_cap < dst_beg) return 0;
+        src_bytes = src_end - src_beg;
+        if (src_bytes > dst_cap - dst_beg) return 0; /* needs vector growth */
+        if (src_bytes != 0u) {
+            if (!fast_guest_ok(src_beg, src_bytes) || !fast_guest_ok(dst_beg, src_bytes))
+                return 0;
+            if (isaac_fast_pack_overlap(dst_beg, src_bytes, self, 0x38u)
+                || isaac_fast_pack_overlap(dst_beg, src_bytes, node + 0x14u, 8u))
+                return 0;
+        }
+    }
+    if (!isaac_fast_sp_assign(self + 8u, node + 0x14u)) return 0;
+    const uint32_t b0 = isaac_r32(0x00c79900u);
+    const uint32_t b1 = isaac_r32(0x00c79904u);
+    const uint32_t b2 = isaac_r32(0x00c79908u);
+    const uint32_t b3 = isaac_r32(0x00c7990cu);
+    const uint32_t b4 = isaac_r32(0x00c79910u);
+    isaac_w32(self + 0x10u, b0);
+    isaac_w32(self + 0x14u, b1);
+    isaac_w32(self + 0x18u, b2);
+    isaac_w32(self + 0x1cu, b3);
+    isaac_w32(self + 0x20u, b4);
+    isaac_w32(self + 0x24u, shader);
+    if (dst_vec != src_vec) {
+        if (src_bytes != 0u) memmove(isaac_g(dst_beg), isaac_g(src_beg), src_bytes);
+        isaac_w32(dst_vec + 4u, dst_beg + src_bytes);
+    }
+    uint8_t flags = isaac_r8(self + 4u);
+    if (b0 == 0u && b1 == 1u && b2 == 0u && b3 == 1u && b4 == 0u) flags |= 1u;
+    else flags &= (uint8_t)~1u;
+    *(uint8_t *)isaac_g(self + 4u) = flags;
+    return 1;
+}
+
 /* RoomDescriptor ctor init loop (0x006ef660..0x006ef69a): 448 x 32-byte entries. */
 int isaac_fast_roomdesc_init(uint32_t ptr, uint32_t count) {
     if (!count || count > 0x10000u || !fast_guest_ok(ptr, count * 0x20u)) return 0;
@@ -2784,7 +3175,21 @@ int isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_
     int16_t *dst = (int16_t *)isaac_g(buf_va);
     if (n == 2 && channels == 2) {
         const float *c0 = ch[0], *c1 = ch[1];
-        for (int32_t j = 0; j < len; ++j) {
+        int32_t j = 0;
+#ifdef __wasm_simd128__
+        const v128_t v384  = wasm_f32x4_splat(384.0f);
+        const v128_t vbias = wasm_u32x4_splat(0xbc400000u);
+        for (; j + 4 <= len; j += 4) {
+            v128_t f0 = wasm_f32x4_add(wasm_v128_load(c0 + j), v384);
+            v128_t f1 = wasm_f32x4_add(wasm_v128_load(c1 + j), v384);
+            v128_t s0 = wasm_i32x4_add(f0, vbias);
+            v128_t s1 = wasm_i32x4_add(f1, vbias);
+            v128_t lr = wasm_i16x8_narrow_i32x4(s0, s1);
+            wasm_v128_store(dst, wasm_i16x8_shuffle(lr, lr, 0, 4, 1, 5, 2, 6, 3, 7));
+            dst += 8;
+        }
+#endif
+        for (; j < len; ++j) {
             float v0 = c0[j] + 384.0f, v1 = c1[j] + 384.0f;
             int32_t b0, b1;
             memcpy(&b0, &v0, 4); memcpy(&b1, &v1, 4);
@@ -2810,4 +3215,1317 @@ int isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_
         for (int32_t c = n; c < channels; ++c) *dst++ = 0;
     }
     return 1;
+}
+
+/* ========================================================================== *
+ *  Release 31 Vorbis Pipeline Fastpaths:
+ *    - vorbis_finish_frame     (0x00aa4f20, SIMD128 overlap-add + copy)
+ *    - compute_floor1          (0x00aa40e0, Bresenham + SIMD128 flat tail)
+ *    - decode_residue          (0x00aa2850, ch=2 type=2 + slow Huffman)
+ *    - vorbis_decode_packet_rest (0x00aa44d0, full stereo packet decode)
+ * ========================================================================== */
+
+/* stb_vorbis vorbis_finish_frame (0x00aa4f20):
+ * ECX = f, EDX = len, [esp+4] = left, [esp+8] = right, plain ret -> EAX. */
+int isaac_fast_vorbis_finish_frame(uint32_t f_va, int32_t len, int32_t left, int32_t right,
+                                   int32_t *ret_out) {
+    if (!fast_guest_ok(f_va, 0x59cu) || len < 0 || left < 0 || right < 0 || len > 16384)
+        return 0;
+    const int32_t channels = (int32_t)isaac_r32(f_va + 4u);
+    const int32_t prev = (int32_t)isaac_r32(f_va + 0x3f0u);
+    if (channels < 0 || channels > 16 || prev < 0 || prev > 16384) return 0;
+    uint32_t win_va = 0u;
+    if (prev != 0) {
+        const int32_t prev2 = prev * 2;
+        if (prev2 == (int32_t)isaac_r32(f_va + 0x80u)) win_va = isaac_r32(f_va + 0x454u);
+        else if (prev2 == (int32_t)isaac_r32(f_va + 0x84u)) win_va = isaac_r32(f_va + 0x458u);
+        else return 0; /* assertion path -> lifted */
+        if (!win_va || !fast_guest_ok(win_va, (uint32_t)prev * 4u)) return 0;
+    }
+    const int32_t copy_n = len > right ? (len - right) : 0;
+    const int32_t max_cb = (left + prev > len) ? (left + prev) : len;
+    float *cb[16], *pw[16];
+    for (int32_t c = 0; c < channels; ++c) {
+        const uint32_t cb_va = isaac_r32(f_va + 0x330u + (uint32_t)c * 4u);
+        const uint32_t pw_va = isaac_r32(f_va + 0x3b0u + (uint32_t)c * 4u);
+        if ((prev > 0 || copy_n > 0) && (!cb_va || !pw_va)) return 0;
+        if (max_cb > 0 && cb_va && !fast_guest_ok(cb_va, (uint32_t)max_cb * 4u)) return 0;
+        const int32_t need_pw = prev > copy_n ? prev : copy_n;
+        if (need_pw > 0 && pw_va && !fast_guest_ok(pw_va, (uint32_t)need_pw * 4u)) return 0;
+        if (prev > 0 && isaac_fast_pack_overlap(cb_va + (uint32_t)left * 4u, (uint32_t)prev * 4u,
+                                                win_va, (uint32_t)prev * 4u)) return 0;
+        if (prev > 0 && isaac_fast_pack_overlap(cb_va + (uint32_t)left * 4u, (uint32_t)prev * 4u,
+                                                pw_va, (uint32_t)prev * 4u)) return 0;
+        cb[c] = (float *)isaac_g(cb_va);
+        pw[c] = (float *)isaac_g(pw_va);
+    }
+    if (prev > 0) {
+        const float *w = (const float *)isaac_g(win_va);
+        for (int32_t c = 0; c < channels; ++c) {
+            float *out = cb[c] + left;
+            const float *p = pw[c];
+            int32_t i = 0;
+#ifdef __wasm_simd128__
+            for (; i + 4 <= prev; i += 4) {
+                v128_t vp  = wasm_v128_load(p + i);
+                v128_t wr  = wasm_v128_load(w + prev - i - 4);
+                v128_t wrev = wasm_i32x4_shuffle(wr, wr, 3, 2, 1, 0);
+                v128_t vo  = wasm_v128_load(out + i);
+                v128_t wf  = wasm_v128_load(w + i);
+                wasm_v128_store(out + i, wasm_f32x4_add(wasm_f32x4_mul(vp, wrev), wasm_f32x4_mul(vo, wf)));
+            }
+#endif
+            for (; i < prev; ++i)
+                out[i] = p[i] * w[prev - 1 - i] + out[i] * w[i];
+        }
+    }
+    isaac_w32(f_va + 0x3f0u, (uint32_t)(len - right));
+    if (copy_n > 0) {
+        for (int32_t c = 0; c < channels; ++c)
+            memmove(pw[c], cb[c] + right, (size_t)copy_n * 4u);
+    }
+    if (prev == 0) {
+        *ret_out = 0;
+    } else {
+        int32_t m = len >= right ? right : len;
+        int32_t out_n = m - left;
+        isaac_w32(f_va + 0x598u, isaac_r32(f_va + 0x598u) + (uint32_t)out_n);
+        *ret_out = out_n;
+    }
+    return 1;
+}
+
+/* stb_vorbis compute_floor1 (0x00aa40e0):
+ * ECX = f, EDX = map, [esp+4..16] = (ch, n, output, finalY), plain ret -> EAX. */
+int isaac_fast_vorbis_compute_floor1(uint32_t f_va, uint32_t map_va, int32_t ch, int32_t n,
+                                     uint32_t output_va, uint32_t finalY_va, int32_t *ret_out) {
+    const int32_t n2 = n >> 1;
+    if (ch < 0 || ch > 255 || n2 <= 0 || n2 > 8192) return 0;
+    if (!fast_guest_ok(f_va, 0x118u) || !fast_guest_ok(map_va, 0x28u)
+        || !output_va || !finalY_va || !fast_guest_ok(output_va, (uint32_t)n2 * 4u))
+        return 0;
+    const uint32_t chan_va = isaac_r32(map_va + 4u);
+    if (!chan_va || !fast_guest_ok(chan_va + (uint32_t)ch * 3u, 3u)) return 0;
+    const uint32_t submap = isaac_r8(chan_va + (uint32_t)ch * 3u + 2u);
+    if (submap >= 16u) return 0;
+    const uint32_t fl_idx = isaac_r8(map_va + 9u + submap);
+    if (fl_idx >= 64u) return 0;
+    if (isaac_r16(f_va + 0x94u + fl_idx * 2u) == 0u) {
+        isaac_w32(f_va + 0x74u, 0x15u);
+        *ret_out = 0;
+        return 1;
+    }
+    const uint32_t fl_base = isaac_r32(f_va + 0x114u);
+    if (!fl_base) return 0;
+    const uint32_t g_va = fl_base + fl_idx * 0x63cu;
+    if (!fast_guest_ok(g_va, 0x63cu)) return 0;
+    const int32_t values = (int32_t)isaac_r32(g_va + 0x638u);
+    const int32_t mult = (int32_t)isaac_r8(g_va + 0x634u);
+    if (values < 1 || values > 250 || !fast_guest_ok(finalY_va, (uint32_t)values * 2u)) return 0;
+    const uint8_t *order = (const uint8_t *)isaac_g(g_va + 0x346u);
+    const uint16_t *Xlist = (const uint16_t *)isaac_g(g_va + 0x152u);
+    const int16_t *finalY = (const int16_t *)isaac_g(finalY_va);
+    const float *inv_db = (const float *)isaac_g(0x00b4e8a0u);
+    /* Preflight: validate strictly increasing Xlist and [0, 255] inv_db indices
+     * so the inner Bresenham loop runs with zero bounds checks. */
+    int32_t ly0 = (int32_t)finalY[0] * mult;
+    if ((uint32_t)ly0 >= 256u) return 0;
+    int32_t prev_x = 0;
+    for (int32_t k = 1; k < values; ++k) {
+        const uint8_t p = order[k];
+        if ((int32_t)p >= values) return 0;
+        const int16_t yr = finalY[p];
+        if (yr < 0) continue;
+        const int32_t hy = (int32_t)yr * mult;
+        const int32_t hx = (int32_t)Xlist[p];
+        if ((uint32_t)hy >= 256u || hx <= prev_x || prev_x >= n2) return 0;
+        prev_x = hx;
+    }
+
+    float *output = (float *)isaac_g(output_va);
+    int32_t lx = 0, ly = ly0;
+    for (int32_t k = 1; k < values; ++k) {
+        const uint8_t p = order[k];
+        const int16_t yr = finalY[p];
+        if (yr < 0) continue;
+        const int32_t hy = (int32_t)yr * mult;
+        const int32_t hx = (int32_t)Xlist[p];
+        const int32_t dy = hy - ly;
+        const int32_t dx = hx - lx;
+        const int32_t base = dy / dx;
+        const int32_t sy = (dy < 0 ? -1 : 1) + base;
+        const int32_t ady = (dy < 0 ? -dy : dy) - (base < 0 ? -base : base) * dx;
+        const int32_t end = hx <= n2 ? hx : n2;
+        int32_t err = 0, y = ly, x = lx;
+        output[x] = inv_db[y] * output[x];
+        ++x;
+        while (x < end) {
+            err += ady;
+            if (err >= dx) { err -= dx; y += sy; }
+            else { y += base; }
+            output[x] = inv_db[y] * output[x];
+            ++x;
+        }
+        lx = hx;
+        ly = hy;
+    }
+    if (lx < n2) {
+        const float v = inv_db[ly];
+        int32_t x = lx;
+#ifdef __wasm_simd128__
+        const v128_t vv = wasm_f32x4_splat(v);
+        for (; x + 4 <= n2; x += 4)
+            wasm_v128_store(output + x, wasm_f32x4_mul(wasm_v128_load(output + x), vv));
+#endif
+        for (; x < n2; ++x) output[x] = v * output[x];
+    }
+    *ret_out = 1;
+    return 1;
+}
+
+/* ---- Unified Vorbis bitreader + slow Huffman + decode_residue + packet_rest ---- */
+
+typedef struct {
+    uint32_t f_va;
+    uint32_t stream;
+    uint32_t file_va;
+    uint32_t file_pos;
+    const uint8_t *sp;
+    uint32_t stream_rem;
+    uint32_t stream_avail0;
+    uint8_t  bytes_in_seg;
+    uint8_t  last_seg;
+    int32_t  next_seg;
+    int32_t  seg_count;
+    int32_t  last_seg_which;
+    uint32_t acc;
+    int32_t  valid_bits;
+    uint32_t total_bytes;
+    uint32_t eof_flag;
+    isaac_cpu *cpu;
+    isaac_vorbis_get8_fn refill_fn;
+    int      hit_slow_io;
+} vorbis_br;
+
+static inline uint32_t vorbis_bitrev32(uint32_t n) {
+    n = ((n & 0xaaaaaaaaU) >> 1) | ((n & 0x55555555U) << 1);
+    n = ((n & 0xccccccccU) >> 2) | ((n & 0x33333333U) << 2);
+    n = ((n & 0xf0f0f0f0U) >> 4) | ((n & 0x0f0f0f0fU) << 4);
+    n = ((n & 0xff00ff00U) >> 8) | ((n & 0x00ff00ffU) << 8);
+    return (n >> 16) | (n << 16);
+}
+
+static int vorbis_br_load(vorbis_br *br, uint32_t f_va, isaac_cpu *cpu,
+                          isaac_vorbis_get8_fn refill_fn) {
+    if (!fast_guest_ok(f_va, 0x59cu)) return 0;
+    br->f_va = f_va;
+    br->cpu = cpu;
+    br->refill_fn = refill_fn;
+    br->hit_slow_io = 0;
+    br->stream = isaac_r32(f_va + 0x20u);
+    br->file_va = 0u;
+    br->file_pos = 0u;
+    if (br->stream != 0u) {
+        const uint32_t stream_end = isaac_r32(f_va + 0x28u);
+        if (br->stream > stream_end || !fast_guest_ok(br->stream, stream_end - br->stream))
+            return 0;
+        br->sp = (const uint8_t *)isaac_g(br->stream);
+        br->stream_rem = br->stream_avail0 = stream_end - br->stream;
+    } else {
+        const uint32_t fv = isaac_r32(f_va + 0x14u);
+        if (!fv || !fast_guest_ok(fv, 0xc29u)) return 0;
+        const uint32_t vt = isaac_r32(fv);
+        if (!vt || !fast_guest_ok(vt, 0x18u) || isaac_r32(vt + 0x14u) != 0x00a69510u)
+            return 0;
+        const uint32_t pos = isaac_r32(fv + 0xc1cu);
+        const uint32_t fill = isaac_r32(fv + 0xc20u);
+        if (fill > 0x400u || pos > fill) return 0;
+        br->file_va = fv;
+        br->file_pos = pos;
+        br->sp = (const uint8_t *)isaac_g(fv + 0x81cu + pos);
+        br->stream_rem = br->stream_avail0 = fill - pos;
+    }
+    br->bytes_in_seg   = isaac_r8(f_va + 0x570u);
+    br->last_seg       = isaac_r32(f_va + 0x578u) != 0u ? 1u : 0u;
+    br->next_seg       = (int32_t)isaac_r32(f_va + 0x574u);
+    br->seg_count      = (int32_t)isaac_r32(f_va + 0x46cu);
+    br->last_seg_which = (int32_t)isaac_r32(f_va + 0x57cu);
+    br->acc            = isaac_r32(f_va + 0x580u);
+    br->valid_bits     = (int32_t)isaac_r32(f_va + 0x584u);
+    br->total_bytes    = isaac_r32(f_va + 0x588u);
+    br->eof_flag       = isaac_r32(f_va + 0x70u);
+    if (br->seg_count < 0 || br->seg_count > 255) return 0;
+    if (br->next_seg < -1 || br->next_seg >= br->seg_count) return 0;
+    return 1;
+}
+
+static void vorbis_br_store(const vorbis_br *br) {
+    const uint32_t consumed = br->stream_avail0 - br->stream_rem;
+    if (br->stream != 0u) {
+        isaac_w32(br->f_va + 0x20u, br->stream + consumed);
+    } else if (br->file_va != 0u && consumed != 0u) {
+        isaac_w32(br->file_va + 0xc1cu, br->file_pos + consumed);
+        isaac_w32(br->file_va + 0x18u, isaac_r32(br->file_va + 0x18u) + consumed);
+    }
+    *(uint8_t *)isaac_g(br->f_va + 0x570u) = br->bytes_in_seg;
+    isaac_w32(br->f_va + 0x574u, (uint32_t)br->next_seg);
+    isaac_w32(br->f_va + 0x578u, (uint32_t)br->last_seg);
+    isaac_w32(br->f_va + 0x57cu, (uint32_t)br->last_seg_which);
+    isaac_w32(br->f_va + 0x580u, br->acc);
+    isaac_w32(br->f_va + 0x584u, (uint32_t)br->valid_bits);
+    isaac_w32(br->f_va + 0x588u, br->total_bytes);
+    isaac_w32(br->f_va + 0x70u, br->eof_flag);
+}
+
+static int vorbis_br_get8_slow(vorbis_br *br) {
+    if (br->bytes_in_seg == 0u) {
+        if (br->last_seg) return -1;
+        if (br->next_seg >= 0) {
+            const int32_t ns = br->next_seg;
+            const uint8_t slen = isaac_r8(br->f_va + 0x470u + (uint32_t)ns);
+            const int32_t nxt = ns + 1;
+            if (slen < 255u) {
+                br->last_seg = 1u;
+                br->last_seg_which = ns;
+            }
+            br->next_seg = (nxt >= br->seg_count) ? -1 : nxt;
+            br->bytes_in_seg = slen;
+            if (slen == 0u) return -1;
+        } else {
+            /* New Ogg page required (start_page). */
+            if (!br->refill_fn || !br->cpu) { br->hit_slow_io = 1; return -1; }
+            vorbis_br_store(br);
+            int r = br->refill_fn(br->cpu, br->f_va);
+            if (!vorbis_br_load(br, br->f_va, br->cpu, br->refill_fn)) {
+                br->hit_slow_io = 1;
+                return -1;
+            }
+            return r;
+        }
+    }
+    if (br->stream_rem > 0u) {
+        uint8_t b = *br->sp++;
+        --br->stream_rem;
+        --br->bytes_in_seg;
+        ++br->total_bytes;
+        return (int)b;
+    }
+    if (br->stream != 0u) {
+        br->eof_flag = 1u;
+        --br->bytes_in_seg;
+        ++br->total_bytes;
+        return 0;
+    }
+    /* ArchivedFile 1024-byte window exhausted -> refill through sub_00aa1b10. */
+    if (!br->refill_fn || !br->cpu) { br->hit_slow_io = 1; return -1; }
+    vorbis_br_store(br);
+    int r = br->refill_fn(br->cpu, br->f_va);
+    if (!vorbis_br_load(br, br->f_va, br->cpu, br->refill_fn)) {
+        br->hit_slow_io = 1;
+        return -1;
+    }
+    return r;
+}
+
+static inline int vorbis_br_get8(vorbis_br *br) {
+    if (__builtin_expect(br->bytes_in_seg > 0u && br->stream_rem > 0u, 1)) {
+        uint8_t b = *br->sp++;
+        --br->stream_rem;
+        --br->bytes_in_seg;
+        ++br->total_bytes;
+        return (int)b;
+    }
+    return vorbis_br_get8_slow(br);
+}
+
+static inline void vorbis_br_prep(vorbis_br *br, int min_bits) {
+    if (__builtin_expect(br->valid_bits >= min_bits, 1)) return;
+    if (__builtin_expect(br->bytes_in_seg >= 4u && br->stream_rem >= 4u, 1)) {
+        if (br->valid_bits == 0) {
+            uint32_t w;
+            memcpy(&w, br->sp, 4u);
+            br->acc = w;
+            br->sp += 4;
+            br->stream_rem -= 4u;
+            br->bytes_in_seg -= 4u;
+            br->total_bytes += 4u;
+            br->valid_bits = 32;
+            return;
+        }
+        while (br->valid_bits <= 24) {
+            br->acc += (uint32_t)(*br->sp++) << (unsigned)br->valid_bits;
+            --br->stream_rem;
+            --br->bytes_in_seg;
+            ++br->total_bytes;
+            br->valid_bits += 8;
+        }
+        return;
+    }
+    if (br->valid_bits == 0) br->acc = 0u;
+    while (br->valid_bits <= 24) {
+        if (br->last_seg && br->bytes_in_seg == 0u) break;
+        int b = vorbis_br_get8(br);
+        if (b < 0) break;
+        br->acc += (uint32_t)b << (unsigned)br->valid_bits;
+        br->valid_bits += 8;
+    }
+}
+
+static uint32_t vorbis_br_get_bits(vorbis_br *br, int n) {
+    if (br->valid_bits < 0) return 0u;
+    if (br->valid_bits < n) {
+        if (n > 24) {
+            uint32_t lo = vorbis_br_get_bits(br, 24);
+            uint32_t hi = vorbis_br_get_bits(br, n - 24);
+            return lo + (hi << 24);
+        }
+        if (br->valid_bits == 0) br->acc = 0u;
+        while (br->valid_bits < n) {
+            int b = vorbis_br_get8(br);
+            if (b < 0) {
+                br->valid_bits = -1;
+                return 0u;
+            }
+            br->acc += (uint32_t)b << (unsigned)br->valid_bits;
+            br->valid_bits += 8;
+        }
+    }
+    if (br->valid_bits < 0) return 0u;
+    uint32_t k = br->acc & ((1u << (unsigned)n) - 1u);
+    br->acc >>= (unsigned)n;
+    br->valid_bits -= n;
+    return k;
+}
+
+static void vorbis_br_flush_packet(vorbis_br *br) {
+    while (br->bytes_in_seg != 0u || !br->last_seg) {
+        if (br->bytes_in_seg > 0u && br->stream_rem >= br->bytes_in_seg) {
+            uint32_t n = br->bytes_in_seg;
+            br->sp += n;
+            br->stream_rem -= n;
+            br->total_bytes += n;
+            br->bytes_in_seg = 0u;
+            continue;
+        }
+        if (vorbis_br_get8_slow(br) < 0) break;
+    }
+}
+
+/* Exact match to codebook_decode_scalar_raw (0x00aa1dc0).
+ * Returns decoded index (>= 0), or -1 on EOF/error (sets valid_bits = 0),
+ * or -2 if slow I/O was hit while cpu == NULL. */
+static int32_t vorbis_decode_scalar_slow(vorbis_br *br, uint32_t c_va) {
+    vorbis_br_prep(br, 25);
+    if (br->hit_slow_io) return -2;
+    const uint32_t entries = isaac_r32(c_va + 4u);
+    const uint32_t cwlen_va = isaac_r32(c_va + 8u);
+    const uint8_t sparse = isaac_r8(c_va + 0x17u);
+    const uint32_t cw_va = isaac_r32(c_va + 0x20u);
+    const uint32_t scw_va = isaac_r32(c_va + 0x824u);
+    const uint32_t sval_va = isaac_r32(c_va + 0x828u);
+    const int32_t sentries = (int32_t)isaac_r32(c_va + 0x82cu);
+    if (!cwlen_va || (!scw_va && !cw_va)) return -2;
+    const int use_sorted = (entries > 8u) ? (scw_va != 0u) : (cw_va == 0u);
+    if (use_sorted) {
+        if (!scw_va || sentries <= 0 || !fast_guest_ok(scw_va, (uint32_t)sentries * 4u))
+            return -2;
+        if (!sparse && (!sval_va || !fast_guest_ok(sval_va, (uint32_t)sentries * 4u)))
+            return -2;
+        const uint32_t rev = vorbis_bitrev32(br->acc);
+        const uint32_t *scw = (const uint32_t *)isaac_g(scw_va);
+        uint32_t lo = 0u;
+        int32_t hi = sentries;
+        while (hi > 1) {
+            uint32_t m = (uint32_t)hi >> 1;
+            uint32_t mid = lo + m;
+            if (scw[mid] <= rev) { lo = mid; hi -= (int32_t)m; }
+            else { hi = (int32_t)m; }
+        }
+        const uint32_t table_n = sparse ? (uint32_t)sentries : entries;
+        uint32_t idx = sparse ? lo : isaac_r32(sval_va + lo * 4u);
+        if (idx >= table_n || !fast_guest_ok(cwlen_va + idx, 1u)) return -2;
+        const int32_t clen = (int32_t)isaac_r8(cwlen_va + idx);
+        if (br->valid_bits < clen) {
+            br->valid_bits = 0;
+            return -1;
+        }
+        br->acc >>= (unsigned)clen;
+        br->valid_bits -= clen;
+        return (int32_t)idx;
+    }
+    if (sparse || !cw_va || entries > 65536u
+        || !fast_guest_ok(cw_va, entries * 4u) || !fast_guest_ok(cwlen_va, entries))
+        return -2;
+    const uint8_t *cwlen = (const uint8_t *)isaac_g(cwlen_va);
+    const uint32_t *cw = (const uint32_t *)isaac_g(cw_va);
+    for (uint32_t i = 0u; i < entries; ++i) {
+        const uint8_t cl = cwlen[i];
+        if (cl == 0xffu) continue;
+        if ((br->acc & ((1u << cl) - 1u)) == cw[i]) {
+            if (br->valid_bits < (int32_t)cl) {
+                br->valid_bits = 0;
+                return -1;
+            }
+            br->acc >>= cl;
+            br->valid_bits -= (int32_t)cl;
+            return (int32_t)i;
+        }
+    }
+    isaac_w32(br->f_va + 0x74u, 0x15u);
+    br->valid_bits = 0;
+    return -1;
+}
+
+static inline int32_t vorbis_decode_raw(vorbis_br *br, uint32_t c_va) {
+    vorbis_br_prep(br, 10);
+    if (__builtin_expect(br->hit_slow_io, 0)) return -2;
+    const int16_t *fast_huff = (const int16_t *)isaac_g(c_va + 0x24u);
+    const int32_t z = fast_huff[br->acc & 0x3ffu];
+    if (__builtin_expect(z >= 0, 1)) {
+        const uint8_t *cwlen = (const uint8_t *)isaac_g(isaac_r32(c_va + 8u));
+        const int32_t clen = (int32_t)cwlen[z];
+        br->acc >>= (unsigned)clen;
+        br->valid_bits -= clen;
+        if (__builtin_expect(br->valid_bits < 0, 0)) {
+            br->valid_bits = 0;
+            return -1;
+        }
+        return z;
+    }
+    return vorbis_decode_scalar_slow(br, c_va);
+}
+
+static inline int32_t vorbis_decode_scalar(vorbis_br *br, uint32_t c_va) {
+    int32_t z = vorbis_decode_raw(br, c_va);
+    if (z < 0) return z;
+    if (isaac_r8(c_va + 0x17u))
+        z = (int32_t)isaac_r32(isaac_r32(c_va + 0x828u) + (uint32_t)z * 4u);
+    return z;
+}
+
+/* Fast inner codebook_decode_deinterleave_repeat (ch=2) for decode_residue.
+ * Assumes out0/out1 were freshly zeroed (+0.0f), buffers & codebook tables
+ * were validated, and total_decode > 0. Returns 1 on complete, 0 on clean
+ * EOF/error (sets f->error=0x15 if not end-of-packet), -1 on bail/slow_io. */
+static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
+                                    float *out0, float *out1,
+                                    int32_t *c_inter_p, int32_t *p_inter_p,
+                                    int32_t len, int32_t total_decode) {
+    if (isaac_r8(c_va + 0x15u) == 0u) {
+        isaac_w32(br->f_va + 0x74u, 0x15u);
+        return 0;
+    }
+    const int32_t dims = (int32_t)isaac_r32(c_va);
+    const uint32_t entries = isaac_r32(c_va + 4u);
+    const uint32_t table_n = isaac_r8(c_va + 0x17u) ? isaac_r32(c_va + 0x82cu) : entries;
+    const uint8_t seq_p = isaac_r8(c_va + 0x16u);
+    const int16_t *fast_huff = (const int16_t *)isaac_g(c_va + 0x24u);
+    const uint8_t *cwlen = (const uint8_t *)isaac_g(isaac_r32(c_va + 8u));
+    const float *mult = (const float *)isaac_g(isaac_r32(c_va + 0x1cu));
+    int32_t c_inter = *c_inter_p;
+    int32_t p_inter = *p_inter_p;
+
+    while (total_decode > 0) {
+        if (p_inter * 2 + c_inter + dims > len * 2) return -1;
+        vorbis_br_prep(br, 10);
+        if (__builtin_expect(br->hit_slow_io, 0)) return -1;
+        int32_t z = fast_huff[br->acc & 0x3ffu];
+        if (__builtin_expect(z >= 0, 1)) {
+            const int32_t clen = (int32_t)cwlen[z];
+            br->acc >>= (unsigned)clen;
+            br->valid_bits -= clen;
+            if (__builtin_expect(br->valid_bits < 0, 0)) {
+                br->valid_bits = 0;
+                if (br->bytes_in_seg != 0u || !br->last_seg)
+                    isaac_w32(br->f_va + 0x74u, 0x15u);
+                *c_inter_p = c_inter; *p_inter_p = p_inter;
+                return 0;
+            }
+        } else {
+            z = vorbis_decode_scalar_slow(br, c_va);
+            if (z == -2) return -1;
+            if (z < 0) {
+                if (br->bytes_in_seg != 0u || !br->last_seg)
+                    isaac_w32(br->f_va + 0x74u, 0x15u);
+                *c_inter_p = c_inter; *p_inter_p = p_inter;
+                return 0;
+            }
+        }
+        if ((uint32_t)z >= table_n) return -1;
+        const float *v = mult + (uint32_t)z * (uint32_t)dims;
+        if (!seq_p) {
+            if (c_inter == 0) {
+                if (dims == 2) {
+                    out0[p_inter] += v[0];
+                    out1[p_inter] += v[1];
+                    ++p_inter;
+                } else if (dims == 4) {
+                    out0[p_inter]     += v[0];
+                    out1[p_inter]     += v[1];
+                    out0[p_inter + 1] += v[2];
+                    out1[p_inter + 1] += v[3];
+                    p_inter += 2;
+                } else if (dims == 8) {
+#ifdef __wasm_simd128__
+                    v128_t va = wasm_v128_load(v);
+                    v128_t vb = wasm_v128_load(v + 4);
+                    v128_t ve = wasm_i32x4_shuffle(va, vb, 0, 2, 4, 6);
+                    v128_t vo = wasm_i32x4_shuffle(va, vb, 1, 3, 5, 7);
+                    wasm_v128_store(out0 + p_inter, wasm_f32x4_add(wasm_v128_load(out0 + p_inter), ve));
+                    wasm_v128_store(out1 + p_inter, wasm_f32x4_add(wasm_v128_load(out1 + p_inter), vo));
+                    p_inter += 4;
+#else
+                    for (int32_t i = 0; i < 8; i += 2, ++p_inter) {
+                        out0[p_inter] += v[i];
+                        out1[p_inter] += v[i + 1];
+                    }
+#endif
+                } else {
+                    int32_t i = 0;
+                    for (; i + 1 < dims; i += 2, ++p_inter) {
+                        out0[p_inter] += v[i];
+                        out1[p_inter] += v[i + 1];
+                    }
+                    if (i < dims) {
+                        out0[p_inter] += v[i];
+                        c_inter = 1;
+                    }
+                }
+            } else {
+                out1[p_inter] += v[0];
+                c_inter = 0;
+                ++p_inter;
+                int32_t i = 1;
+                for (; i + 1 < dims; i += 2, ++p_inter) {
+                    out0[p_inter] += v[i];
+                    out1[p_inter] += v[i + 1];
+                }
+                if (i < dims) {
+                    out0[p_inter] += v[i];
+                    c_inter = 1;
+                }
+            }
+        } else {
+            float last = 0.0f;
+            for (int32_t i = 0; i < dims; ++i) {
+                last += v[i];
+                if (c_inter == 0) {
+                    out0[p_inter] += last;
+                    c_inter = 1;
+                } else {
+                    out1[p_inter] += last;
+                    c_inter = 0;
+                    ++p_inter;
+                }
+            }
+        }
+        total_decode -= dims;
+    }
+    *c_inter_p = c_inter;
+    *p_inter_p = p_inter;
+    return 1;
+}
+
+static int vorbis_check_codebook(uint32_t c_va, int need_mult) {
+    if (!fast_guest_ok(c_va, 0x830u)) return 0;
+    const int32_t dims = (int32_t)isaac_r32(c_va);
+    const uint32_t entries = isaac_r32(c_va + 4u);
+    const uint32_t cwlen_va = isaac_r32(c_va + 8u);
+    const uint8_t sparse = isaac_r8(c_va + 0x17u);
+    const uint32_t cw_va = isaac_r32(c_va + 0x20u);
+    const uint32_t scw_va = isaac_r32(c_va + 0x824u);
+    const uint32_t sval_va = isaac_r32(c_va + 0x828u);
+    const int32_t sent = (int32_t)isaac_r32(c_va + 0x82cu);
+    if (sparse && (sent <= 0 || sent > 65536 || !sval_va || !fast_guest_ok(sval_va, (uint32_t)sent * 4u)))
+        return 0;
+    const uint32_t table_n = sparse ? (uint32_t)sent : entries;
+    if (table_n == 0u || table_n > 65536u || !cwlen_va || !fast_guest_ok(cwlen_va, table_n))
+        return 0;
+    if (scw_va) {
+        if (sent <= 0 || !fast_guest_ok(scw_va, (uint32_t)sent * 4u)) return 0;
+        if (!sparse && (!sval_va || !fast_guest_ok(sval_va, (uint32_t)sent * 4u))) return 0;
+    }
+    if (cw_va && !fast_guest_ok(cw_va, entries * 4u))
+        return 0;
+    if (need_mult) {
+        if (dims <= 0 || dims > 1024) return 0;
+        const uint32_t mult_va = isaac_r32(c_va + 0x1cu);
+        const uint64_t mb = (uint64_t)table_n * (uint64_t)(uint32_t)dims * 4ull;
+        if (!mult_va || mb > 0x10000000ull || !fast_guest_ok(mult_va, (uint32_t)mb)) return 0;
+    }
+    return 1;
+}
+
+/* Preflight residue config + all referenced codebooks + classdata + bounds
+ * without mutating guest state or reading bits. */
+static int vorbis_residue_preflight(uint32_t f_va, int32_t n2, uint32_t rn) {
+    if (n2 <= 0 || n2 > 8192 || rn >= 64u) return 0;
+    if (isaac_r16(f_va + 0x11cu + rn * 2u) != 2u) return 0;
+    const uint32_t rcfg_base = isaac_r32(f_va + 0x19cu);
+    const uint32_t cb_base = isaac_r32(f_va + 0x8cu);
+    if (!rcfg_base || !cb_base) return 0;
+    const uint32_t r_va = rcfg_base + rn * 24u;
+    if (!fast_guest_ok(r_va, 24u)) return 0;
+    const uint32_t r_begin = isaac_r32(r_va);
+    const uint32_t r_end = isaac_r32(r_va + 4u);
+    const uint32_t part_size = isaac_r32(r_va + 8u);
+    const uint32_t nclass = isaac_r8(r_va + 0xcu);
+    const uint32_t classbook_idx = isaac_r8(r_va + 0xdu);
+    const uint32_t classdata_va = isaac_r32(r_va + 0x10u);
+    const uint32_t rbooks_va = isaac_r32(r_va + 0x14u);
+    if (part_size == 0u || r_end < r_begin || nclass == 0u || !classdata_va || !rbooks_va)
+        return 0;
+    const uint32_t part_read = (r_end - r_begin) / part_size;
+    if (part_read > 4096u) return 0;
+    const uint32_t ab = isaac_r32(f_va + 0x60u);
+    if (ab != 0u) {
+        const int32_t so = (int32_t)isaac_r32(f_va + 0x68u);
+        const int32_t to = (int32_t)isaac_r32(f_va + 0x6cu);
+        const int32_t f_ch = (int32_t)isaac_r32(f_va + 4u);
+        const int64_t need = ((int64_t)part_read * 4ll + 4ll) * (int64_t)f_ch;
+        if ((int64_t)to - need < (int64_t)so) return 0;
+    }
+    const uint32_t classbook_va = cb_base + classbook_idx * 0x830u;
+    if (!vorbis_check_codebook(classbook_va, 0)) return 0;
+    const int32_t classwords = (int32_t)isaac_r32(classbook_va);
+    const uint32_t cb_entries = isaac_r32(classbook_va + 4u);
+    if (classwords <= 0 || classwords > 64 || cb_entries == 0u || cb_entries > 65536u) return 0;
+    if (!fast_guest_ok(classdata_va, cb_entries * 4u)
+        || !fast_guest_ok(rbooks_va, nclass * 16u))
+        return 0;
+    const uint32_t *classdata = (const uint32_t *)isaac_g(classdata_va);
+    for (uint32_t e = 0u; e < cb_entries; ++e) {
+        const uint32_t cd_va = classdata[e];
+        if (!cd_va || !fast_guest_ok(cd_va, (uint32_t)classwords)) return 0;
+        const uint8_t *cl = (const uint8_t *)isaac_g(cd_va);
+        for (int32_t i = 0; i < classwords; ++i)
+            if (cl[i] >= nclass) return 0;
+    }
+    const int16_t *rbooks = (const int16_t *)isaac_g(rbooks_va);
+    uint32_t max_over = 0u;
+    for (uint32_t c = 0u; c < nclass * 8u; ++c) {
+        if (rbooks[c] >= 0) {
+            const uint32_t bva = cb_base + (uint32_t)rbooks[c] * 0x830u;
+            if (!vorbis_check_codebook(bva, 1)) return 0;
+            const uint32_t d = isaac_r32(bva);
+            const uint32_t rem = part_size % d;
+            const uint32_t over = rem ? (d - rem) : 0u;
+            if (over > max_over) max_over = over;
+        }
+    }
+    /* Ensure no codeword write can ever overshoot n2 * 2 (avoids clamp path).
+     * When part_size % dims == 0 (all standard Vorbis streams), max_over == 0. */
+    const uint64_t max_pos = part_read
+        ? ((uint64_t)r_begin + (uint64_t)part_read * (uint64_t)part_size + (uint64_t)max_over)
+        : 0ull;
+    if (max_pos > (uint64_t)(uint32_t)n2 * 2ull) return 0;
+    return 1;
+}
+
+/* Internal decode_residue (0x00aa2850) for type==2, ch==2 on an active vorbis_br.
+ * Assumes vorbis_residue_preflight(br->f_va, n2, rn) already passed. */
+static int vorbis_decode_residue_br(vorbis_br *br, const uint32_t res_bufs[2],
+                                    int32_t n2, uint32_t rn, const uint8_t dnd[2]) {
+    const uint32_t rcfg_base = isaac_r32(br->f_va + 0x19cu);
+    const uint32_t cb_base = isaac_r32(br->f_va + 0x8cu);
+    const uint32_t r_va = rcfg_base + rn * 24u;
+    const uint32_t r_begin = isaac_r32(r_va);
+    const uint32_t r_end = isaac_r32(r_va + 4u);
+    const uint32_t part_size = isaac_r32(r_va + 8u);
+    const uint32_t classbook_idx = isaac_r8(r_va + 0xdu);
+    const uint32_t classdata_va = isaac_r32(r_va + 0x10u);
+    const uint32_t rbooks_va = isaac_r32(r_va + 0x14u);
+    const uint32_t part_read = (r_end - r_begin) / part_size;
+    const uint32_t classbook_va = cb_base + classbook_idx * 0x830u;
+    const int32_t classwords = (int32_t)isaac_r32(classbook_va);
+    const uint32_t cb_entries = isaac_r32(classbook_va + 4u);
+    const uint32_t out_bytes = (uint32_t)n2 * 4u;
+    if ((!dnd[0] && (!res_bufs[0] || !fast_guest_ok(res_bufs[0], out_bytes)))
+        || (!dnd[1] && (!res_bufs[1] || !fast_guest_ok(res_bufs[1], out_bytes))))
+        return 0;
+    if (!dnd[0]) memset(isaac_g(res_bufs[0]), 0, out_bytes);
+    if (!dnd[1]) memset(isaac_g(res_bufs[1]), 0, out_bytes);
+    if (dnd[0] && dnd[1]) return 1;
+    if (!res_bufs[0] || !res_bufs[1]
+        || !fast_guest_ok(res_bufs[0], out_bytes) || !fast_guest_ok(res_bufs[1], out_bytes))
+        return 0;
+
+    float *out0 = (float *)isaac_g(res_bufs[0]);
+    float *out1 = (float *)isaac_g(res_bufs[1]);
+    const int16_t *rbooks = (const int16_t *)isaac_g(rbooks_va);
+    const uint32_t *classdata = (const uint32_t *)isaac_g(classdata_va);
+    const uint8_t *cls[4096];
+
+    for (int32_t pass = 0; pass < 8; ++pass) {
+        uint32_t pcount = 0u;
+        uint32_t class_set = 0u;
+        while (pcount < part_read) {
+            uint32_t z = r_begin + pcount * part_size;
+            int32_t c_inter = (int32_t)(z & 1u);
+            int32_t p_inter = (int32_t)(z >> 1);
+            if (pass == 0) {
+                int32_t c = vorbis_decode_scalar(br, classbook_va);
+                if (c == -2) return 0;
+                if (c == -1) return 1; /* end of packet (0x00aa2a9c -> done) */
+                if ((uint32_t)c >= cb_entries) return 0;
+                cls[class_set] = (const uint8_t *)isaac_g(classdata[c]);
+            }
+            const uint8_t *cl = cls[class_set];
+            for (int32_t i = 0; i < classwords && pcount < part_read; ++i, ++pcount) {
+                const uint8_t q = cl[i];
+                const int16_t b = rbooks[(uint32_t)q * 8u + (uint32_t)pass];
+                if (b >= 0) {
+                    int r = vorbis_aa2580_fast_inner(br, cb_base + (uint32_t)b * 0x830u,
+                                                     out0, out1, &c_inter, &p_inter,
+                                                     n2, (int32_t)part_size);
+                    if (r < 0) return 0;
+                    if (r == 0) return 1; /* end of packet / error */
+                } else {
+                    uint32_t z2 = r_begin + (pcount + 1u) * part_size;
+                    c_inter = (int32_t)(z2 & 1u);
+                    p_inter = (int32_t)(z2 >> 1);
+                }
+            }
+            ++class_set;
+        }
+    }
+    return 1;
+}
+
+/* Standalone decode_residue wrapper target (0x00aa2850):
+ * ECX = f, EDX = residue_buffers, [esp+4..16] = (ch, n2, rn, do_not_decode), plain ret. */
+int isaac_fast_vorbis_decode_residue(uint32_t f_va, uint32_t res_bufs_va, int32_t ch,
+                                     int32_t n2, uint32_t rn, uint32_t dnd_va,
+                                     isaac_cpu *cpu, isaac_vorbis_get8_fn refill_fn) {
+    if (ch != 2 || !fast_guest_ok(res_bufs_va, 8u) || !fast_guest_ok(dnd_va, 2u)) return 0;
+    vorbis_br br;
+    if (!vorbis_br_load(&br, f_va, cpu, refill_fn)) return 0;
+    if (!vorbis_residue_preflight(f_va, n2, rn)) return 0;
+    if (!cpu) {
+        uint32_t pkt_bytes = br.bytes_in_seg;
+        int32_t ns = br.next_seg;
+        int lseg = br.last_seg;
+        while (!lseg) {
+            if (ns < 0 || ns >= br.seg_count) return 0;
+            uint8_t sl = isaac_r8(f_va + 0x470u + (uint32_t)ns);
+            pkt_bytes += sl;
+            if (sl < 255u) lseg = 1;
+            ++ns;
+        }
+        if (br.stream == 0u && pkt_bytes > br.stream_rem) return 0;
+    }
+    uint32_t rbufs[2] = { isaac_r32(res_bufs_va), isaac_r32(res_bufs_va + 4u) };
+    uint8_t dnd[2] = { isaac_r8(dnd_va), isaac_r8(dnd_va + 1u) };
+    if (!vorbis_decode_residue_br(&br, rbufs, n2, rn, dnd)) return 0;
+    vorbis_br_store(&br);
+    return 1;
+}
+
+/* Full stereo vorbis_decode_packet_rest (0x00aa44d0):
+ * ECX = f, EDX = len_out_va,
+ * [esp+4..24] = (m_va, left_start, left_end, right_start, right_end, p_left_va),
+ * plain ret -> EAX = 1 (or 0 on error).
+ * Returns 1 if handled (with *eax_out set), 0 to decline to lifted (untouched
+ * when cpu == NULL; only handles stereo type-2 residue packets). */
+int isaac_fast_vorbis_decode_packet_rest(uint32_t f_va, uint32_t len_out_va, uint32_t m_va,
+                                         int32_t left_start, int32_t left_end,
+                                         int32_t right_start, int32_t right_end,
+                                         uint32_t p_left_va, isaac_cpu *cpu,
+                                         isaac_vorbis_get8_fn refill_fn, int32_t *eax_out) {
+    (void)left_end;
+    if (!fast_guest_ok(f_va, 0x59cu) || !fast_guest_ok(m_va, 2u)
+        || !len_out_va || !fast_guest_ok(len_out_va, 4u))
+        return 0;
+    const int32_t channels = (int32_t)isaac_r32(f_va + 4u);
+    if (channels != 2) return 0;
+    const uint8_t blockflag = isaac_r8(m_va);
+    const uint8_t mapping_idx = isaac_r8(m_va + 1u);
+    if (blockflag > 1u) return 0;
+    const int32_t n = (int32_t)isaac_r32(f_va + 0x78u + (uint32_t)blockflag * 4u);
+    const int32_t n2 = n >> 1;
+    if (n < 64 || n > 8192 || (n & (n - 1)) != 0) return 0;
+    const uint32_t map_base = isaac_r32(f_va + 0x1a4u);
+    if (!map_base) return 0;
+    const uint32_t map_va = map_base + (uint32_t)mapping_idx * 40u;
+    if (!fast_guest_ok(map_va, 40u)) return 0;
+    const uint16_t coupling_steps = isaac_r16(map_va);
+    const uint32_t chan_va = isaac_r32(map_va + 4u);
+    const uint8_t submaps = isaac_r8(map_va + 8u);
+    if (!chan_va || submaps == 0u || submaps > 15u) return 0;
+    const uint32_t chan_cnt = (uint32_t)coupling_steps > 2u ? (uint32_t)coupling_steps : 2u;
+    if (!fast_guest_ok(chan_va, chan_cnt * 3u)) return 0;
+    /* Require single stereo submap with type-2 residue & type-1 floors (100% of stereo OGG). */
+    if (submaps != 1u || isaac_r8(chan_va + 2u) != 0u || isaac_r8(chan_va + 5u) != 0u)
+        return 0;
+    const uint8_t fl_idx = isaac_r8(map_va + 9u);
+    const uint8_t res_idx = isaac_r8(map_va + 0x18u);
+    if (fl_idx >= 64u || res_idx >= 64u) return 0;
+    if (isaac_r16(f_va + 0x94u + (uint32_t)fl_idx * 2u) == 0u) return 0;
+    if (isaac_r16(f_va + 0x11cu + (uint32_t)res_idx * 2u) != 2u) return 0;
+    const uint32_t fl_base = isaac_r32(f_va + 0x114u);
+    const uint32_t cb_base = isaac_r32(f_va + 0x8cu);
+    if (!fl_base || !cb_base) return 0;
+    const uint32_t g_va = fl_base + (uint32_t)fl_idx * 0x63cu;
+    if (!fast_guest_ok(g_va, 0x63cu)) return 0;
+    const int32_t values = (int32_t)isaac_r32(g_va + 0x638u);
+    const uint8_t fl_mult = isaac_r8(g_va + 0x634u);
+    if (values < 2 || values > 250 || fl_mult == 0u || fl_mult > 4u) return 0;
+    uint32_t ch_buf[2], fy_va[2];
+    for (int c = 0; c < 2; ++c) {
+        ch_buf[c] = isaac_r32(f_va + 0x330u + (uint32_t)c * 4u);
+        fy_va[c]  = isaac_r32(f_va + 0x3f4u + (uint32_t)c * 4u);
+        if (!ch_buf[c] || !fy_va[c]
+            || !fast_guest_ok(fy_va[c], (uint32_t)values * 2u)
+            || !isaac_fast_inverse_mdct_ok(ch_buf[c], (uint32_t)n, f_va, (uint32_t)blockflag))
+            return 0;
+    }
+    if (isaac_r8(f_va + 0x571u) == 0u && isaac_r32(f_va + 0x594u) != 0u) {
+        if (!p_left_va || !fast_guest_ok(p_left_va, 4u)) return 0;
+    }
+    /* Check coupling indices valid + preflight residue upfront before reading any bits. */
+    for (uint32_t cs = 0u; cs < coupling_steps; ++cs) {
+        if (isaac_r8(chan_va + cs * 3u) >= 2u || isaac_r8(chan_va + cs * 3u + 1u) >= 2u)
+            return 0;
+    }
+    if (!vorbis_residue_preflight(f_va, n2, (uint32_t)res_idx)) return 0;
+    /* Pre-check Floor1 books, Xlist ordering & denominators. */
+    const uint8_t partitions = isaac_r8(g_va);
+    if (partitions > 32u) return 0;
+    const uint8_t *pclass_list = (const uint8_t *)isaac_g(g_va + 1u);
+    const uint8_t *cdim_tbl    = (const uint8_t *)isaac_g(g_va + 0x21u);
+    const uint8_t *cbits_tbl   = (const uint8_t *)isaac_g(g_va + 0x31u);
+    const uint8_t *cmaster_tbl = (const uint8_t *)isaac_g(g_va + 0x41u);
+    const int16_t *sbooks_tbl  = (const int16_t *)isaac_g(g_va + 0x52u);
+    const uint16_t *Xlist      = (const uint16_t *)isaac_g(g_va + 0x152u);
+    const uint8_t *order_tbl   = (const uint8_t *)isaac_g(g_va + 0x346u);
+    const uint8_t *neighbors   = (const uint8_t *)isaac_g(g_va + 0x440u);
+    int32_t total_floor_vals = 2;
+    for (uint32_t j = 0u; j < partitions; ++j) {
+        const uint8_t pc = pclass_list[j];
+        if (pc >= 16u) return 0;
+        total_floor_vals += (int32_t)cdim_tbl[pc];
+        const uint8_t cb = cbits_tbl[pc];
+        if (cb > 3u) return 0;
+        if (cb != 0u && !vorbis_check_codebook(cb_base + (uint32_t)cmaster_tbl[pc] * 0x830u, 0))
+            return 0;
+        const uint32_t nsub = 1u << cb;
+        for (uint32_t s = 0u; s < nsub; ++s) {
+            int16_t bk = sbooks_tbl[(uint32_t)pc * 8u + s];
+            if (bk >= 0 && !vorbis_check_codebook(cb_base + (uint32_t)bk * 0x830u, 0))
+                return 0;
+        }
+    }
+    if (total_floor_vals > values) return 0;
+    for (int32_t j = 2; j < values; ++j) {
+        uint8_t lo = neighbors[j * 2], hi = neighbors[j * 2 + 1];
+        if ((int32_t)lo >= values || (int32_t)hi >= values || Xlist[hi] <= Xlist[lo])
+            return 0;
+    }
+    {
+        int32_t px = 0;
+        for (int32_t k = 1; k < values; ++k) {
+            uint8_t p = order_tbl[k];
+            if ((int32_t)p >= values || (int32_t)Xlist[p] <= px || px >= n2) return 0;
+            px = (int32_t)Xlist[p];
+        }
+    }
+
+    vorbis_br br;
+    if (!vorbis_br_load(&br, f_va, cpu, refill_fn)) return 0;
+    /* In verify mode (cpu == NULL), require the entire remaining packet to sit
+     * inside the current in-page segments + memory/file window so we never fail
+     * mid-packet after mutating guest state. */
+    if (!cpu) {
+        uint32_t pkt_bytes = br.bytes_in_seg;
+        int32_t ns = br.next_seg;
+        int lseg = br.last_seg;
+        while (!lseg) {
+            if (ns < 0 || ns >= br.seg_count) return 0;
+            uint8_t sl = isaac_r8(f_va + 0x470u + (uint32_t)ns);
+            pkt_bytes += sl;
+            if (sl < 255u) lseg = 1;
+            ++ns;
+        }
+        if (br.stream == 0u && pkt_bytes > br.stream_rem) return 0;
+    }
+
+    /* Stage 1: Floor1 decode for both channels. */
+    const int32_t range = (int32_t)isaac_r32(0x00ba8c3cu + (uint32_t)fl_mult * 4u);
+    const int32_t rbits = imdct_ilog(range) - 1;
+    int zero_ch[2] = { 0, 0 };
+    int really_zero_ch[2] = { 0, 0 };
+    for (int c = 0; c < 2; ++c) {
+        if (vorbis_br_get_bits(&br, 1) == 0u) {
+            zero_ch[c] = 1;
+            continue;
+        }
+        int16_t *fy = (int16_t *)isaac_g(fy_va[c]);
+        fy[0] = (int16_t)vorbis_br_get_bits(&br, rbits);
+        fy[1] = (int16_t)vorbis_br_get_bits(&br, rbits);
+        int32_t offset = 2;
+        for (uint32_t j = 0u; j < partitions; ++j) {
+            const uint8_t pc = pclass_list[j];
+            const uint8_t cdim = cdim_tbl[pc];
+            const uint8_t cbits = cbits_tbl[pc];
+            const int32_t csub = (1 << cbits) - 1;
+            int32_t cval = 0;
+            if (cbits != 0u) {
+                cval = vorbis_decode_scalar(&br, cb_base + (uint32_t)cmaster_tbl[pc] * 0x830u);
+                if (cval == -2) return 0;
+            }
+            for (uint32_t k = 0u; k < cdim; ++k) {
+                const int16_t bk = sbooks_tbl[(uint32_t)pc * 8u + (uint32_t)(cval & csub)];
+                cval >>= cbits;
+                if (bk >= 0) {
+                    int32_t v = vorbis_decode_scalar(&br, cb_base + (uint32_t)bk * 0x830u);
+                    if (v == -2) return 0;
+                    fy[offset++] = (int16_t)v;
+                } else {
+                    fy[offset++] = 0;
+                }
+            }
+        }
+        if (br.valid_bits == -1) {
+            zero_ch[c] = 1;
+            continue;
+        }
+        uint8_t step2[256];
+        step2[0] = 1u;
+        step2[1] = 1u;
+        for (int32_t j = 2; j < values; ++j) {
+            const uint8_t lo = neighbors[j * 2];
+            const uint8_t hi = neighbors[j * 2 + 1];
+            const int32_t y0 = (int32_t)fy[lo], y1 = (int32_t)fy[hi];
+            const int32_t x0 = (int32_t)Xlist[lo], x1 = (int32_t)Xlist[hi], x = (int32_t)Xlist[j];
+            const int32_t dy = y1 - y0;
+            const int32_t ady = dy < 0 ? -dy : dy;
+            const int32_t off = (ady * (x - x0)) / (x1 - x0);
+            const int32_t pred = dy < 0 ? (y0 - off) : (y0 + off);
+            const int32_t val = (int32_t)fy[j];
+            const int32_t highroom = range - pred;
+            const int32_t room = highroom < pred ? highroom : pred;
+            if (val != 0) {
+                step2[lo] = 1u;
+                step2[hi] = 1u;
+                step2[j] = 1u;
+                if (val >= room * 2) {
+                    fy[j] = (highroom > pred) ? (int16_t)val : (int16_t)(pred - val + highroom - 1);
+                } else {
+                    fy[j] = (val & 1) ? (int16_t)(pred - ((val + 1) >> 1)) : (int16_t)(pred + (val >> 1));
+                }
+            } else {
+                step2[j] = 0u;
+                fy[j] = (int16_t)pred;
+            }
+        }
+        for (int32_t j = 0; j < values; ++j) {
+            if (!step2[j]) fy[j] = (int16_t)-1;
+        }
+    }
+    really_zero_ch[0] = zero_ch[0];
+    really_zero_ch[1] = zero_ch[1];
+    for (uint32_t cs = 0u; cs < coupling_steps; ++cs) {
+        const uint8_t mag = isaac_r8(chan_va + cs * 3u);
+        const uint8_t ang = isaac_r8(chan_va + cs * 3u + 1u);
+        if (!zero_ch[mag] || !zero_ch[ang]) {
+            zero_ch[mag] = 0;
+            zero_ch[ang] = 0;
+        }
+    }
+
+    /* Stage 2: Residue decode (stereo type-2). */
+    const uint32_t rbufs[2] = { ch_buf[0], ch_buf[1] };
+    const uint8_t dnd[2] = { (uint8_t)zero_ch[0], (uint8_t)zero_ch[1] };
+    if (!vorbis_decode_residue_br(&br, rbufs, n2, (uint32_t)res_idx, dnd)) {
+        /* Only fails on invalid/unsupported stream; in mode 1 commit nothing if early. */
+        return 0;
+    }
+
+    /* Stage 3: Inverse channel coupling (SIMD128 exact match to 0x00aa4c7d..0x00aa4d2a). */
+    for (int32_t cs = (int32_t)coupling_steps - 1; cs >= 0; --cs) {
+        float *mag = (float *)isaac_g(ch_buf[isaac_r8(chan_va + (uint32_t)cs * 3u)]);
+        float *ang = (float *)isaac_g(ch_buf[isaac_r8(chan_va + (uint32_t)cs * 3u + 1u)]);
+        int32_t j = 0;
+#ifdef __wasm_simd128__
+        const v128_t vzero = wasm_f32x4_const_splat(0.0f);
+        for (; j + 4 <= n2; j += 4) {
+            v128_t m = wasm_v128_load(mag + j);
+            v128_t a = wasm_v128_load(ang + j);
+            v128_t m_gt = wasm_f32x4_gt(m, vzero);
+            v128_t a_gt = wasm_f32x4_gt(a, vzero);
+            v128_t mp = wasm_f32x4_add(m, a);
+            v128_t mm = wasm_f32x4_sub(m, a);
+            v128_t nm = wasm_v128_bitselect(m, wasm_v128_bitselect(mp, mm, m_gt), a_gt);
+            v128_t na = wasm_v128_bitselect(wasm_v128_bitselect(mm, mp, m_gt), m, a_gt);
+            wasm_v128_store(mag + j, nm);
+            wasm_v128_store(ang + j, na);
+        }
+#endif
+        for (; j < n2; ++j) {
+            float m = mag[j], a = ang[j];
+            if (m > 0.0f) {
+                if (a > 0.0f) { ang[j] = m - a; }
+                else { ang[j] = m; mag[j] = m + a; }
+            } else {
+                if (a > 0.0f) { ang[j] = m + a; }
+                else { ang[j] = m; mag[j] = m - a; }
+            }
+        }
+    }
+
+    /* Stage 4: Compute Floor1 + Inverse MDCT for each channel. */
+    for (int c = 0; c < 2; ++c) {
+        if (really_zero_ch[c]) {
+            memset(isaac_g(ch_buf[c]), 0, (size_t)n2 * 4u);
+        } else {
+            int32_t dummy = 0;
+            if (!isaac_fast_vorbis_compute_floor1(f_va, map_va, c, n, ch_buf[c], fy_va[c], &dummy))
+                return 0;
+        }
+    }
+    for (int c = 0; c < 2; ++c)
+        isaac_fast_inverse_mdct(ch_buf[c], (uint32_t)n, f_va, (uint32_t)blockflag);
+
+    /* Stage 5: Flush packet + sample location bookkeeping (0x00aa4dc4..0x00aa4f0b). */
+    vorbis_br_flush_packet(&br);
+    vorbis_br_store(&br);
+
+    if (isaac_r8(f_va + 0x571u) != 0u) {
+        isaac_w32(f_va + 0x438u, 1u);
+        isaac_w32(f_va + 0x434u, (uint32_t)(-n2));
+        *(uint8_t *)isaac_g(f_va + 0x571u) = 0u;
+        isaac_w32(f_va + 0x594u, (uint32_t)(n - right_end));
+    } else {
+        int32_t disc = (int32_t)isaac_r32(f_va + 0x594u);
+        if (disc != 0) {
+            left_start += disc;
+            isaac_w32(p_left_va, (uint32_t)left_start);
+            isaac_w32(f_va + 0x594u, 0u);
+        }
+    }
+    if (isaac_r32(f_va + 0x57cu) == isaac_r32(f_va + 0x58cu)) {
+        if (isaac_r32(f_va + 0x438u) != 0u && (isaac_r8(f_va + 0x56fu) & 4u) != 0u) {
+            uint32_t cur_end = isaac_r32(f_va + 0x590u) - (uint32_t)n + (uint32_t)right_end;
+            uint32_t cur_loc = isaac_r32(f_va + 0x434u);
+            if (cur_end < cur_loc + (uint32_t)right_end) {
+                uint32_t lv = (cur_end >= cur_loc) ? (cur_end - cur_loc) : 0u;
+                lv += (uint32_t)left_start;
+                isaac_w32(len_out_va, lv);
+                isaac_w32(f_va + 0x434u, cur_loc + lv);
+                *eax_out = 1;
+                return 1;
+            }
+        }
+        isaac_w32(f_va + 0x434u, isaac_r32(f_va + 0x590u) - (uint32_t)n2 + (uint32_t)left_start);
+        isaac_w32(f_va + 0x438u, 1u);
+    }
+    if (isaac_r32(f_va + 0x438u) != 0u)
+        isaac_w32(f_va + 0x434u, isaac_r32(f_va + 0x434u) + (uint32_t)(right_start - left_start));
+    isaac_w32(len_out_va, (uint32_t)right_end);
+    *eax_out = 1;
+    return 1;
+}
+
+/* ---- Verify-mode snapshots for decode_residue (0x00aa2850) & packet_rest (0x00aa44d0) ---- */
+
+typedef struct {
+    uint32_t f_va, out0_va, out1_va, out_bytes;
+    uint32_t stream, file_va, file_pos, file_spos;
+    uint32_t next_seg, last_seg, last_seg_which, acc, valid_bits, total_bytes, eof_flag, err_code;
+    uint8_t  bytes_in_seg;
+    uint8_t  buf[]; /* out0 + out1 */
+} vorbis_res_snap;
+
+void *isaac_fast_vorbis_res_snap(uint32_t f_va, uint32_t out0_va, uint32_t out1_va, int32_t n2) {
+    if (!f_va || n2 <= 0 || n2 > 8192 || !fast_guest_ok(f_va, 0x59cu)) return NULL;
+    const uint32_t ob = (uint32_t)n2 * 4u;
+    if ((out0_va && !fast_guest_ok(out0_va, ob)) || (out1_va && !fast_guest_ok(out1_va, ob)))
+        return NULL;
+    vorbis_res_snap *sn = (vorbis_res_snap *)malloc(sizeof *sn + (size_t)ob * 2u);
+    if (!sn) return NULL;
+    sn->f_va = f_va; sn->out0_va = out0_va; sn->out1_va = out1_va; sn->out_bytes = ob;
+    sn->stream = isaac_r32(f_va + 0x20u);
+    sn->file_va = 0u; sn->file_pos = 0u; sn->file_spos = 0u;
+    if (sn->stream == 0u) {
+        const uint32_t fv = isaac_r32(f_va + 0x14u);
+        if (fv && fast_guest_ok(fv, 0xc29u)) {
+            sn->file_va = fv;
+            sn->file_pos = isaac_r32(fv + 0xc1cu);
+            sn->file_spos = isaac_r32(fv + 0x18u);
+        }
+    }
+    sn->bytes_in_seg   = isaac_r8(f_va + 0x570u);
+    sn->next_seg       = isaac_r32(f_va + 0x574u);
+    sn->last_seg       = isaac_r32(f_va + 0x578u);
+    sn->last_seg_which = isaac_r32(f_va + 0x57cu);
+    sn->acc            = isaac_r32(f_va + 0x580u);
+    sn->valid_bits     = isaac_r32(f_va + 0x584u);
+    sn->total_bytes    = isaac_r32(f_va + 0x588u);
+    sn->eof_flag       = isaac_r32(f_va + 0x70u);
+    sn->err_code       = isaac_r32(f_va + 0x74u);
+    if (out0_va) memcpy(sn->buf, isaac_g(out0_va), ob);
+    if (out1_va) memcpy(sn->buf + ob, isaac_g(out1_va), ob);
+    return sn;
+}
+
+void isaac_fast_vorbis_res_restore(const void *vp) {
+    const vorbis_res_snap *sn = (const vorbis_res_snap *)vp;
+    if (!sn) return;
+    isaac_w32(sn->f_va + 0x20u, sn->stream);
+    if (sn->file_va) {
+        isaac_w32(sn->file_va + 0xc1cu, sn->file_pos);
+        isaac_w32(sn->file_va + 0x18u, sn->file_spos);
+    }
+    *(uint8_t *)isaac_g(sn->f_va + 0x570u) = sn->bytes_in_seg;
+    isaac_w32(sn->f_va + 0x574u, sn->next_seg);
+    isaac_w32(sn->f_va + 0x578u, sn->last_seg);
+    isaac_w32(sn->f_va + 0x57cu, sn->last_seg_which);
+    isaac_w32(sn->f_va + 0x580u, sn->acc);
+    isaac_w32(sn->f_va + 0x584u, sn->valid_bits);
+    isaac_w32(sn->f_va + 0x588u, sn->total_bytes);
+    isaac_w32(sn->f_va + 0x70u, sn->eof_flag);
+    isaac_w32(sn->f_va + 0x74u, sn->err_code);
+    if (sn->out0_va) memcpy(isaac_g(sn->out0_va), sn->buf, sn->out_bytes);
+    if (sn->out1_va) memcpy(isaac_g(sn->out1_va), sn->buf + sn->out_bytes, sn->out_bytes);
+}
+
+int isaac_fast_vorbis_res_equal(const void *vp) {
+    const vorbis_res_snap *sn = (const vorbis_res_snap *)vp;
+    if (!sn) return 0;
+    return isaac_r32(sn->f_va + 0x20u) == sn->stream
+        && (!sn->file_va || (isaac_r32(sn->file_va + 0xc1cu) == sn->file_pos
+                             && isaac_r32(sn->file_va + 0x18u) == sn->file_spos))
+        && isaac_r8(sn->f_va + 0x570u) == sn->bytes_in_seg
+        && isaac_r32(sn->f_va + 0x574u) == sn->next_seg
+        && isaac_r32(sn->f_va + 0x578u) == sn->last_seg
+        && isaac_r32(sn->f_va + 0x57cu) == sn->last_seg_which
+        && isaac_r32(sn->f_va + 0x580u) == sn->acc
+        && isaac_r32(sn->f_va + 0x584u) == sn->valid_bits
+        && isaac_r32(sn->f_va + 0x588u) == sn->total_bytes
+        && isaac_r32(sn->f_va + 0x70u) == sn->eof_flag
+        && isaac_r32(sn->f_va + 0x74u) == sn->err_code
+        && (!sn->out0_va || memcmp(isaac_g(sn->out0_va), sn->buf, sn->out_bytes) == 0)
+        && (!sn->out1_va || memcmp(isaac_g(sn->out1_va), sn->buf + sn->out_bytes, sn->out_bytes) == 0);
+}
+
+typedef struct {
+    uint32_t f_va, len_out_va, p_left_va;
+    uint32_t ch0_va, ch1_va, ch_bytes;
+    uint32_t fy0_va, fy1_va, fy_bytes;
+    uint32_t len_out_val, p_left_val;
+    uint32_t stream, file_va, file_pos, file_spos;
+    uint32_t cur_loc, cur_loc_valid, discard_def;
+    uint32_t next_seg, last_seg, last_seg_which, acc, valid_bits, total_bytes, eof_flag, err_code;
+    uint8_t  bytes_in_seg, first_decode;
+    uint8_t  buf[]; /* ch0 + ch1 + fy0 + fy1 */
+} vorbis_pkt_snap;
+
+void *isaac_fast_vorbis_pkt_snap(uint32_t f_va, uint32_t len_out_va, uint32_t p_left_va,
+                                 uint32_t m_va) {
+    if (!f_va || !len_out_va || !m_va || !fast_guest_ok(f_va, 0x59cu)
+        || !fast_guest_ok(m_va, 2u) || !fast_guest_ok(len_out_va, 4u))
+        return NULL;
+    if (isaac_r32(f_va + 4u) != 2u) return NULL;
+    const uint8_t bf = isaac_r8(m_va);
+    if (bf > 1u) return NULL;
+    const uint32_t n = isaac_r32(f_va + 0x78u + (uint32_t)bf * 4u);
+    if (n < 64u || n > 8192u) return NULL;
+    const uint32_t cb = n * 4u;
+    const uint32_t ch0 = isaac_r32(f_va + 0x330u), ch1 = isaac_r32(f_va + 0x334u);
+    const uint32_t fy0 = isaac_r32(f_va + 0x3f4u), fy1 = isaac_r32(f_va + 0x3f8u);
+    const uint32_t fb = 250u * 2u;
+    if (!ch0 || !ch1 || !fy0 || !fy1
+        || !fast_guest_ok(ch0, cb) || !fast_guest_ok(ch1, cb)
+        || !fast_guest_ok(fy0, fb) || !fast_guest_ok(fy1, fb))
+        return NULL;
+    vorbis_pkt_snap *sn = (vorbis_pkt_snap *)malloc(sizeof *sn + (size_t)cb * 2u + (size_t)fb * 2u);
+    if (!sn) return NULL;
+    sn->f_va = f_va; sn->len_out_va = len_out_va;
+    sn->p_left_va = (p_left_va && fast_guest_ok(p_left_va, 4u)) ? p_left_va : 0u;
+    sn->ch0_va = ch0; sn->ch1_va = ch1; sn->ch_bytes = cb;
+    sn->fy0_va = fy0; sn->fy1_va = fy1; sn->fy_bytes = fb;
+    sn->len_out_val = isaac_r32(len_out_va);
+    sn->p_left_val = sn->p_left_va ? isaac_r32(sn->p_left_va) : 0u;
+    sn->stream = isaac_r32(f_va + 0x20u);
+    sn->file_va = 0u; sn->file_pos = 0u; sn->file_spos = 0u;
+    if (sn->stream == 0u) {
+        const uint32_t fv = isaac_r32(f_va + 0x14u);
+        if (fv && fast_guest_ok(fv, 0xc29u)) {
+            sn->file_va = fv;
+            sn->file_pos = isaac_r32(fv + 0xc1cu);
+            sn->file_spos = isaac_r32(fv + 0x18u);
+        }
+    }
+    sn->cur_loc        = isaac_r32(f_va + 0x434u);
+    sn->cur_loc_valid  = isaac_r32(f_va + 0x438u);
+    sn->discard_def    = isaac_r32(f_va + 0x594u);
+    sn->bytes_in_seg   = isaac_r8(f_va + 0x570u);
+    sn->first_decode   = isaac_r8(f_va + 0x571u);
+    sn->next_seg       = isaac_r32(f_va + 0x574u);
+    sn->last_seg       = isaac_r32(f_va + 0x578u);
+    sn->last_seg_which = isaac_r32(f_va + 0x57cu);
+    sn->acc            = isaac_r32(f_va + 0x580u);
+    sn->valid_bits     = isaac_r32(f_va + 0x584u);
+    sn->total_bytes    = isaac_r32(f_va + 0x588u);
+    sn->eof_flag       = isaac_r32(f_va + 0x70u);
+    sn->err_code       = isaac_r32(f_va + 0x74u);
+    memcpy(sn->buf, isaac_g(ch0), cb);
+    memcpy(sn->buf + cb, isaac_g(ch1), cb);
+    memcpy(sn->buf + cb * 2u, isaac_g(fy0), fb);
+    memcpy(sn->buf + cb * 2u + fb, isaac_g(fy1), fb);
+    return sn;
+}
+
+void isaac_fast_vorbis_pkt_restore(const void *vp) {
+    const vorbis_pkt_snap *sn = (const vorbis_pkt_snap *)vp;
+    if (!sn) return;
+    isaac_w32(sn->len_out_va, sn->len_out_val);
+    if (sn->p_left_va) isaac_w32(sn->p_left_va, sn->p_left_val);
+    isaac_w32(sn->f_va + 0x20u, sn->stream);
+    if (sn->file_va) {
+        isaac_w32(sn->file_va + 0xc1cu, sn->file_pos);
+        isaac_w32(sn->file_va + 0x18u, sn->file_spos);
+    }
+    isaac_w32(sn->f_va + 0x434u, sn->cur_loc);
+    isaac_w32(sn->f_va + 0x438u, sn->cur_loc_valid);
+    isaac_w32(sn->f_va + 0x594u, sn->discard_def);
+    *(uint8_t *)isaac_g(sn->f_va + 0x570u) = sn->bytes_in_seg;
+    *(uint8_t *)isaac_g(sn->f_va + 0x571u) = sn->first_decode;
+    isaac_w32(sn->f_va + 0x574u, sn->next_seg);
+    isaac_w32(sn->f_va + 0x578u, sn->last_seg);
+    isaac_w32(sn->f_va + 0x57cu, sn->last_seg_which);
+    isaac_w32(sn->f_va + 0x580u, sn->acc);
+    isaac_w32(sn->f_va + 0x584u, sn->valid_bits);
+    isaac_w32(sn->f_va + 0x588u, sn->total_bytes);
+    isaac_w32(sn->f_va + 0x70u, sn->eof_flag);
+    isaac_w32(sn->f_va + 0x74u, sn->err_code);
+    memcpy(isaac_g(sn->ch0_va), sn->buf, sn->ch_bytes);
+    memcpy(isaac_g(sn->ch1_va), sn->buf + sn->ch_bytes, sn->ch_bytes);
+    memcpy(isaac_g(sn->fy0_va), sn->buf + sn->ch_bytes * 2u, sn->fy_bytes);
+    memcpy(isaac_g(sn->fy1_va), sn->buf + sn->ch_bytes * 2u + sn->fy_bytes, sn->fy_bytes);
+}
+
+int isaac_fast_vorbis_pkt_equal(const void *vp) {
+    const vorbis_pkt_snap *sn = (const vorbis_pkt_snap *)vp;
+    if (!sn) return 0;
+    return isaac_r32(sn->len_out_va) == sn->len_out_val
+        && (!sn->p_left_va || isaac_r32(sn->p_left_va) == sn->p_left_val)
+        && isaac_r32(sn->f_va + 0x20u) == sn->stream
+        && (!sn->file_va || (isaac_r32(sn->file_va + 0xc1cu) == sn->file_pos
+                             && isaac_r32(sn->file_va + 0x18u) == sn->file_spos))
+        && isaac_r32(sn->f_va + 0x434u) == sn->cur_loc
+        && isaac_r32(sn->f_va + 0x438u) == sn->cur_loc_valid
+        && isaac_r32(sn->f_va + 0x594u) == sn->discard_def
+        && isaac_r8(sn->f_va + 0x570u) == sn->bytes_in_seg
+        && isaac_r8(sn->f_va + 0x571u) == sn->first_decode
+        && isaac_r32(sn->f_va + 0x574u) == sn->next_seg
+        && isaac_r32(sn->f_va + 0x578u) == sn->last_seg
+        && isaac_r32(sn->f_va + 0x57cu) == sn->last_seg_which
+        && isaac_r32(sn->f_va + 0x580u) == sn->acc
+        && isaac_r32(sn->f_va + 0x584u) == sn->valid_bits
+        && isaac_r32(sn->f_va + 0x588u) == sn->total_bytes
+        && isaac_r32(sn->f_va + 0x70u) == sn->eof_flag
+        && isaac_r32(sn->f_va + 0x74u) == sn->err_code
+        && memcmp(isaac_g(sn->ch0_va), sn->buf, sn->ch_bytes) == 0
+        && memcmp(isaac_g(sn->ch1_va), sn->buf + sn->ch_bytes, sn->ch_bytes) == 0;
 }

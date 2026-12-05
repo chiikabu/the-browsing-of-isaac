@@ -741,6 +741,39 @@ L_0041b418: ;
   ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
   MEMW32(ESP, ((uint32_t)0x41b41du));
 """),
+    # ---- Release 31 block patches -------------------------------------------
+    # Resource lookup (0x0040db90) dead debug profiler timer (accumulates into
+    # 0x00c79c40..0x00c79c44, only read by destructor 0x006f4170 on exit).
+    ("0x0040dc97",
+     "  RECOMP_VA(0x40dc97u);\n  ECX = MEMR32(0xc798bcu);\n",
+     """L_0040dc97: ;
+  /* LIFT-PATCH 0x0040dc97 (R31): landing pad after 0x0040db90 start debug timer. */
+  RECOMP_VA(0x40dc97u);
+  ECX = MEMR32(0xc798bcu);
+"""),
+    ("0x0040dbed",
+     "  RECOMP_VA(0x40dbedu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x40dbf2u));\n",
+     """  RECOMP_VA(0x40dbedu);
+  /* LIFT-PATCH 0x0040dbed (R31): skip 0x0040db90 start debug timer (0xc79c40). */
+  if (isaac_fastpath_mode() == 1) {
+    EDI = MEMR32(0xc798b8u);
+    MEMW32((uint32_t)(EBP + ((uint32_t)0xfffffedcu)), 0u);
+    goto L_0040dc97;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x40dbf2u));
+"""),
+    ("0x0040e036",
+     "  RECOMP_VA(0x40e036u);\nL_0040e036: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x40e03bu));\n",
+     """  RECOMP_VA(0x40e036u);
+L_0040e036: ;
+  /* LIFT-PATCH 0x0040e036 (R31): skip 0x0040db90 end debug timer (0xc79c40). */
+  if (isaac_fastpath_mode() == 1) {
+    goto L_0040e0e2;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x40e03bu));
+"""),
 ]
 
 
@@ -1910,6 +1943,426 @@ WRAP_PATCHES: dict[int, str] = {
   sub_00aa7e80__lifted(s);
 }
 """,
+    # ---- Release 31 Vorbis pipeline fastpaths -------------------------------
+    # stb_vorbis vorbis_finish_frame (0x00aa4f20): fastcall(ECX=f, EDX=len),
+    # stack=(left, right), plain ret -> EAX.
+    0x00aa4f20: """void sub_00aa4f20(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa4f20: host stb_vorbis vorbis_finish_frame (host_fastpath.c) */
+  extern int isaac_fast_vorbis_finish_frame(uint32_t, int32_t, int32_t, int32_t, int32_t *);
+  RECOMP_VA(0xaa4f20u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa4f20u, 1); sub_00aa4f20__lifted(s); return; }
+  uint32_t f = s->ECX;
+  int32_t len = (int32_t)s->EDX, left = (int32_t)MEMR32(s->ESP + 4u), right = (int32_t)MEMR32(s->ESP + 8u);
+  int32_t hret = 0;
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    int32_t ch = isaac_fast_guest_range(f, 0x59cu) ? (int32_t)MEMR32(f + 4u) : -1;
+    int32_t prev = (ch > 0 && ch <= 16) ? (int32_t)MEMR32(f + 0x3f0u) : -1;
+    int32_t copy_n = len > right ? (len - right) : 0;
+    int32_t max_cb = (left + prev > len) ? (left + prev) : len;
+    int32_t need_pw = prev > copy_n ? prev : copy_n;
+    uint32_t cb_b = (max_cb > 0 && max_cb <= 16384) ? (uint32_t)max_cb * 4u : 0u;
+    uint32_t pw_b = (need_pw > 0 && need_pw <= 16384) ? (uint32_t)need_pw * 4u : 0u;
+    uint32_t tot = (ch > 0 && ch <= 16) ? (uint32_t)ch * (cb_b + pw_b) : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    int ok = 0;
+    uint32_t prev0 = 0u, sout0 = 0u, hprev = 0u, hsout = 0u;
+    if (ch > 0 && ch <= 16 && prev >= 0 && len >= 0 && left >= 0 && right >= 0 && tot <= 0x200000u) {
+      snap = (uint8_t *)malloc(tot ? tot : 1u);
+      host = (uint8_t *)malloc(tot ? tot : 1u);
+      if (snap && host) {
+        prev0 = MEMR32(f + 0x3f0u); sout0 = MEMR32(f + 0x598u);
+        int rng_ok = 1;
+        for (int32_t c = 0; c < ch; ++c) {
+          uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+          if ((cb_b && !isaac_fast_guest_range(cbv, cb_b)) || (pw_b && !isaac_fast_guest_range(pwv, pw_b))) { rng_ok = 0; break; }
+          if (cb_b) memcpy(snap + (uint32_t)c * (cb_b + pw_b), RECOMP_PTR(cbv), cb_b);
+          if (pw_b) memcpy(snap + (uint32_t)c * (cb_b + pw_b) + cb_b, RECOMP_PTR(pwv), pw_b);
+        }
+        if (rng_ok) ok = isaac_fast_vorbis_finish_frame(f, len, left, right, &hret);
+        if (ok) {
+          hprev = MEMR32(f + 0x3f0u); hsout = MEMR32(f + 0x598u);
+          for (int32_t c = 0; c < ch; ++c) {
+            uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+            if (cb_b) { memcpy(host + (uint32_t)c * (cb_b + pw_b), RECOMP_PTR(cbv), cb_b); memcpy(RECOMP_PTR(cbv), snap + (uint32_t)c * (cb_b + pw_b), cb_b); }
+            if (pw_b) { memcpy(host + (uint32_t)c * (cb_b + pw_b) + cb_b, RECOMP_PTR(pwv), pw_b); memcpy(RECOMP_PTR(pwv), snap + (uint32_t)c * (cb_b + pw_b) + cb_b, pw_b); }
+          }
+          MEMW32(f + 0x3f0u, prev0); MEMW32(f + 0x598u, sout0);
+        }
+      }
+    }
+    sub_00aa4f20__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa4f20u, 2);
+      int eq = (s->ESP == esp0 + 4u && (int32_t)s->EAX == hret && MEMR32(f + 0x3f0u) == hprev && MEMR32(f + 0x598u) == hsout);
+      for (int32_t c = 0; eq && c < ch; ++c) {
+        uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+        if (cb_b && !isaac_fast_verify_equal(host + (uint32_t)c * (cb_b + pw_b), cbv, cb_b)) eq = 0;
+        if (pw_b && !isaac_fast_verify_equal(host + (uint32_t)c * (cb_b + pw_b) + cb_b, pwv, pw_b)) eq = 0;
+      }
+      if (!eq) isaac_fastpath_mismatch("vorbis_finish_frame", s->EAX, (uint32_t)hret);
+    } else {
+      isaac_fastpath_count(0xaa4f20u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_finish_frame(f, len, left, right, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa4f20u, 1);
+  sub_00aa4f20__lifted(s);
+}
+""",
+    # stb_vorbis compute_floor1 (0x00aa40e0): fastcall(ECX=f, EDX=map),
+    # stack=(ch, n, output, finalY), plain ret -> EAX.
+    0x00aa40e0: """void sub_00aa40e0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa40e0: host stb_vorbis compute_floor1 (host_fastpath.c) */
+  extern int isaac_fast_vorbis_compute_floor1(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t, int32_t *);
+  RECOMP_VA(0xaa40e0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa40e0u, 1); sub_00aa40e0__lifted(s); return; }
+  uint32_t f = s->ECX, map = s->EDX;
+  int32_t ch = (int32_t)MEMR32(s->ESP + 4u), n = (int32_t)MEMR32(s->ESP + 8u), hret = 0;
+  uint32_t output = MEMR32(s->ESP + 12u), finalY = MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    int32_t n2 = n >> 1;
+    uint32_t nb = (n2 > 0 && n2 <= 8192) ? (uint32_t)n2 * 4u : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    uint32_t err0 = 0u, herr = 0u;
+    int ok = 0;
+    if (nb && output && isaac_fast_guest_range(output, nb) && isaac_fast_guest_range(f, 0x118u)) {
+      snap = (uint8_t *)malloc(nb); host = (uint8_t *)malloc(nb);
+      if (snap && host) {
+        memcpy(snap, RECOMP_PTR(output), nb); err0 = MEMR32(f + 0x74u);
+        ok = isaac_fast_vorbis_compute_floor1(f, map, ch, n, output, finalY, &hret);
+        if (ok) {
+          memcpy(host, RECOMP_PTR(output), nb); herr = MEMR32(f + 0x74u);
+          memcpy(RECOMP_PTR(output), snap, nb); MEMW32(f + 0x74u, err0);
+        }
+      }
+    }
+    sub_00aa40e0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa40e0u, 2);
+      if (s->ESP != esp0 + 4u || (int32_t)s->EAX != hret || MEMR32(f + 0x74u) != herr
+          || !isaac_fast_verify_equal(host, output, nb))
+        isaac_fastpath_mismatch("vorbis_compute_floor1", s->EAX, (uint32_t)hret);
+    } else {
+      isaac_fastpath_count(0xaa40e0u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_compute_floor1(f, map, ch, n, output, finalY, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa40e0u, 1);
+  sub_00aa40e0__lifted(s);
+}
+""",
+    # stb_vorbis decode_residue (0x00aa2850): fastcall(ECX=f, EDX=res_bufs),
+    # stack=(ch, n2, rn, do_not_decode), plain ret.
+    0x00aa2850: """void sub_00aa2850(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa2850: host stb_vorbis decode_residue (host_fastpath.c) */
+  extern int isaac_vorbis_guest_get8(CpuState *, uint32_t);
+  extern int isaac_fast_vorbis_decode_residue(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t,
+                                              CpuState *, int (*)(CpuState *, uint32_t));
+  extern void *isaac_fast_vorbis_res_snap(uint32_t, uint32_t, uint32_t, int32_t);
+  extern void isaac_fast_vorbis_res_restore(const void *);
+  extern int isaac_fast_vorbis_res_equal(const void *);
+  RECOMP_VA(0xaa2850u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa2850u, 1); sub_00aa2850__lifted(s); return; }
+  uint32_t f = s->ECX, rbufs = s->EDX;
+  int32_t ch = (int32_t)MEMR32(s->ESP + 4u), n2 = (int32_t)MEMR32(s->ESP + 8u);
+  uint32_t rn = MEMR32(s->ESP + 12u), dnd = MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t o0 = (ch == 2 && isaac_fast_guest_range(rbufs, 8u)) ? MEMR32(rbufs) : 0u;
+    uint32_t o1 = (ch == 2 && isaac_fast_guest_range(rbufs, 8u)) ? MEMR32(rbufs + 4u) : 0u;
+    void *before = (ch == 2) ? isaac_fast_vorbis_res_snap(f, o0, o1, n2) : NULL;
+    int ok = before ? isaac_fast_vorbis_decode_residue(f, rbufs, ch, n2, rn, dnd, NULL, NULL) : 0;
+    void *after = ok ? isaac_fast_vorbis_res_snap(f, o0, o1, n2) : NULL;
+    if (before) isaac_fast_vorbis_res_restore(before);
+    sub_00aa2850__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa2850u, 2);
+      if (s->ESP != esp0 + 4u || !isaac_fast_vorbis_res_equal(after))
+        isaac_fastpath_mismatch("vorbis_decode_residue", rn, (uint32_t)n2);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa2850u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_vorbis_decode_residue(f, rbufs, ch, n2, rn, dnd, s, isaac_vorbis_guest_get8)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa2850u, 1);
+  sub_00aa2850__lifted(s);
+}
+""",
+    # stb_vorbis vorbis_decode_packet_rest (0x00aa44d0): fastcall(ECX=f, EDX=len_p),
+    # stack=(m, left_start, left_end, right_start, right_end, p_left), plain ret -> EAX.
+    0x00aa44d0: """void sub_00aa44d0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa44d0: host stb_vorbis vorbis_decode_packet_rest (host_fastpath.c) */
+  extern int isaac_vorbis_guest_get8(CpuState *, uint32_t);
+  extern int isaac_fast_vorbis_decode_packet_rest(uint32_t, uint32_t, uint32_t, int32_t, int32_t,
+                                                  int32_t, int32_t, uint32_t, CpuState *,
+                                                  int (*)(CpuState *, uint32_t), int32_t *);
+  extern void *isaac_fast_vorbis_pkt_snap(uint32_t, uint32_t, uint32_t, uint32_t);
+  extern void isaac_fast_vorbis_pkt_restore(const void *);
+  extern int isaac_fast_vorbis_pkt_equal(const void *);
+  RECOMP_VA(0xaa44d0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa44d0u, 1); sub_00aa44d0__lifted(s); return; }
+  uint32_t f = s->ECX, len_p = s->EDX, m = MEMR32(s->ESP + 4u);
+  int32_t ls = (int32_t)MEMR32(s->ESP + 8u), le = (int32_t)MEMR32(s->ESP + 12u);
+  int32_t rs = (int32_t)MEMR32(s->ESP + 16u), re = (int32_t)MEMR32(s->ESP + 20u);
+  uint32_t p_left = MEMR32(s->ESP + 24u);
+  int32_t hret = 0;
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    void *before = isaac_fast_vorbis_pkt_snap(f, len_p, p_left, m);
+    int ok = before ? isaac_fast_vorbis_decode_packet_rest(f, len_p, m, ls, le, rs, re, p_left, NULL, NULL, &hret) : 0;
+    void *after = ok ? isaac_fast_vorbis_pkt_snap(f, len_p, p_left, m) : NULL;
+    if (before) isaac_fast_vorbis_pkt_restore(before);
+    sub_00aa44d0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa44d0u, 2);
+      if (s->ESP != esp0 + 4u || (int32_t)s->EAX != hret || !isaac_fast_vorbis_pkt_equal(after))
+        isaac_fastpath_mismatch("vorbis_decode_packet_rest", s->EAX, (uint32_t)hret);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa44d0u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_vorbis_decode_packet_rest(f, len_p, m, ls, le, rs, re, p_left, s, isaac_vorbis_guest_get8, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa44d0u, 1);
+  sub_00aa44d0__lifted(s);
+}
+""",
+    # KAGE SmartPointer::operator= (0x0040c3b0): ECX = dst, [esp+4] = src, ret 4.
+    0x0040c3b0: """void sub_0040c3b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c3b0: host SmartPointer::operator= (host_fastpath.c) */
+  extern int isaac_fast_sp_assign(uint32_t, uint32_t);
+  RECOMP_VA(0x40c3b0u);
+  int mode = isaac_fastpath_mode();
+  uint32_t dst = s->ECX, src = MEMR32(s->ESP + 4u);
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0x40c3b0u, 1); sub_0040c3b0__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, d0 = 0, d1 = 0, oh = 0, nh = 0;
+    uint16_t ocnt0 = 0, ncnt0 = 0;
+    int can_snap = isaac_fast_guest_range(dst, 8u) && isaac_fast_guest_range(src, 8u);
+    if (can_snap) {
+      d0 = MEMR32(dst); d1 = MEMR32(dst + 4u); oh = d1; nh = MEMR32(src + 4u);
+      if (oh && isaac_fast_guest_range(oh, 0x18u)) ocnt0 = MEMR16(oh + 4u);
+      if (nh && isaac_fast_guest_range(nh, 0x18u)) ncnt0 = MEMR16(nh + 4u);
+    }
+    int ok = can_snap ? isaac_fast_sp_assign(dst, src) : 0;
+    uint32_t hd0 = ok ? MEMR32(dst) : 0, hd1 = ok ? MEMR32(dst + 4u) : 0;
+    uint16_t hocnt = (ok && oh) ? MEMR16(oh + 4u) : 0, hncnt = (ok && nh) ? MEMR16(nh + 4u) : 0;
+    if (ok) {
+      MEMW32(dst, d0); MEMW32(dst + 4u, d1);
+      if (oh) MEMW16(oh + 4u, ocnt0);
+      if (nh && nh != oh) MEMW16(nh + 4u, ncnt0);
+    }
+    sub_0040c3b0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c3b0u, 2);
+      if (s->EAX != dst || s->ESP != esp0 + 8u || MEMR32(dst) != hd0 || MEMR32(dst + 4u) != hd1
+          || (oh && MEMR16(oh + 4u) != hocnt) || (nh && MEMR16(nh + 4u) != hncnt))
+        isaac_fastpath_mismatch("sp_assign", MEMR32(dst + 4u), hd1);
+    } else {
+      isaac_fastpath_count(0x40c3b0u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_assign(dst, src)) {
+    s->EAX = dst;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x40c3b0u, 1);
+  sub_0040c3b0__lifted(s);
+}
+""",
+    # QuadBatch::SetTexture/State (0x00a66e30): ECX = self, [esp+4] = tex_ptr, ret 4.
+    0x00a66e30: """void sub_00a66e30(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a66e30: host texture-map O(1) cache + batch state (host_fastpath.c) */
+  extern int isaac_fast_a66e30(uint32_t, uint32_t);
+  RECOMP_VA(0xa66e30u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX, tex = MEMR32(s->ESP + 4u);
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xa66e30u, 1); sub_00a66e30__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint8_t snap_self[0x38], host_self[0x38];
+    uint32_t oh = 0u, nh = 0u, dbeg = 0u, dbytes = 0u;
+    uint16_t ocnt0 = 0u, ncnt0 = 0u, hocnt = 0u, hncnt = 0u;
+    uint8_t *snap_v = NULL, *host_v = NULL;
+    int ok = 0;
+    if (isaac_fast_guest_range(self, 0x38u)) {
+      memcpy(snap_self, RECOMP_PTR(self), 0x38u);
+      oh = MEMR32(self + 0xcu);
+      if (oh && isaac_fast_guest_range(oh, 0x18u)) ocnt0 = MEMR16(oh + 4u);
+      uint32_t shader = MEMR32(0x00c379b8u);
+      if (shader && isaac_fast_guest_range(shader, 0x4cu)) {
+        uint32_t sb = MEMR32(shader + 0x40u), se = MEMR32(shader + 0x44u);
+        dbeg = MEMR32(self + 0x28u);
+        uint32_t dcap = MEMR32(self + 0x30u);
+        if (se >= sb && dcap >= dbeg && se - sb <= dcap - dbeg && se - sb <= 0x10000u) {
+          dbytes = se - sb;
+          if (dbytes && isaac_fast_guest_range(dbeg, dbytes)) {
+            snap_v = (uint8_t *)malloc(dbytes); host_v = (uint8_t *)malloc(dbytes);
+            if (snap_v && host_v) memcpy(snap_v, RECOMP_PTR(dbeg), dbytes);
+          }
+        }
+      }
+      if (!dbytes || (snap_v && host_v)) {
+        ok = isaac_fast_a66e30(self, tex);
+        if (ok) {
+          memcpy(host_self, RECOMP_PTR(self), 0x38u);
+          nh = MEMR32(self + 0xcu);
+          if (oh) hocnt = MEMR16(oh + 4u);
+          if (nh) { hncnt = MEMR16(nh + 4u); ncnt0 = (nh == oh) ? ocnt0 : (uint16_t)(hncnt - 1u); }
+          if (dbytes) { memcpy(host_v, RECOMP_PTR(dbeg), dbytes); memcpy(RECOMP_PTR(dbeg), snap_v, dbytes); }
+          memcpy(RECOMP_PTR(self), snap_self, 0x38u);
+          if (oh) MEMW16(oh + 4u, ocnt0);
+          if (nh && nh != oh) MEMW16(nh + 4u, ncnt0);
+        }
+      }
+    }
+    sub_00a66e30__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xa66e30u, 2);
+      if (s->ESP != esp0 + 8u || memcmp(RECOMP_PTR(self), host_self, 0x38u) != 0
+          || (oh && MEMR16(oh + 4u) != hocnt) || (nh && MEMR16(nh + 4u) != hncnt)
+          || (dbytes && !isaac_fast_verify_equal(host_v, dbeg, dbytes)))
+        isaac_fastpath_mismatch("a66e30", tex, MEMR32(self + 8u));
+    } else {
+      isaac_fastpath_count(0xa66e30u, 1);
+    }
+    free(snap_v); free(host_v);
+    return;
+  }
+  if (isaac_fast_a66e30(self, tex)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0xa66e30u, 1);
+  sub_00a66e30__lifted(s);
+}
+""",
+    # ---- Release 31 Hog #2 WebGL + QuadBatch fastpaths (host_gl_fast.c) ----
+    # QuadBatch::PackQuads (0x00a671b0): ECX=self, [ESP+4]=uvs, [ESP+8]=quads, [ESP+12]=count, ret 0x10.
+    0x00a671b0: """void sub_00a671b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a671b0: zero-alloc native QuadBatch vertex packer (host_gl_fast.c) */
+  extern int isaac_fast_quad_pack_all(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
+  extern int isaac_fast_quad_pack_verify_run(uint32_t, uint32_t, uint32_t, uint32_t);
+  extern void isaac_fast_quad_pack_verify_check(uint32_t);
+  RECOMP_VA(0xa671b0u);
+  int mode = isaac_fastpath_mode();
+  if (mode != 0 && !g_reentry_eip) {
+    uint32_t self = s->ECX, uvs = MEMR32(s->ESP + 4u), quads = MEMR32(s->ESP + 8u), count = MEMR32(s->ESP + 12u);
+    if (mode == 1) {
+      uint32_t dst = 0u;
+      if (isaac_fast_quad_pack_all(self, uvs, quads, count, &dst)) {
+        s->EAX = dst;
+        s->EIP = MEMR32(s->ESP);
+        s->ESP += 0x14u;
+        return;
+      }
+    } else {
+      int vok = isaac_fast_quad_pack_verify_run(self, uvs, quads, count);
+      sub_00a671b0__lifted(s);
+      if (recomp_jmp_pending) recomp_run_pending(s);
+      if (vok) isaac_fast_quad_pack_verify_check(s->EAX);
+      else isaac_fastpath_count(0xa671b0u, 1);
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa671b0u, 1);
+  sub_00a671b0__lifted(s);
+}
+""",
+    # QuadBatch::Flush (0x00a67bd0): ECX=self, plain ret, returns EAX=nbytes.
+    0x00a67bd0: """void sub_00a67bd0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a67bd0: direct WebGL2 QuadBatch::Flush (host_gl_fast.c) */
+  extern int isaac_fast_quad_flush(uint32_t, uint32_t *);
+  RECOMP_VA(0xa67bd0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    uint32_t nbytes = 0u;
+    if (isaac_fast_quad_flush(s->ECX, &nbytes)) {
+      s->EAX = nbytes;
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 4u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa67bd0u, 1);
+  sub_00a67bd0__lifted(s);
+}
+""",
+    # OpenGLShader::BindVertexAttribs (0x00a24ca0): ECX=shader, [ESP+4]=base_ptr, [ESP+12]=stride, ret 0xc.
+    0x00a24ca0: """void sub_00a24ca0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a24ca0: cached vertex attrib bind (host_gl_fast.c) */
+  extern int isaac_fast_shader_bind_attribs(uint32_t, uint32_t, uint32_t);
+  RECOMP_VA(0xa24ca0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    if (isaac_fast_shader_bind_attribs(s->ECX, MEMR32(s->ESP + 4u), MEMR32(s->ESP + 12u))) {
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 0x10u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa24ca0u, 1);
+  sub_00a24ca0__lifted(s);
+}
+""",
+    # OpenGLShader::UnbindVertexAttribs (0x00a24dd0): ECX=shader, ret 0xc.
+    0x00a24dd0: """void sub_00a24dd0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a24dd0: cached vertex attrib unbind (host_gl_fast.c) */
+  extern int isaac_fast_shader_unbind_attribs(uint32_t);
+  RECOMP_VA(0xa24dd0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    if (isaac_fast_shader_unbind_attribs(s->ECX)) {
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 0x10u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa24dd0u, 1);
+  sub_00a24dd0__lifted(s);
+}
+""",
 }
 
 
@@ -2494,6 +2947,53 @@ PROBE_PATCHES: dict[int, str] = {
   if (on) isaac_probe_str(0xa17f40u, "archive open", MEMR32(s->ESP + 4u));
   sub_00a17f40__lifted(s);
   if (on) isaac_probe_hit(0xa17f41u, s->EAX, out, out ? MEMR32(out) : 0xffffffffu);
+}
+""",
+    # Release 31: invalidate the host 0x00c37988 texture-map cache across all 5
+    # functions in the binary that mutate 0x00c37988 (no registers/ESP/EIP touched).
+    0x00a11f30: """void sub_00a11f30(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa11f30u);
+  isaac_fast_texmap_invalidate();
+  sub_00a11f30__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a120f0: """void sub_00a120f0(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa120f0u);
+  isaac_fast_texmap_invalidate();
+  sub_00a120f0__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a121b0: """void sub_00a121b0(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa121b0u);
+  isaac_fast_texmap_invalidate();
+  sub_00a121b0__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a12c00: """void sub_00a12c00(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa12c00u);
+  isaac_fast_texmap_invalidate();
+  sub_00a12c00__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a13060: """void sub_00a13060(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa13060u);
+  isaac_fast_texmap_invalidate();
+  sub_00a13060__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
 }
 """,
 }

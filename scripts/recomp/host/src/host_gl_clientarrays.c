@@ -94,9 +94,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <GLES3/gl3.h>
+#ifdef ISAAC_WEB
+#include <emscripten.h>
+#endif
 #else
 /* Host-test build: the logic is exercised without a GL context. */
 typedef unsigned int GLenum; typedef unsigned int GLuint; typedef int GLint;
@@ -254,7 +260,8 @@ static int attr_mode(void) {
     }
     return g_attr_mode;
 }
-static GLuint g_bound_vbo;                          /* what ARRAY_BUFFER holds */
+static GLuint g_bound_vbo;                          /* what ARRAY_BUFFER holds logically (at tail of cmd stream) */
+static GLuint g_gl_bound_vbo;                       /* what WebGL2 ARRAY_BUFFER actually holds right now */
 static uint8_t g_gl_attr_on[ISAAC_MAX_ATTRIBS];     /* what WebGL has enabled (a new context: none) */
 typedef struct { GLint size; GLenum type; GLboolean normalized; GLsizei stride; uint32_t off; GLuint buf; int set; } gl_ptr;
 static gl_ptr g_gl_ptr[ISAAC_MAX_ATTRIBS];          /* what each attribute points at */
@@ -264,148 +271,599 @@ static gl_seg g_seg;
 static uint32_t g_skip_bind, g_skip_ptr, g_sent_ptr, g_sent_enable, g_seg_draws, g_seg_moves;
 
 #ifdef ISAAC_WEB
-/* Release 30 Wave 2: deferred vertex batch upload + same-state quad coalescing.
- * Consecutive quad draws on the active still-pointer layout stage their
- * vertices into one 256 KB host buffer and record lightweight state transitions
- * (bindTexture, useProgram, blend, uniforms) into a 512-entry command queue.
- * On flush, all staged vertices go up in ONE glBufferSubData call, and
- * adjacent GL_TRIANGLES quad draws with no intervening non-redundant state
- * change merge into ONE glDrawElements call. ISAAC_GL_BATCH=0 disables it. */
-#define GL_BATCH_VBYTES (256u << 10)
-#define GL_BATCH_CMDS   512u
+/* Release 31: linear-memory WebGL2 command buffer + single-upload vertex staging.
+ * All frequent per-draw GL state/uniform/FBO/clear/attrib/draw calls pack into
+ * a compact uint32 command stream (128 KB) and a 512 KB vertex staging buffer,
+ * replayed in ONE EM_JS call per flush using direct WebGL2 garbage-free APIs
+ * (bufferSubData(HEAPU8, off, len), scalar uniform{1,2,3,4}f/i/ui, and
+ * uniformMatrix*fv(HEAPF32, off, len)). ISAAC_GL_BATCH=0 disables it. */
+#define GL_VSTAGE_BYTES (512u << 10)
+#define GL_CMD_WORDS    32768u
+
 enum {
-    GLB_DRAW_QUAD = 1,
-    GLB_ACTIVE_TEX,
-    GLB_BIND_TEX,
-    GLB_USE_PROG,
-    GLB_BLEND_EQ,
-    GLB_BLEND_FUNC,
-    GLB_UNI_1I,
-    GLB_UNI_FV,
-    GLB_UNI_MAT4,
-    GLB_CAP
+    GLC_DRAW_ELEM = 1,
+    GLC_BIND_BUF,
+    GLC_ATTRIB_PTR,
+    GLC_ENABLE_ATTR,
+    GLC_DISABLE_ATTR,
+    GLC_ACTIVE_TEX,
+    GLC_BIND_TEX,
+    GLC_USE_PROG,
+    GLC_BLEND_EQ,
+    GLC_BLEND_FUNC,
+    GLC_ENABLE_CAP,
+    GLC_DISABLE_CAP,
+    GLC_VIEWPORT,
+    GLC_CLEAR_COLOR,
+    GLC_CLEAR_DEPTH,
+    GLC_CLEAR,
+    GLC_CULL_FACE,
+    GLC_DEPTH_FUNC,
+    GLC_BIND_FBO,
+    GLC_BIND_RB,
+    GLC_FBO_TEX2D,
+    GLC_FBO_RB,
+    GLC_TEX_PARAMI,
+    GLC_UNI_1I,
+    GLC_UNI_1F,
+    GLC_UNI_2F,
+    GLC_UNI_3F,
+    GLC_UNI_4F,
+    GLC_UNI_MAT4,
+    GLC_UNI_2I,
+    GLC_UNI_3I,
+    GLC_UNI_4I,
+    GLC_UNI_1UI,
+    GLC_UNI_2UI,
+    GLC_UNI_3UI,
+    GLC_UNI_4UI,
+    GLC_UNI_MAT2,
+    GLC_UNI_MAT3
 };
-typedef struct {
-    uint8_t  op, n, extra;
-    uint32_t u0, u1, u2, u3;
-    uint32_t f[16];
-} gl_batch_cmd;
-static uint8_t      g_batch_vbuf[GL_BATCH_VBYTES];
-static gl_batch_cmd g_batch_cmds[GL_BATCH_CMDS];
-static uint32_t     g_batch_n, g_batch_vring_base, g_batch_vused, g_batch_vring_gen;
-static uint32_t     g_batch_flushes, g_batch_queued, g_batch_merged, g_batch_subdatas_saved;
-static int          g_batch_mode = -1;
-static int batch_mode(void) {
+
+static uint8_t  g_vstage[GL_VSTAGE_BYTES];
+static uint32_t g_cmd[GL_CMD_WORDS];
+static uint32_t g_cmd_n;
+static uint32_t g_vstage_vring_base, g_vstage_used, g_vstage_vring_gen;
+static uint32_t g_last_draw_pos = 0xffffffffu, g_last_draw_v0, g_last_draw_ibo;
+static uint32_t g_last_op, g_last_op_pos;
+static uint32_t g_batch_flushes, g_batch_queued, g_batch_merged, g_batch_subdatas_saved, g_batch_cmds_exec, g_batch_peephole;
+static int      g_batch_mode = -1;
+
+static inline int cmd_batch_on(void) {
     if (g_batch_mode < 0) {
         const char *e = getenv("ISAAC_GL_BATCH");
         g_batch_mode = (e && *e == '0') ? 0 : 1;
     }
-    return g_batch_mode && attr_mode() >= 2 && quad_mode();
+    return g_batch_mode;
 }
-int isaac_gl_batch_active(void) { return g_batch_n != 0u; }
-static void bind_array_buffer(GLuint buf);
-void isaac_gl_flush_batch(void) {
-    if (!g_batch_n) return;
-    if (g_batch_vused) {
-        bind_array_buffer(g_vring.buf);
-        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)g_batch_vring_base, (GLsizeiptr)g_batch_vused, g_batch_vbuf);
+static inline int quad_batch_on(void) {
+    return cmd_batch_on() && attr_mode() >= 2 && quad_mode();
+}
+int isaac_gl_batch_active(void) { return g_cmd_n != 0u || g_vstage_used != 0u; }
+
+EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
+                                     const uint8_t *vstage_ptr, uint32_t vstage_used,
+                                     uint32_t vbuf_rebind,
+                                     const uint32_t *cmd_ptr, uint32_t cmd_words), {
+    var gl = GLctx;
+    var bufs = GL.buffers;
+    if (vstage_used) {
+        if (vbuf_rebind) gl.bindBuffer(0x8892, bufs[vbuf_id] || null);
+        gl.bufferSubData(0x8892, vring_base >>> 0, HEAPU8, vstage_ptr >>> 0, vstage_used >>> 0);
     }
-    const uint32_t n = g_batch_n;
-    g_batch_n = 0u;
-    g_batch_vused = 0u;
-    for (uint32_t i = 0; i < n; ++i) {
-        const gl_batch_cmd *c = &g_batch_cmds[i];
-        switch (c->op) {
-        case GLB_DRAW_QUAD:
-            if (g_bound_ibo != c->u3) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->u3); g_bound_ibo = c->u3; }
-            glDrawElements(c->u0, (GLsizei)c->u1, c->u2, (const void *)(uintptr_t)c->f[0]);
-            break;
-        case GLB_ACTIVE_TEX:
-            glActiveTexture(c->u0);
-            break;
-        case GLB_BIND_TEX:
-            glBindTexture(c->u0, c->u1);
-            break;
-        case GLB_USE_PROG:
-            glUseProgram(c->u0);
-            break;
-        case GLB_BLEND_EQ:
-            glBlendEquation(c->u0);
-            break;
-        case GLB_BLEND_FUNC:
-            glBlendFuncSeparate(c->u0, c->u1, c->u2, c->u3);
-            break;
-        case GLB_UNI_1I:
-            glUniform1i((GLint)c->u0, (GLint)c->u1);
-            break;
-        case GLB_UNI_FV:
-            if (c->n == 1u) glUniform1fv((GLint)c->u0, 1, (const GLfloat *)c->f);
-            else if (c->n == 2u) glUniform2fv((GLint)c->u0, 1, (const GLfloat *)c->f);
-            else if (c->n == 3u) glUniform3fv((GLint)c->u0, 1, (const GLfloat *)c->f);
-            else glUniform4fv((GLint)c->u0, 1, (const GLfloat *)c->f);
-            break;
-        case GLB_UNI_MAT4:
-            glUniformMatrix4fv((GLint)c->u0, 1, (GLboolean)c->extra, (const GLfloat *)c->f);
-            break;
-        case GLB_CAP:
-            if (c->extra) glEnable(c->u0);
-            else glDisable(c->u0);
+    if (!cmd_words) return;
+    var u32 = HEAPU32, i32 = HEAP32, f32 = HEAPF32;
+    var p = cmd_ptr >>> 2;
+    var end = p + (cmd_words >>> 0);
+    var progs = GL.programs, texs = GL.textures, fbos = GL.framebuffers, rbs = GL.renderbuffers;
+    var curProg = gl.currentProgram;
+    var curUlocs = curProg ? curProg.uniformLocsById : null;
+    while (p < end) {
+        var op = u32[p++];
+        switch (op) {
+        case 1: { /* GLC_DRAW_ELEM */
+            var mode = u32[p++], count = i32[p++], ty = u32[p++], off = u32[p++];
+            gl.drawElements(mode, count, ty, off);
             break;
         }
+        case 2: { /* GLC_BIND_BUF */
+            var tgt = u32[p++], id = u32[p++];
+            gl.bindBuffer(tgt, bufs[id] || null);
+            break;
+        }
+        case 3: { /* GLC_ATTRIB_PTR */
+            var idx = u32[p++], sz = i32[p++], ty = u32[p++], norm = u32[p++], str = i32[p++], off = u32[p++];
+            gl.vertexAttribPointer(idx, sz, ty, norm !== 0, str, off);
+            break;
+        }
+        case 4: /* GLC_ENABLE_ATTR */
+            gl.enableVertexAttribArray(u32[p++]);
+            break;
+        case 5: /* GLC_DISABLE_ATTR */
+            gl.disableVertexAttribArray(u32[p++]);
+            break;
+        case 6: /* GLC_ACTIVE_TEX */
+            gl.activeTexture(u32[p++]);
+            break;
+        case 7: { /* GLC_BIND_TEX */
+            var tgt = u32[p++], id = u32[p++];
+            gl.bindTexture(tgt, texs[id] || null);
+            break;
+        }
+        case 8: { /* GLC_USE_PROG */
+            var id = u32[p++];
+            curProg = progs[id] || null;
+            gl.useProgram(curProg);
+            gl.currentProgram = curProg;
+            curUlocs = curProg ? curProg.uniformLocsById : null;
+            break;
+        }
+        case 9: /* GLC_BLEND_EQ */
+            gl.blendEquation(u32[p++]);
+            break;
+        case 10: { /* GLC_BLEND_FUNC */
+            var sr = u32[p++], dr = u32[p++], sa = u32[p++], da = u32[p++];
+            gl.blendFuncSeparate(sr, dr, sa, da);
+            break;
+        }
+        case 11: /* GLC_ENABLE_CAP */
+            gl.enable(u32[p++]);
+            break;
+        case 12: /* GLC_DISABLE_CAP */
+            gl.disable(u32[p++]);
+            break;
+        case 13: { /* GLC_VIEWPORT */
+            var vx = i32[p++], vy = i32[p++], vw = i32[p++], vh = i32[p++];
+            gl.viewport(vx, vy, vw, vh);
+            break;
+        }
+        case 14: { /* GLC_CLEAR_COLOR */
+            var cr = f32[p++], cg = f32[p++], cb = f32[p++], ca = f32[p++];
+            gl.clearColor(cr, cg, cb, ca);
+            break;
+        }
+        case 15: /* GLC_CLEAR_DEPTH */
+            gl.clearDepth(f32[p++]);
+            break;
+        case 16: /* GLC_CLEAR */
+            gl.clear(u32[p++]);
+            break;
+        case 17: /* GLC_CULL_FACE */
+            gl.cullFace(u32[p++]);
+            break;
+        case 18: /* GLC_DEPTH_FUNC */
+            gl.depthFunc(u32[p++]);
+            break;
+        case 19: { /* GLC_BIND_FBO */
+            var tgt = u32[p++], id = u32[p++];
+            gl.bindFramebuffer(tgt, fbos[id] || null);
+            break;
+        }
+        case 20: { /* GLC_BIND_RB */
+            var tgt = u32[p++], id = u32[p++];
+            gl.bindRenderbuffer(tgt, rbs[id] || null);
+            break;
+        }
+        case 21: { /* GLC_FBO_TEX2D */
+            var tgt = u32[p++], att = u32[p++], tt = u32[p++], tid = u32[p++], lvl = i32[p++];
+            gl.framebufferTexture2D(tgt, att, tt, texs[tid] || null, lvl);
+            break;
+        }
+        case 22: { /* GLC_FBO_RB */
+            var tgt = u32[p++], att = u32[p++], rbt = u32[p++], rid = u32[p++];
+            gl.framebufferRenderbuffer(tgt, att, rbt, rbs[rid] || null);
+            break;
+        }
+        case 23: { /* GLC_TEX_PARAMI */
+            var tgt = u32[p++], pn = u32[p++], pv = i32[p++];
+            gl.texParameteri(tgt, pn, pv);
+            break;
+        }
+        case 24: { /* GLC_UNI_1I */
+            var loc = i32[p++], v0 = i32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform1i(ul === undefined ? null : ul, v0);
+            break;
+        }
+        case 25: { /* GLC_UNI_1F */
+            var loc = i32[p++], f0 = f32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform1f(ul === undefined ? null : ul, f0);
+            break;
+        }
+        case 26: { /* GLC_UNI_2F */
+            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform2f(ul === undefined ? null : ul, f0, f1);
+            break;
+        }
+        case 27: { /* GLC_UNI_3F */
+            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++], f2 = f32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform3f(ul === undefined ? null : ul, f0, f1, f2);
+            break;
+        }
+        case 28: { /* GLC_UNI_4F */
+            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++], f2 = f32[p++], f3 = f32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform4f(ul === undefined ? null : ul, f0, f1, f2, f3);
+            break;
+        }
+        case 29: { /* GLC_UNI_MAT4 */
+            var loc = i32[p++], tr = u32[p++] !== 0;
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniformMatrix4fv(ul === undefined ? null : ul, tr, f32, p, 16);
+            p += 16;
+            break;
+        }
+        case 30: { /* GLC_UNI_2I */
+            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform2i(ul === undefined ? null : ul, v0, v1);
+            break;
+        }
+        case 31: { /* GLC_UNI_3I */
+            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++], v2 = i32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform3i(ul === undefined ? null : ul, v0, v1, v2);
+            break;
+        }
+        case 32: { /* GLC_UNI_4I */
+            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++], v2 = i32[p++], v3 = i32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform4i(ul === undefined ? null : ul, v0, v1, v2, v3);
+            break;
+        }
+        case 33: { /* GLC_UNI_1UI */
+            var loc = i32[p++], v0 = u32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform1ui(ul === undefined ? null : ul, v0);
+            break;
+        }
+        case 34: { /* GLC_UNI_2UI */
+            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform2ui(ul === undefined ? null : ul, v0, v1);
+            break;
+        }
+        case 35: { /* GLC_UNI_3UI */
+            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++], v2 = u32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform3ui(ul === undefined ? null : ul, v0, v1, v2);
+            break;
+        }
+        case 36: { /* GLC_UNI_4UI */
+            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++], v2 = u32[p++], v3 = u32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniform4ui(ul === undefined ? null : ul, v0, v1, v2, v3);
+            break;
+        }
+        case 37: { /* GLC_UNI_MAT2 */
+            var loc = i32[p++], tr = u32[p++] !== 0;
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniformMatrix2fv(ul === undefined ? null : ul, tr, f32, p, 4);
+            p += 4;
+            break;
+        }
+        case 38: { /* GLC_UNI_MAT3 */
+            var loc = i32[p++], tr = u32[p++] !== 0;
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            gl.uniformMatrix3fv(ul === undefined ? null : ul, tr, f32, p, 9);
+            p += 9;
+            break;
+        }
+        default:
+            return;
+        }
     }
+});
+
+void isaac_gl_flush_batch(void) {
+    if (!g_cmd_n && !g_vstage_used) return;
+    const uint32_t words = g_cmd_n;
+    const uint32_t vused = g_vstage_used;
+    const uint32_t vbase = g_vstage_vring_base;
+    uint32_t rebind = 0u;
+    if (vused && g_gl_bound_vbo != g_vring.buf) {
+        rebind = 1u;
+        g_gl_bound_vbo = g_vring.buf;
+        g_bound_vbo = g_vring.buf;
+    }
+    g_cmd_n = 0u;
+    g_vstage_used = 0u;
+    g_last_draw_pos = 0xffffffffu;
+    g_last_op = 0u;
+    isaac_gl_exec_batch_js(g_vring.buf, vbase, g_vstage, vused, rebind, g_cmd, words);
     ++g_batch_flushes;
+    g_batch_cmds_exec += words;
 }
-static gl_batch_cmd *batch_push_state(uint8_t op) {
-    if (!g_batch_n) return NULL;
-    if (g_batch_n >= GL_BATCH_CMDS - 1u) { isaac_gl_flush_batch(); return NULL; }
-    gl_batch_cmd *c = &g_batch_cmds[g_batch_n++];
-    c->op = op;
-    return c;
+
+static inline void cmd_ensure(uint32_t need) {
+    if (g_cmd_n + need > GL_CMD_WORDS) isaac_gl_flush_batch();
 }
+static inline void cmd_note_non_draw(uint32_t op, uint32_t pos) {
+    g_last_draw_pos = 0xffffffffu;
+    g_last_op = op;
+    g_last_op_pos = pos;
+}
+
 int isaac_gl_batch_active_tex(uint32_t unit) {
-    gl_batch_cmd *c = batch_push_state(GLB_ACTIVE_TEX);
-    if (!c) return 0;
-    c->u0 = unit; return 1;
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_ACTIVE_TEX) { g_cmd[g_last_op_pos + 1u] = unit; ++g_batch_peephole; return 1; }
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_ACTIVE_TEX; g_cmd[pos + 1u] = unit;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_ACTIVE_TEX, pos);
+    return 1;
 }
 int isaac_gl_batch_bind_tex(uint32_t target, uint32_t name) {
-    gl_batch_cmd *c = batch_push_state(GLB_BIND_TEX);
-    if (!c) return 0;
-    c->u0 = target; c->u1 = name; return 1;
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_BIND_TEX && g_cmd[g_last_op_pos + 1u] == target) {
+        g_cmd[g_last_op_pos + 2u] = name; ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(3u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BIND_TEX; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = name;
+    g_cmd_n = pos + 3u; cmd_note_non_draw(GLC_BIND_TEX, pos);
+    return 1;
 }
 int isaac_gl_batch_use_prog(uint32_t prog) {
-    gl_batch_cmd *c = batch_push_state(GLB_USE_PROG);
-    if (!c) return 0;
-    c->u0 = prog; return 1;
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_USE_PROG) { g_cmd[g_last_op_pos + 1u] = prog; ++g_batch_peephole; return 1; }
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_USE_PROG; g_cmd[pos + 1u] = prog;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_USE_PROG, pos);
+    return 1;
 }
 int isaac_gl_batch_blend_eq(uint32_t mode) {
-    gl_batch_cmd *c = batch_push_state(GLB_BLEND_EQ);
-    if (!c) return 0;
-    c->u0 = mode; return 1;
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_BLEND_EQ) { g_cmd[g_last_op_pos + 1u] = mode; ++g_batch_peephole; return 1; }
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BLEND_EQ; g_cmd[pos + 1u] = mode;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_BLEND_EQ, pos);
+    return 1;
 }
 int isaac_gl_batch_blend_func(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da) {
-    gl_batch_cmd *c = batch_push_state(GLB_BLEND_FUNC);
-    if (!c) return 0;
-    c->u0 = sr; c->u1 = dr; c->u2 = sa; c->u3 = da; return 1;
-}
-int isaac_gl_batch_uni_1i(int32_t loc, int32_t val) {
-    gl_batch_cmd *c = batch_push_state(GLB_UNI_1I);
-    if (!c) return 0;
-    c->u0 = (uint32_t)loc; c->u1 = (uint32_t)val; return 1;
-}
-int isaac_gl_batch_uni_fv(int32_t loc, uint8_t n, const void *vals) {
-    gl_batch_cmd *c = batch_push_state(GLB_UNI_FV);
-    if (!c) return 0;
-    c->u0 = (uint32_t)loc; c->n = n; memcpy(c->f, vals, (size_t)n * 4u); return 1;
-}
-int isaac_gl_batch_uni_mat4(int32_t loc, uint8_t transpose, const void *vals) {
-    gl_batch_cmd *c = batch_push_state(GLB_UNI_MAT4);
-    if (!c) return 0;
-    c->u0 = (uint32_t)loc; c->extra = transpose; memcpy(c->f, vals, 64u); return 1;
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_BLEND_FUNC) {
+        g_cmd[g_last_op_pos + 1u] = sr; g_cmd[g_last_op_pos + 2u] = dr;
+        g_cmd[g_last_op_pos + 3u] = sa; g_cmd[g_last_op_pos + 4u] = da;
+        ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(5u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BLEND_FUNC; g_cmd[pos + 1u] = sr; g_cmd[pos + 2u] = dr; g_cmd[pos + 3u] = sa; g_cmd[pos + 4u] = da;
+    g_cmd_n = pos + 5u; cmd_note_non_draw(GLC_BLEND_FUNC, pos);
+    return 1;
 }
 int isaac_gl_batch_cap(uint32_t cap, uint8_t on) {
-    gl_batch_cmd *c = batch_push_state(GLB_CAP);
-    if (!c) return 0;
-    c->u0 = cap; c->extra = on; return 1;
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    uint32_t op = on ? GLC_ENABLE_CAP : GLC_DISABLE_CAP;
+    g_cmd[pos] = op; g_cmd[pos + 1u] = cap;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(op, pos);
+    return 1;
+}
+int isaac_gl_batch_viewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_VIEWPORT && (int32_t)w >= 0 && (int32_t)h >= 0) {
+        g_cmd[g_last_op_pos + 1u] = x; g_cmd[g_last_op_pos + 2u] = y;
+        g_cmd[g_last_op_pos + 3u] = w; g_cmd[g_last_op_pos + 4u] = h;
+        ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(5u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_VIEWPORT; g_cmd[pos + 1u] = x; g_cmd[pos + 2u] = y; g_cmd[pos + 3u] = w; g_cmd[pos + 4u] = h;
+    g_cmd_n = pos + 5u; cmd_note_non_draw(GLC_VIEWPORT, pos);
+    return 1;
+}
+int isaac_gl_batch_clear_color(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_CLEAR_COLOR) {
+        g_cmd[g_last_op_pos + 1u] = r; g_cmd[g_last_op_pos + 2u] = g;
+        g_cmd[g_last_op_pos + 3u] = b; g_cmd[g_last_op_pos + 4u] = a;
+        ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(5u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_CLEAR_COLOR; g_cmd[pos + 1u] = r; g_cmd[pos + 2u] = g; g_cmd[pos + 3u] = b; g_cmd[pos + 4u] = a;
+    g_cmd_n = pos + 5u; cmd_note_non_draw(GLC_CLEAR_COLOR, pos);
+    return 1;
+}
+int isaac_gl_batch_clear_depth(uint32_t d_bits) {
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_CLEAR_DEPTH) { g_cmd[g_last_op_pos + 1u] = d_bits; ++g_batch_peephole; return 1; }
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_CLEAR_DEPTH; g_cmd[pos + 1u] = d_bits;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_CLEAR_DEPTH, pos);
+    return 1;
+}
+int isaac_gl_batch_clear(uint32_t mask) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_CLEAR; g_cmd[pos + 1u] = mask;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_CLEAR, pos);
+    return 1;
+}
+int isaac_gl_batch_cull_face(uint32_t mode) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_CULL_FACE; g_cmd[pos + 1u] = mode;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_CULL_FACE, pos);
+    return 1;
+}
+int isaac_gl_batch_depth_func(uint32_t func) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_DEPTH_FUNC; g_cmd[pos + 1u] = func;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(GLC_DEPTH_FUNC, pos);
+    return 1;
+}
+int isaac_gl_batch_bind_fbo(uint32_t target, uint32_t name) {
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_BIND_FBO && g_cmd[g_last_op_pos + 1u] == target) {
+        g_cmd[g_last_op_pos + 2u] = name; ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(3u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BIND_FBO; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = name;
+    g_cmd_n = pos + 3u; cmd_note_non_draw(GLC_BIND_FBO, pos);
+    return 1;
+}
+int isaac_gl_batch_bind_rb(uint32_t target, uint32_t name) {
+    if (!cmd_batch_on()) return 0;
+    if (g_last_op == GLC_BIND_RB && g_cmd[g_last_op_pos + 1u] == target) {
+        g_cmd[g_last_op_pos + 2u] = name; ++g_batch_peephole; return 1;
+    }
+    cmd_ensure(3u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BIND_RB; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = name;
+    g_cmd_n = pos + 3u; cmd_note_non_draw(GLC_BIND_RB, pos);
+    return 1;
+}
+int isaac_gl_batch_fbo_tex2d(uint32_t target, uint32_t attach, uint32_t textarget, uint32_t tex, int32_t level) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(6u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_FBO_TEX2D; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = attach;
+    g_cmd[pos + 3u] = textarget; g_cmd[pos + 4u] = tex; g_cmd[pos + 5u] = (uint32_t)level;
+    g_cmd_n = pos + 6u; cmd_note_non_draw(GLC_FBO_TEX2D, pos);
+    return 1;
+}
+int isaac_gl_batch_fbo_rb(uint32_t target, uint32_t attach, uint32_t rb_target, uint32_t rb) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(5u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_FBO_RB; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = attach;
+    g_cmd[pos + 3u] = rb_target; g_cmd[pos + 4u] = rb;
+    g_cmd_n = pos + 5u; cmd_note_non_draw(GLC_FBO_RB, pos);
+    return 1;
+}
+int isaac_gl_batch_tex_parami(uint32_t target, uint32_t pname, int32_t param) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(4u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_TEX_PARAMI; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = pname; g_cmd[pos + 3u] = (uint32_t)param;
+    g_cmd_n = pos + 4u; cmd_note_non_draw(GLC_TEX_PARAMI, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_1i(int32_t loc, int32_t val) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(3u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_UNI_1I; g_cmd[pos + 1u] = (uint32_t)loc; g_cmd[pos + 2u] = (uint32_t)val;
+    g_cmd_n = pos + 3u; cmd_note_non_draw(GLC_UNI_1I, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_fv(int32_t loc, uint8_t n, const void *vals) {
+    if (!cmd_batch_on() || n < 1u || n > 4u) return 0;
+    cmd_ensure(2u + (uint32_t)n);
+    uint32_t pos = g_cmd_n;
+    uint32_t op = (uint32_t)(GLC_UNI_1F + (n - 1u));
+    g_cmd[pos] = op; g_cmd[pos + 1u] = (uint32_t)loc;
+    memcpy(&g_cmd[pos + 2u], vals, (size_t)n * 4u);
+    g_cmd_n = pos + 2u + (uint32_t)n; cmd_note_non_draw(op, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_iv(int32_t loc, uint8_t n, const void *vals) {
+    if (!cmd_batch_on() || n < 1u || n > 4u) return 0;
+    if (n == 1u) { int32_t v; memcpy(&v, vals, 4u); return isaac_gl_batch_uni_1i(loc, v); }
+    cmd_ensure(2u + (uint32_t)n);
+    uint32_t pos = g_cmd_n;
+    uint32_t op = (uint32_t)(GLC_UNI_2I + (n - 2u));
+    g_cmd[pos] = op; g_cmd[pos + 1u] = (uint32_t)loc;
+    memcpy(&g_cmd[pos + 2u], vals, (size_t)n * 4u);
+    g_cmd_n = pos + 2u + (uint32_t)n; cmd_note_non_draw(op, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_uiv(int32_t loc, uint8_t n, const void *vals) {
+    if (!cmd_batch_on() || n < 1u || n > 4u) return 0;
+    cmd_ensure(2u + (uint32_t)n);
+    uint32_t pos = g_cmd_n;
+    uint32_t op = (uint32_t)(GLC_UNI_1UI + (n - 1u));
+    g_cmd[pos] = op; g_cmd[pos + 1u] = (uint32_t)loc;
+    memcpy(&g_cmd[pos + 2u], vals, (size_t)n * 4u);
+    g_cmd_n = pos + 2u + (uint32_t)n; cmd_note_non_draw(op, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_mat4(int32_t loc, uint8_t transpose, const void *vals) {
+    if (!cmd_batch_on()) return 0;
+    cmd_ensure(19u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_UNI_MAT4; g_cmd[pos + 1u] = (uint32_t)loc; g_cmd[pos + 2u] = transpose ? 1u : 0u;
+    memcpy(&g_cmd[pos + 3u], vals, 64u);
+    g_cmd_n = pos + 19u; cmd_note_non_draw(GLC_UNI_MAT4, pos);
+    return 1;
+}
+int isaac_gl_batch_uni_mat_sq(int32_t loc, uint8_t dim, uint8_t transpose, const void *vals) {
+    if (!cmd_batch_on() || (dim != 2u && dim != 3u)) return 0;
+    uint32_t nw = (uint32_t)dim * (uint32_t)dim;
+    uint32_t op = (dim == 2u) ? GLC_UNI_MAT2 : GLC_UNI_MAT3;
+    cmd_ensure(3u + nw);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = op; g_cmd[pos + 1u] = (uint32_t)loc; g_cmd[pos + 2u] = transpose ? 1u : 0u;
+    memcpy(&g_cmd[pos + 3u], vals, (size_t)nw * 4u);
+    g_cmd_n = pos + 3u + nw; cmd_note_non_draw(op, pos);
+    return 1;
+}
+static inline void cmd_push_bind_buf(uint32_t target, uint32_t buf) {
+    cmd_ensure(3u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_BIND_BUF; g_cmd[pos + 1u] = target; g_cmd[pos + 2u] = buf;
+    g_cmd_n = pos + 3u; cmd_note_non_draw(GLC_BIND_BUF, pos);
+}
+static inline void cmd_push_attrib_enable(uint32_t idx, uint8_t on) {
+    cmd_ensure(2u);
+    uint32_t pos = g_cmd_n;
+    uint32_t op = on ? GLC_ENABLE_ATTR : GLC_DISABLE_ATTR;
+    g_cmd[pos] = op; g_cmd[pos + 1u] = idx;
+    g_cmd_n = pos + 2u; cmd_note_non_draw(op, pos);
+}
+static inline void cmd_push_attrib_ptr(uint32_t idx, GLint size, GLenum type, GLboolean norm, GLsizei stride, uint32_t off) {
+    cmd_ensure(7u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_ATTRIB_PTR;
+    g_cmd[pos + 1u] = idx; g_cmd[pos + 2u] = (uint32_t)size; g_cmd[pos + 3u] = type;
+    g_cmd[pos + 4u] = norm ? 1u : 0u; g_cmd[pos + 5u] = (uint32_t)stride; g_cmd[pos + 6u] = off;
+    g_cmd_n = pos + 7u; cmd_note_non_draw(GLC_ATTRIB_PTR, pos);
 }
 #else
 void isaac_gl_flush_batch(void) {}
@@ -415,8 +873,9 @@ void isaac_gl_flush_batch(void) {}
 int isaac_gl_attr_deferred(GLuint index) { return attr_mode() >= 1 && index < ISAAC_MAX_ATTRIBS; }
 
 static void bind_array_buffer(GLuint buf) {
-    if (attr_mode() >= 1 && g_bound_vbo == buf) { ++g_skip_bind; return; }
+    if (attr_mode() >= 1 && g_gl_bound_vbo == buf) { ++g_skip_bind; g_bound_vbo = buf; return; }
     glBindBuffer(GL_ARRAY_BUFFER, buf);
+    g_gl_bound_vbo = buf;
     g_bound_vbo = buf;
 }
 /* at a draw: the engine's enable set, sent as the difference */
@@ -469,6 +928,8 @@ void isaac_gl_reset_state(void) {
     memset(&g_iring, 0, sizeof g_iring);
     g_idx_valid = 0;
     g_bound_vbo = 0;
+    g_gl_bound_vbo = 0;
+    g_bound_ibo = 0;
     memset(g_gl_attr_on, 0, sizeof g_gl_attr_on);
     memset(g_gl_ptr, 0, sizeof g_gl_ptr);
     memset(&g_seg, 0, sizeof g_seg);
@@ -570,8 +1031,37 @@ static uint32_t scan_indices(uint32_t indices_va, GLsizei count, GLenum type,
         if (quad) {
             const uint32_t p0 = g_quad_pat[0], p1 = g_quad_pat[1], p2 = g_quad_pat[2],
                            p3 = g_quad_pat[3], p4 = g_quad_pat[4], p5 = g_quad_pat[5];
+            uint32_t pm = p0;
+            if (p1 > pm) pm = p1;
+            if (p2 > pm) pm = p2;
+            if (p3 > pm) pm = p3;
+            if (p4 > pm) pm = p4;
+            if (p5 > pm) pm = p5;
             GLsizei i = 0;
-            for (uint32_t base = 0u; i < count; i += 6, base += 4u) {
+            uint32_t base = 0u;
+#ifdef __wasm_simd128__
+            if (count >= 24) {
+                const uint16_t q0 = (uint16_t)p0, q1 = (uint16_t)p1, q2 = (uint16_t)p2,
+                               q3 = (uint16_t)p3, q4 = (uint16_t)p4, q5 = (uint16_t)p5;
+                v128_t e0 = wasm_i16x8_make(q0, q1, q2, q3, q4, q5, (uint16_t)(q0 + 4u), (uint16_t)(q1 + 4u));
+                v128_t e1 = wasm_i16x8_make((uint16_t)(q2 + 4u), (uint16_t)(q3 + 4u), (uint16_t)(q4 + 4u), (uint16_t)(q5 + 4u),
+                                            (uint16_t)(q0 + 8u), (uint16_t)(q1 + 8u), (uint16_t)(q2 + 8u), (uint16_t)(q3 + 8u));
+                v128_t e2 = wasm_i16x8_make((uint16_t)(q4 + 8u), (uint16_t)(q5 + 8u), (uint16_t)(q0 + 12u), (uint16_t)(q1 + 12u),
+                                            (uint16_t)(q2 + 12u), (uint16_t)(q3 + 12u), (uint16_t)(q4 + 12u), (uint16_t)(q5 + 12u));
+                const v128_t step = wasm_i16x8_splat(16);
+                for (; i + 24 <= count && base + 15u <= 65535u; i += 24, base += 16u) {
+                    v128_t c0 = wasm_i16x8_eq(wasm_v128_load(p + i), e0);
+                    v128_t c1 = wasm_i16x8_eq(wasm_v128_load(p + i + 8), e1);
+                    v128_t c2 = wasm_i16x8_eq(wasm_v128_load(p + i + 16), e2);
+                    if (!wasm_i16x8_all_true(wasm_v128_and(wasm_v128_and(c0, c1), c2))) break;
+                    e0 = wasm_i16x8_add(e0, step);
+                    e1 = wasm_i16x8_add(e1, step);
+                    e2 = wasm_i16x8_add(e2, step);
+                }
+                if (base > 0u) maxi = pm + base - 4u;
+            }
+#endif
+            for (; i < count; i += 6, base += 4u) {
                 uint32_t v0 = p[i], v1 = p[i + 1], v2 = p[i + 2],
                          v3 = p[i + 3], v4 = p[i + 4], v5 = p[i + 5];
                 if (v0 != p0 + base || v1 != p1 + base || v2 != p2 + base ||
@@ -580,17 +1070,11 @@ static uint32_t scan_indices(uint32_t indices_va, GLsizei count, GLenum type,
                     for (; i < count; ++i) if (p[i] > maxi) maxi = p[i];
                     break;
                 }
-                uint32_t m = base + 3u;
+                uint32_t m = pm + base;
                 if (m > maxi) maxi = m;
             }
             if (quad) {
                 /* Exact max for canonical quad block (usually 4*q - 1, exact even if a vertex unused) */
-                uint32_t pm = p0;
-                if (p1 > pm) pm = p1;
-                if (p2 > pm) pm = p2;
-                if (p3 > pm) pm = p3;
-                if (p4 > pm) pm = p4;
-                if (p5 > pm) pm = p5;
                 maxi = pm + 4u * ((uint32_t)(count / 6) - 1u);
             }
         } else {
@@ -756,11 +1240,40 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
 }
 
 #ifdef ISAAC_WEB
-/* Attempt to queue a canonical quad draw into the deferred vertex upload +
- * command batch. Returns 1 if handled (queued/coalesced), 0 to fall back to
- * immediate upload+draw (after flushing any active batch). */
+static void sync_enables_batched(void) {
+    if (attr_mode() < 1) return;
+    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+        uint8_t want = (uint8_t)(g_attribs[i].enabled != 0);
+        if (g_gl_attr_on[i] == want) continue;
+        g_gl_attr_on[i] = want;
+        ++g_sent_enable;
+        cmd_push_attrib_enable(i, want);
+    }
+}
+
+static void point_attrib_batched(unsigned i, const attrib_state *a, uint32_t off) {
+    gl_ptr *p = &g_gl_ptr[i];
+    if (attr_mode() >= 1 && p->set && p->size == a->size && p->type == a->type && p->normalized == a->normalized
+        && p->stride == a->stride && p->off == off && p->buf == g_vring.buf) { ++g_skip_ptr; return; }
+    p->size = a->size; p->type = a->type; p->normalized = a->normalized; p->stride = a->stride;
+    p->off = off; p->buf = g_vring.buf;
+    switch (a->type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_INT: case GL_UNSIGNED_INT:
+    case GL_FLOAT: case GL_HALF_FLOAT: case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV:
+        p->set = a->size >= 1 && a->size <= 4 && a->stride >= 0 && a->stride <= 255
+              && off % type_size(a->type) == 0 && (uint32_t)a->stride % type_size(a->type) == 0; break;
+    default: p->set = 0; break;
+    }
+    ++g_sent_ptr;
+    cmd_push_attrib_ptr(i, a->size, a->type, a->normalized, a->stride, off);
+}
+
+/* Attempt to queue a canonical quad draw into the deferred vertex staging +
+ * linear-memory WebGL2 command buffer. Continues staging across layout changes,
+ * FBO switches, clears, and viewports until the ring wraps or staging fills.
+ * Returns 1 if handled (queued/coalesced), 0 to fall back to immediate draw. */
 static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t vertex_count) {
-    if (!batch_mode()) return 0;
+    if (!quad_batch_on()) return 0;
     uint32_t base = 0xFFFFFFFFu, top = 0u, mask = 0u;
     int any = 0, interleaved = 1;
     GLsizei stride0 = 0;
@@ -775,20 +1288,13 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
         if (lo < base) base = lo;
         if (hi > top) top = hi;
     }
-    if (!any || !interleaved || stride0 <= 0 || (stride0 & 3) != 0) return 0;
+    if (!any || !interleaved || stride0 <= 0 || stride0 > 255 || (stride0 & 3) != 0) return 0;
     if (vertex_count) base &= ~3u;
     if ((top - base) > (uint32_t)stride0 * vertex_count + 256u) return 0;
     const uint32_t bytes = top - base;
-    if (bytes == 0u || bytes > GL_BATCH_VBYTES) return 0;
+    if (bytes == 0u || bytes > GL_VSTAGE_BYTES) return 0;
 
-    /* If attribute enables changed since the previous queued draw, flush first. */
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
-        if (g_gl_attr_on[i] != (uint8_t)(g_attribs[i].enabled != 0)) {
-            isaac_gl_flush_batch();
-            break;
-        }
-    }
-    sync_enables();
+    if (g_cmd_n + 160u > GL_CMD_WORDS) isaac_gl_flush_batch();
 
     const uint32_t shift_limit = (type == GL_UNSIGNED_INT) ? (1u << 26) : 65536u;
     const int kb = (type == GL_UNSIGNED_INT) ? 1 : 0;
@@ -825,53 +1331,68 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     }
 
     if (!reused_seg) {
-        /* New base / ring wrap / layout change: flush old batch first, then
-         * establish the new still-pointer base without issuing glBufferSubData. */
-        isaac_gl_flush_batch();
-        if (!quad_ibo_ready(type, draw_quads)) return 0;
-        at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+        const uint32_t need = (bytes + 15u) & ~15u;
+        const uint32_t cand = g_vring.head;
+        int can_append = g_vring.buf && cand + need <= g_vring.cap
+            && g_quad_ibo[kb] && g_quad_quads[kb] >= draw_quads
+            && (!g_vstage_used || (g_vstage_vring_gen == g_vring.gen && cand >= g_vstage_vring_base
+                                   && (cand - g_vstage_vring_base) + bytes <= GL_VSTAGE_BYTES));
+        if (can_append) {
+            at = cand;
+            g_vring.head = at + need;
+            g_bound_vbo = g_vring.buf;
+        } else {
+            isaac_gl_flush_batch();
+            if (!quad_ibo_ready(type, draw_quads)) return 0;
+            at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+        }
+        sync_enables_batched();
         for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
             const attrib_state *a = &g_attribs[i];
             if (!a->enabled || !a->configured || !a->client_ptr) continue;
-            point_attrib(i, a, at + (a->client_ptr - base));
+            point_attrib_batched(i, a, at + (a->client_ptr - base));
             g_seg.rel[i] = a->client_ptr - base;
         }
         g_seg.valid = 1; g_seg.gen = g_vring.gen; g_seg.base = at; g_seg.mask = mask; g_seg.stride = stride0;
         ++g_seg_moves;
         v0 = 0u;
     } else {
-        if (g_batch_n > 0u &&
-            (g_batch_vring_gen != g_vring.gen || at < g_batch_vring_base ||
-             (at - g_batch_vring_base) + bytes > GL_BATCH_VBYTES ||
-             g_batch_n >= GL_BATCH_CMDS - 1u)) {
+        if (g_vstage_used > 0u &&
+            (g_vstage_vring_gen != g_vring.gen || at < g_vstage_vring_base ||
+             (at - g_vstage_vring_base) + bytes > GL_VSTAGE_BYTES)) {
             isaac_gl_flush_batch();
         }
         g_vring.head = at + ((bytes + 15u) & ~15u);
+        sync_enables_batched();
         ++g_seg_draws;
     }
 
-    int had_batch = (g_batch_n != 0u);
-    if (!had_batch) {
-        g_batch_vring_base = at;
-        g_batch_vused = 0u;
-        g_batch_vring_gen = g_vring.gen;
+    int had_vstage = (g_vstage_used != 0u);
+    if (!had_vstage) {
+        g_vstage_vring_base = at;
+        g_vstage_used = 0u;
+        g_vstage_vring_gen = g_vring.gen;
     }
-    const uint32_t rel = at - g_batch_vring_base;
-    if (rel > g_batch_vused) memset(g_batch_vbuf + g_batch_vused, 0, rel - g_batch_vused);
-    memcpy(g_batch_vbuf + rel, isaac_g(base), bytes);
-    g_batch_vused = rel + bytes;
+    const uint32_t rel = at - g_vstage_vring_base;
+    if (rel > g_vstage_used) memset(g_vstage + g_vstage_used, 0, rel - g_vstage_used);
+    memcpy(g_vstage + rel, isaac_g(base), bytes);
+    g_vstage_used = rel + bytes;
     g_vertex_bytes += bytes;
 
     const GLuint ibo = g_quad_ibo[kb];
+    if (g_bound_ibo != ibo) {
+        cmd_push_bind_buf(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        g_bound_ibo = ibo;
+    }
     const uint32_t ioff = (v0 / 4u) * 6u * type_size(type);
     /* Coalesce adjacent identical-state GL_TRIANGLES quad draws when vertices are
      * contiguous in the static quad IBO. */
-    if (had_batch && mode == 4u && vertex_count == draw_quads * 4u) {
-        gl_batch_cmd *prev = &g_batch_cmds[g_batch_n - 1u];
-        if (prev->op == GLB_DRAW_QUAD && prev->u0 == mode && prev->u2 == type && prev->u3 == ibo &&
-            prev->f[1] + (prev->u1 / 6u) * 4u == v0 &&
-            prev->f[1] / 4u + (prev->u1 + (uint32_t)count) / 6u <= g_quad_quads[kb]) {
-            prev->u1 += (uint32_t)count;
+    if (g_last_draw_pos != 0xffffffffu && mode == 4u && vertex_count == draw_quads * 4u) {
+        uint32_t *prev = &g_cmd[g_last_draw_pos];
+        if (prev[0] == GLC_DRAW_ELEM && prev[1] == mode && prev[3] == type && g_last_draw_ibo == ibo &&
+            g_last_draw_v0 + (prev[2] / 6u) * 4u == v0 &&
+            g_last_draw_v0 / 4u + (prev[2] + (uint32_t)count) / 6u <= g_quad_quads[kb]) {
+            prev[2] += (uint32_t)count;
             ++g_batch_merged;
             ++g_batch_subdatas_saved;
             ++g_batch_queued;
@@ -879,18 +1400,40 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
             return 1;
         }
     }
-    gl_batch_cmd *c = &g_batch_cmds[g_batch_n++];
-    c->op = GLB_DRAW_QUAD;
-    c->u0 = mode;
-    c->u1 = (uint32_t)count;
-    c->u2 = type;
-    c->u3 = ibo;
-    c->f[0] = ioff;
-    c->f[1] = v0;
-    if (had_batch) ++g_batch_subdatas_saved;
+    cmd_ensure(5u);
+    uint32_t pos = g_cmd_n;
+    g_cmd[pos] = GLC_DRAW_ELEM;
+    g_cmd[pos + 1u] = mode;
+    g_cmd[pos + 2u] = (uint32_t)count;
+    g_cmd[pos + 3u] = type;
+    g_cmd[pos + 4u] = ioff;
+    g_cmd_n = pos + 5u;
+    g_last_draw_pos = pos;
+    g_last_draw_v0 = v0;
+    g_last_draw_ibo = ibo;
+    g_last_op = GLC_DRAW_ELEM;
+    g_last_op_pos = pos;
+    if (had_vstage) ++g_batch_subdatas_saved;
     ++g_batch_queued;
     ++g_draws; ++g_quad_draws;
     return 1;
+}
+
+/* Direct canonical quad draw for native QuadBatch::Flush (0x00a67bd0): skips
+ * index scanning when the static quad IBO matches {0, 2, 1, 1, 2, 3}. */
+int isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type) {
+    if (!quads) return 1;
+    if (!quad_mode() || type != GL_UNSIGNED_SHORT) return 0;
+    if (!g_quad_pat_set) {
+        g_quad_pat[0] = 0u; g_quad_pat[1] = 2u; g_quad_pat[2] = 1u;
+        g_quad_pat[3] = 1u; g_quad_pat[4] = 2u; g_quad_pat[5] = 3u;
+        g_quad_pat_set = 1;
+    } else if (g_quad_pat[0] != 0u || g_quad_pat[1] != 2u || g_quad_pat[2] != 1u ||
+               g_quad_pat[3] != 1u || g_quad_pat[4] != 2u || g_quad_pat[5] != 3u) {
+        return 0;
+    }
+    ensure_buffers();
+    return try_batch_quad_draw(mode, (GLsizei)(quads * 6u), type, quads * 4u);
 }
 #endif
 
@@ -987,9 +1530,10 @@ void isaac_gl_report(void) {
               "%u enable/disable sent; %u draws on the still pointers, %u new bases",
               attr_mode(), g_skip_bind, g_skip_ptr, g_sent_ptr, g_sent_enable, g_seg_draws, g_seg_moves);
 #ifdef ISAAC_WEB
-    if (g_batch_queued)
-        isaac_log("[isaac][gl] deferred quad batch (ISAAC_GL_BATCH=%d): %u draws batched in %u flushes, "
-                  "%u bufferSubData skipped, %u drawElements merged",
-                  batch_mode(), g_batch_queued, g_batch_flushes, g_batch_subdatas_saved, g_batch_merged);
+    if (g_batch_queued || g_batch_flushes)
+        isaac_log("[isaac][gl] WebGL2 cmd-buffer batch (ISAAC_GL_BATCH=%d): %u draws batched in %u flushes "
+                  "(%u cmd words, %u peephole), %u bufferSubData skipped, %u drawElements merged",
+                  cmd_batch_on(), g_batch_queued, g_batch_flushes, g_batch_cmds_exec, g_batch_peephole,
+                  g_batch_subdatas_saved, g_batch_merged);
 #endif
 }

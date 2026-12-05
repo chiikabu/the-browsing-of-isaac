@@ -512,7 +512,8 @@ static struct {
 static unsigned g_thr_n;
 static int g_thr_running;                 /* the round-12 inline runner */
 static jmp_buf g_slice_jmp;
-static int g_slicing;
+int g_isaac_threads_slicing = 0;
+#define g_slicing g_isaac_threads_slicing
 static unsigned g_slice_cur;
 static uint32_t g_slice_cs_last;
 static unsigned g_slice_cs_repeat;
