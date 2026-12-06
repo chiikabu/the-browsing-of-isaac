@@ -462,4 +462,34 @@ test('R32: boot_web.mjs wires Module.isaacFloorHint, window.isaacPreloadStats, a
   assert.ok(b.includes('bg.prioritize(matched.all)'), 'packDownloader.prioritize wired on floor hint');
   assert.ok(b.includes('packedMods.warmFloor(matched.lazy, { maxBytes: pb.modWarmBytes, maxPacks: pb.modWarmMaxPacks, delayMs: 150 })'), 'packedMods.warmFloor caps to <= 4 floor-ranked lazy packs with 150 ms spacing');
   assert.ok(b.includes('_isaacGlDripStats'), 'glDrip telemetry surfaced from host_preload.c');
+  assert.ok(b.includes('const TRAIL_STREAM_KEY = \'isaac-trail-stream\';'), 'boot_web.mjs keys persisted trails by Stream B identity');
+  assert.ok(b.includes('createStageTrails(undefined, { stream: streamBId })'), 'stageTrails keyed by Stream B ID');
+});
+
+test('R34: createStageTrails invalidates stale r14b trails automatically when Stream B release ID changes', () => {
+  const store = makeMemoryStorage();
+  // Simulate a returning R32/R33 player with unversioned r14b stage trails in localStorage
+  store.setItem(STAGE_TRAILS_KEY, JSON.stringify({
+    v: 1,
+    stages: { '1:0': [['resources/packed/afterbirthp.a', 440000000, 1048576]] },
+  }));
+
+  // Opening with R34 Stream B ID discards stale unversioned r14b trails
+  const r34 = createStageTrails(store, { stream: 'r34b:abc123' });
+  assert.deepEqual(r34.get('1:0'), [], 'unversioned r14b trail discarded on r34b upgrade');
+  assert.equal(r34.stats().stream, 'r34b:abc123');
+
+  // Recording & flushing persists the r34b stream tag and reloads on next r34b visit
+  r34.enter('1:0');
+  r34.record('resources/packed/afterbirthp.a', 1048576, 1048576);
+  assert.equal(r34.flush(), true);
+  const saved = JSON.parse(store.getItem(STAGE_TRAILS_KEY));
+  assert.equal(saved.stream, 'r34b:abc123');
+
+  const r34Again = createStageTrails(store, { stream: 'r34b:abc123' });
+  assert.deepEqual(r34Again.get('1:0'), [['resources/packed/afterbirthp.a', 1048576, 1048576]], 'matching Stream B ID preserves trails');
+
+  // Future Stream B change (r36b) automatically invalidates r34b trails
+  const r36 = createStageTrails(store, { stream: 'r36b:def456' });
+  assert.deepEqual(r36.get('1:0'), [], 'new Stream B ID discards stale r34b trails');
 });

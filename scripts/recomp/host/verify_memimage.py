@@ -13,13 +13,18 @@ Run:  python scripts/recomp/host/verify_memimage.py
 """
 
 import json
+import sqlite3
 import struct
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pe import PE, OUT_DIR, hexva  # noqa: E402
-from memimage import DROP_SECTIONS  # noqa: E402
+from pe import PE, OUT_DIR, REPO_ROOT, hexva  # noqa: E402
+from memimage import (  # noqa: E402
+    DROP_SECTIONS,
+    find_rdata_strip_ranges,
+    find_text_keep_ranges,
+)
 
 # Constants host_boot.c hard-codes. If the image and the header disagree the
 # boot path reads garbage, so they are checked against the PE here.
@@ -108,15 +113,71 @@ def main():
         failures.append("segmented image: %s" % e)
     checks.append(segmented_check)
 
-    # 1. every section's raw bytes appear at its VA
+    # 1. every section's expected bytes appear at its VA (and stripped/dropped spans are zero)
+    text_keep, text_groups = find_text_keep_ranges(pe)
+    rdata_strip = find_rdata_strip_ranges(pe)
     for s in pe.sections:
         if s.name in DROP_SECTIONS:
-            got = rd(base + s.rva, min(64, s.raw_size))
-            ok = got is None or all(b == 0 for b in got)
+            got = rd(base + s.rva, s.raw_size)
+            ok = got is not None and not any(got)
             checks.append({"check": "dropped section is absent/zero",
-                           "section": s.name, "ok": ok})
+                           "section": s.name, "bytes": s.raw_size, "ok": ok})
             if not ok:
                 failures.append("%s should have been dropped" % s.name)
+            continue
+        if s.name == ".text":
+            want = bytearray(s.raw_size)
+            slo = base + s.rva
+            shi = slo + s.raw_size
+            kept = 0
+            for a, b in text_keep:
+                ca, cb = max(a, slo), min(b, shi)
+                if cb > ca:
+                    off = ca - slo
+                    want[off:off + (cb - ca)] = pe.data[s.raw_offset + off:s.raw_offset + off + (cb - ca)]
+                    kept += cb - ca
+            got = rd(base + s.rva, s.raw_size)
+            ok = got is not None and got == bytes(want)
+            checks.append({"check": "stripped .text matches carve-out mask",
+                           "section": s.name, "keptBytes": kept,
+                           "keptSpans": len(text_keep), "ok": ok})
+            if not ok:
+                failures.append(".text bytes differ from expected carve-out mask")
+            # Cross-check against pe-index.sqlite jtabs when available
+            sql_hits = list((REPO_ROOT / "output" / "decomp").rglob("pe-index.sqlite"))
+            if sql_hits:
+                con = sqlite3.connect(str(sql_hits[0]))
+                jtabs = con.execute("SELECT start, end FROM seg WHERE kind='jtab' ORDER BY start").fetchall()
+                con.close()
+                jbad = 0
+                for ja, jb in jtabs:
+                    want_j = pe.read_at_rva(ja - base, jb - ja)
+                    got_j = rd(ja, jb - ja)
+                    if got_j != want_j:
+                        jbad += 1
+                checks.append({"check": "pe-index jtabs preserved verbatim",
+                               "section": s.name, "tables": len(jtabs), "bad": jbad, "ok": jbad == 0})
+                if jbad:
+                    failures.append("%d pe-index jtabs corrupted in stripped .text" % jbad)
+            continue
+        if s.name == ".rdata":
+            want = bytearray(pe.data[s.raw_offset:s.raw_offset + s.raw_size])
+            slo = base + s.rva
+            shi = slo + s.raw_size
+            zeroed = 0
+            for a, b in rdata_strip:
+                ca, cb = max(a, slo), min(b, shi)
+                if cb > ca:
+                    off = ca - slo
+                    want[off:off + (cb - ca)] = b"\0" * (cb - ca)
+                    zeroed += cb - ca
+            got = rd(base + s.rva, s.raw_size)
+            ok = got is not None and got == bytes(want)
+            checks.append({"check": ".rdata live bytes intact & loader tail zeroed",
+                           "section": s.name, "bytes": s.raw_size - zeroed,
+                           "loaderStrippedBytes": zeroed, "ok": ok})
+            if not ok:
+                failures.append(".rdata bytes differ from expected live+zeroed mask")
             continue
         want = pe.data[s.raw_offset:s.raw_offset + s.raw_size]
         got = rd(base + s.rva, s.raw_size)

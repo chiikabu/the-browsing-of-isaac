@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createPackStore, createPackedMods, packedBudget, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
-         seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET,
+         seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET, decodeAudioWav,
          createPackDownloader, packedWords, jsdelivrFallbacks, fetchMod, fetchCatalogueList } from '../scripts/recomp/web/mods.mjs';
 import { deflateRawSync } from 'node:zlib';
 
@@ -987,4 +987,98 @@ test('Release 30b: jsDelivr 403 instant fallback (raw.githubusercontent -> fastl
   const b = src('boot_web.mjs');
   assert.ok(b.includes('return got.then(put).catch((e) => failRead(src, off, len, e.message));'), 'put(b) throws are caught cleanly');
   assert.equal((b.match(/packedMods\.warm\(/g) || []).length, 1, 'warm() runs at most once (not again at frame 600 during gameplay)');
+});
+
+test('R34: IMPK codec 2 rehydrates compressed 16-bit PCM WAVs with header, exact size, post-data trailer, and stream-once chunking', async () => {
+  // Build a stereo 16-bit 44100 Hz WAV with a pre-data LIST chunk AND a post-data INFO trailer
+  const ch = 2, rate = 44100, frames = 128;
+  const fmt = Buffer.alloc(24);
+  fmt.write('fmt ', 0); fmt.writeUInt32LE(16, 4); fmt.writeUInt16LE(1, 8); fmt.writeUInt16LE(ch, 10);
+  fmt.writeUInt32LE(rate, 12); fmt.writeUInt32LE(rate * ch * 2, 16); fmt.writeUInt16LE(ch * 2, 20); fmt.writeUInt16LE(16, 22);
+  const preList = Buffer.concat([Buffer.from('LIST'), Buffer.from([8, 0, 0, 0]), Buffer.from('INFO1234')]);
+  const pcmLen = frames * ch * 2;
+  const pcm = Buffer.alloc(pcmLen);
+  const planes = [new Float32Array(frames), new Float32Array(frames)];
+  for (let i = 0; i < frames; i++) {
+    const l = ((i * 521) % 40000) - 20000;
+    const r = -(((i * 317) % 40000) - 20000);
+    pcm.writeInt16LE(l, i * 4);
+    pcm.writeInt16LE(r, i * 4 + 2);
+    planes[0][i] = l < 0 ? l / 32768 : l / 32767;
+    planes[1][i] = r < 0 ? r / 32768 : r / 32767;
+  }
+  const trailer = Buffer.concat([Buffer.from('smpl'), Buffer.from([4, 0, 0, 0]), Buffer.from([9, 8, 7, 6])]);
+  const dataHdr = Buffer.concat([Buffer.from('data'), Buffer.alloc(4)]);
+  dataHdr.writeUInt32LE(pcmLen, 4);
+  const riffHdr = Buffer.alloc(12);
+  riffHdr.write('RIFF', 0);
+  riffHdr.writeUInt32LE(4 + fmt.length + preList.length + dataHdr.length + pcmLen + trailer.length, 4);
+  riffHdr.write('WAVE', 8);
+  const fullWav = Buffer.concat([riffHdr, fmt, preList, dataHdr, pcm, trailer]);
+  const hdrLen = riffHdr.length + fmt.length + preList.length + dataHdr.length;
+  const hdr = new Uint8Array(fullWav.subarray(0, hdrLen));
+
+  // Pack codec 2 payload: [u32 trailerLen | trailer | fakeEncodedAudio]
+  const encodedAudio = Buffer.from('FAKE_MP3_OR_FLAC_PAYLOAD');
+  const tLenBuf = Buffer.alloc(4); tLenBuf.writeUInt32LE(trailer.length, 0);
+  const stored = Buffer.concat([tLenBuf, trailer, encodedAudio]);
+
+  // 1. Direct decodeAudioWav test
+  let decodeCalls = 0;
+  const fakeDecode = async (audioBytes, meta) => {
+    decodeCalls += 1;
+    assert.deepEqual(Buffer.from(audioBytes), encodedAudio, 'decoder receives exact encoded audio slice');
+    assert.deepEqual(meta, { channels: ch, sampleRate: rate });
+    return { numberOfChannels: ch, length: frames, getChannelData: (c) => planes[c] };
+  };
+  const rebuilt = await decodeAudioWav(hdr, new Uint8Array(stored), fullWav.length, fakeDecode);
+  assert.equal(rebuilt.length, fullWav.length, 'rebuilt WAV matches exact index byte size');
+  assert.deepEqual(Buffer.from(rebuilt), fullWav, 'header, interleaved 16-bit PCM, and post-data trailer round-trip bit-exactly');
+
+  // 2. Full createPackedMods + parseIndex integration: header read is sync from mod.heads,
+  //    body read decodes once and serves sequential chunked preads synchronously from lastStream!
+  const makePack = (body) => {
+    const bytes = Buffer.concat([Buffer.from('IMPK\x01\x00\x00\x00'), body]);
+    const name = `${createHash('sha256').update(bytes).digest('hex').slice(0, 20)}.bin`;
+    return { name, bytes };
+  };
+  const headsPack = makePack(Buffer.from(hdr));
+  const wavPack = makePack(stored);
+  const byName = new Map([[headsPack.name, headsPack.bytes], [wavPack.name, wavPack.bytes]]);
+  const store = createPackStore({
+    caches: null, retries: 0,
+    fetch: async (url) => {
+      const b = byName.get(url.split('/').pop());
+      return b ? new Response(b, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  const ix = parseIndex(JSON.stringify({
+    v: 1,
+    packs: [[headsPack.name, headsPack.bytes.length, 'eager'], [wavPack.name, wavPack.bytes.length, 'wav']],
+    f: [['resources/sfx/boss_roar.wav', fullWav.length, 1, 8, stored.length, 2, '0123456789abcdef', hdrLen]],
+    alias: [],
+    heads: [0, 8, hdrLen],
+  }));
+  decodeCalls = 0;
+  const pm = createPackedMods({ store, decodeAudio: fakeDecode });
+  await pm.add('ff', 'https://cdn.example/pk', ix);
+
+  // Boot header scan: synchronous from mod.heads, 0 audio decodes!
+  const syncHdr = pm.pread('mods/ff/resources/sfx/boss_roar.wav', 0, hdrLen);
+  assert.ok(syncHdr instanceof Uint8Array, 'WAV header pread answers synchronously from mod.heads');
+  assert.deepEqual(Buffer.from(syncHdr), fullWav.subarray(0, hdrLen));
+  assert.equal(decodeCalls, 0, 'header read never decodes codec 2 audio body');
+
+  // Sequential chunked body reads: 1st async decode, 2nd & 3rd sync from lastStream, dropped at EOF
+  const chunk1 = await pm.pread('mods/ff/resources/sfx/boss_roar.wav', hdrLen, 128);
+  assert.equal(decodeCalls, 1);
+  assert.deepEqual(Buffer.from(chunk1), fullWav.subarray(hdrLen, hdrLen + 128));
+  const chunk2 = pm.pread('mods/ff/resources/sfx/boss_roar.wav', hdrLen + 128, fullWav.length - (hdrLen + 128));
+  assert.ok(chunk2 instanceof Uint8Array, 'subsequent chunk reads synchronously from lastStream');
+  assert.deepEqual(Buffer.from(chunk2), fullWav.subarray(hdrLen + 128));
+  assert.equal(decodeCalls, 1, 'sequential chunked reads never re-decode codec 2 audio');
+
+  // 3. parseIndex rejects unknown codec or codec 2 without WAV header
+  assert.throws(() => parseIndex(JSON.stringify({ v: 1, packs: [[wavPack.name, wavPack.bytes.length, 'wav']], f: [['a.wav', 100, 0, 8, 20, 9, '', 44]], heads: [0, 8, 44] })), /unsupported pack codec/);
+  assert.throws(() => parseIndex(JSON.stringify({ v: 1, packs: [[wavPack.name, wavPack.bytes.length, 'wav']], f: [['a.wav', 100, 0, 8, 20, 2, '', 0]], heads: null })), /codec 2 requires WAV header/);
 });

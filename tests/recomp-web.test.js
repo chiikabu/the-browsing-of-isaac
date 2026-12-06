@@ -1075,3 +1075,18 @@ test('R33 smoothness: cached canvasRect, onKey canvas fast-path, fps-viewer unch
   assert.ok(play.includes('hooks.onDone = handleDone;'), 'play.mjs wires hooks.onDone for zero-poll completion handling');
   assert.ok(play.includes('if (gameReady) stopReadyTimer();'), 'play.mjs clears the 500 ms readiness timer once gameReady is true');
 });
+
+test('R34: play.html uses 4 pixel-exact lossless WebP data URIs and page_assets.py encodes deterministic MP3 menu sounds', () => {
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  assert.ok(!html.includes(']]>'), 'play.html has no XML CDATA terminator');
+  assert.equal((html.match(/data:image\/png;base64,/g) || []).length, 0, 'play.html has no leftover PNG data URIs');
+  const webps = [...html.matchAll(/data:image\/webp;base64,([A-Za-z0-9+/=]+)/g)];
+  assert.equal(webps.length, 4, 'play.html carries all 4 inline lossless WebP assets');
+  for (const m of webps) {
+    const buf = Buffer.from(m[1], 'base64');
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(buf.subarray(8, 16).toString('ascii'), 'WEBPVP8L', 'inline WebP is lossless VP8L');
+  }
+  const pa = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'page_assets.py'), 'utf8');
+  assert.ok(pa.includes('def encode_menu_sound_mp3(') && pa.includes('-c:a", "libmp3lame", "-q:a", "4"'), 'page_assets.py encodes menu WAVs to universal MP3 VBR -q:a 4');
+});

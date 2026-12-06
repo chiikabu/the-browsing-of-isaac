@@ -136,7 +136,10 @@ LDFLAGS = [
     # limit, in Binaryen's own size measure (expression nodes), a part stays a
     # function of its own, is compiled when it is first reached, and is
     # optimised on its own.
-    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=2000",
+    # Release 34: add --merge-similar-functions (deduplicates C++ template /
+    # luabridge lifted functions >32 KB apart: -5.9 MB raw / -224 KB deflate-9
+    # without changing hot-code optimization) and strip linker metadata sections.
+    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=2000,--merge-similar-functions,--strip-producers,--strip-target-features",
     # The wasm memory is committed the moment it is created, so INITIAL_MEMORY is
     # resident bytes on every machine that opens the page; growing it later
     # reallocates and copies the whole heap (round 15e: a 200-s play run managed
@@ -287,7 +290,14 @@ def main():
         # gameplay, which is what makes a browser demo of more than a few
         # hundred frames practical at all.
         BOOT_OUT = OUT_LIFT / ("boot-web-fast" if args.web else "boot-fast")
-        LIFT_CFLAGS = ["-O3", "-w", "-DRECOMP_MEM_CHECK=0", "-DRECOMP_CALL_IC=1"]
+        # Release 34: -mllvm -inline-threshold=45 keeps 1-instruction recomp_rt.h
+        # helpers (recomp_popcount8/32, MEMR/W) inlined inside __attribute__((minsize))
+        # cold functions while keeping all 1,391 hot functions at full -O3.
+        LIFT_CFLAGS = ["-O3", "-mllvm", "-inline-threshold=45", "-w", "-DRECOMP_MEM_CHECK=0", "-DRECOMP_CALL_IC=1"]
+        if args.web:
+            # Release 34: drop Emscripten ASSERTIONS=1 runtime checks/strings in
+            # shipping web --fast builds (-55..70 KB off boot.mjs / index.html).
+            LDFLAGS = ["-sASSERTIONS=0" if f == "-sASSERTIONS=1" else f for f in LDFLAGS]
         # Round 58: the host TUs at -O3 too. They were -O1 beside -O3 lifted
         # code, and the host is a quarter to a third of the loading window
         # (the decoders, the GL emulation) and of a play frame.
@@ -352,11 +362,19 @@ def main():
         patched |= set(apply_split_giants(lift_dir))
         # Round 96: the EIP/FS_OFFSET spill and reload lines go last, after the
         # passes whose old text may contain them (lift_patches.apply_call_slim).
-        from lift_patches import apply_call_slim, apply_ret_eip  # noqa: E402
+        from lift_patches import (apply_call_slim, apply_ret_eip,  # noqa: E402
+                                  apply_dead_pending, apply_cold_minsize,
+                                  apply_cold_no_ic)
         patched |= set(apply_call_slim(lift_dir))
         # Round 101: and the one EIP store the host does read goes back, on the
         # ret's own line (the replay after a guest longjmp or a C++ catch).
         patched |= set(apply_ret_eip(lift_dir))
+        # Release 34: strip provably-dead recomp_jmp_pending checks, tag cold
+        # lifted functions with __attribute__((minsize)), and suppress per-site
+        # RECOMP_CALL_IC expansion in cold functions.
+        patched |= set(apply_dead_pending(lift_dir))
+        patched |= set(apply_cold_minsize(lift_dir))
+        patched |= set(apply_cold_no_ic(lift_dir))
         print("lift-patches: %d TU(s) rewritten" % len(patched))
 
     BOOT_OUT.mkdir(parents=True, exist_ok=True)

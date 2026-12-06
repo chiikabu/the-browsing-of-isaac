@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive as ar
+import png_opt
 
 BLOCK_BYTES = ar.BLOCK          # the format's 0x400 decode window
 BUDGET_ALL = 1 << 30            # a budget no block can spend: static Huffman wherever it fits  # noqa: E402
@@ -55,11 +57,11 @@ def sniff(data: bytes) -> str:
     if data[:8] == PNG_MAGIC:
         return "png"
     if data[:4] == b"OggS":
-        head = data[:128]
-        if b"vorbis" in head:
-            return "ogg-vorbis"
-        if b"theora" in head:
+        head = data[:4096]
+        if b"\x80theora" in head or b"theora" in data[:128]:
             return "ogv-theora"
+        if b"vorbis" in data[:128]:
+            return "ogg-vorbis"
         return "ogg"
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return "wav"
@@ -201,38 +203,91 @@ def _png_check(orig: bytes, new: bytes, reduce: bool = False) -> str:
 
 _PNG_LEVEL = 4
 _PNG_REDUCE = False
+_PNG_STRIP_ANCILLARY = False
+_PNG_OPTIMIZE_ALPHA = False
+_PNG_USE_ZOPFLI = True
+_PNG_ZOPFLI_ITERS = 5
+_PNG_ZOPFLI_MAX = 32768
+_PNG_BACKEND = "auto"
+
+
+def _has_oxipng() -> bool:
+    try:
+        import oxipng  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 def _png_worker(task):
     idx, data = task
-    import oxipng
-    try:
-        out = oxipng.optimize_from_memory(
-            data, level=_PNG_LEVEL, deflate=oxipng.Deflaters.libdeflater(12), strip=oxipng.StripChunks.none(),
-            bit_depth_reduction=False,          # 8-bit components only (the engine's loader)
-            color_type_reduction=_PNG_REDUCE,   # RGBA -> RGB where the alpha is opaque
-            palette_reduction=False, grayscale_reduction=False,   # the loader refuses both
-            interlace=None, optimize_alpha=False, fix_errors=False)
-    except Exception as ex:
-        return idx, None, "oxipng error: %s" % ex
-    status = _png_check(data, out, _PNG_REDUCE)
+    use_oxipng = (
+        _PNG_BACKEND == "oxipng"
+        or (_PNG_BACKEND == "auto" and not _PNG_STRIP_ANCILLARY and not _PNG_OPTIMIZE_ALPHA and _has_oxipng())
+    )
+    if use_oxipng:
+        import oxipng
+        try:
+            out = oxipng.optimize_from_memory(
+                data, level=_PNG_LEVEL, deflate=oxipng.Deflaters.libdeflater(12),
+                strip=oxipng.StripChunks.all() if _PNG_STRIP_ANCILLARY else oxipng.StripChunks.none(),
+                bit_depth_reduction=False,          # 8-bit components only (the engine's loader)
+                color_type_reduction=_PNG_REDUCE,   # RGBA -> RGB where the alpha is opaque
+                palette_reduction=False, grayscale_reduction=False,   # the loader refuses both
+                interlace=None, optimize_alpha=_PNG_OPTIMIZE_ALPHA, fix_errors=False)
+        except Exception as ex:
+            return idx, None, "oxipng error: %s" % ex
+        status = png_opt.verify_png_rgba(
+            data, out, optimize_alpha=_PNG_OPTIMIZE_ALPHA, kage_strict=True,
+            allow_color_change=_PNG_REDUCE, check_gamma=not _PNG_STRIP_ANCILLARY,
+        )
+        if status != "ok":
+            return idx, None, status
+        if len(out) >= len(data):
+            return idx, None, "not smaller"
+        return idx, out, "ok"
+
+    out, status = png_opt.optimize_png_bytes(
+        data,
+        strip_ancillary=_PNG_STRIP_ANCILLARY,
+        optimize_alpha=_PNG_OPTIMIZE_ALPHA,
+        use_zopfli=_PNG_USE_ZOPFLI,
+        zopfli_iters=_PNG_ZOPFLI_ITERS,
+        zopfli_max_bytes=_PNG_ZOPFLI_MAX,
+        kage_strict=True,
+        allow_drop_opaque_alpha=_PNG_REDUCE,
+        verify=True,
+    )
     if status != "ok":
         return idx, None, status
-    if len(out) >= len(data):
-        return idx, None, "not smaller"
     return idx, out, "ok"
 
 
-def _png_init(level, reduce):
+def _png_init(level, reduce, strip_ancillary, optimize_alpha, use_zopfli, zopfli_iters, zopfli_max, backend):
     """A pool worker is a fresh process: it does not inherit the module globals set above."""
-    global _PNG_LEVEL, _PNG_REDUCE
-    _PNG_LEVEL, _PNG_REDUCE = level, reduce
+    global _PNG_LEVEL, _PNG_REDUCE, _PNG_STRIP_ANCILLARY, _PNG_OPTIMIZE_ALPHA
+    global _PNG_USE_ZOPFLI, _PNG_ZOPFLI_ITERS, _PNG_ZOPFLI_MAX, _PNG_BACKEND
+    _PNG_LEVEL = level
+    _PNG_REDUCE = reduce
+    _PNG_STRIP_ANCILLARY = strip_ancillary
+    _PNG_OPTIMIZE_ALPHA = optimize_alpha
+    _PNG_USE_ZOPFLI = use_zopfli
+    _PNG_ZOPFLI_ITERS = zopfli_iters
+    _PNG_ZOPFLI_MAX = zopfli_max
+    _PNG_BACKEND = backend
 
 
 def cmd_png(args) -> int:
-    global _PNG_LEVEL, _PNG_REDUCE
+    global _PNG_LEVEL, _PNG_REDUCE, _PNG_STRIP_ANCILLARY, _PNG_OPTIMIZE_ALPHA
+    global _PNG_USE_ZOPFLI, _PNG_ZOPFLI_ITERS, _PNG_ZOPFLI_MAX, _PNG_BACKEND
     _PNG_LEVEL = args.level
     _PNG_REDUCE = bool(getattr(args, "reduce", False))
+    _PNG_STRIP_ANCILLARY = bool(getattr(args, "strip_ancillary", False))
+    _PNG_OPTIMIZE_ALPHA = bool(getattr(args, "optimize_alpha", False))
+    _PNG_USE_ZOPFLI = not bool(getattr(args, "no_zopfli", False))
+    _PNG_ZOPFLI_ITERS = int(getattr(args, "zopfli_iters", 5))
+    _PNG_ZOPFLI_MAX = int(getattr(args, "zopfli_max_bytes", 32768))
+    _PNG_BACKEND = getattr(args, "backend", "auto")
     t0 = time.time()
     with ar.Archive(args.archive) as a:
         tasks = []
@@ -248,8 +303,12 @@ def cmd_png(args) -> int:
         statuses: dict[str, int] = {}
         failures = []
         if tasks:
+            initargs = (
+                _PNG_LEVEL, _PNG_REDUCE, _PNG_STRIP_ANCILLARY, _PNG_OPTIMIZE_ALPHA,
+                _PNG_USE_ZOPFLI, _PNG_ZOPFLI_ITERS, _PNG_ZOPFLI_MAX, _PNG_BACKEND,
+            )
             with ProcessPoolExecutor(max_workers=args.jobs, initializer=_png_init,
-                                     initargs=(args.level, _PNG_REDUCE)) as ex:
+                                     initargs=initargs) as ex:
                 for idx, out, status in ex.map(_png_worker, tasks, chunksize=4):
                     statuses[status] = statuses.get(status, 0) + 1
                     if out is not None:
@@ -267,6 +326,7 @@ def cmd_png(args) -> int:
         rep = {"archive": os.path.basename(args.archive), "out": args.out, "version": a.version, "entries": a.count,
                "png_entries": len(tasks), "png_replaced": len(replaced), "png_bytes_before": png_before,
                "png_bytes_after": png_after, "file_before": len(a.buf), "file_after": r["size"],
+               "strip_ancillary": _PNG_STRIP_ANCILLARY, "optimize_alpha": _PNG_OPTIMIZE_ALPHA,
                "statuses": statuses, "failures": failures, "level": args.level, "seconds": round(time.time() - t0, 1)}
     print("%s: %d PNG entries, %d replaced; PNG bytes %s -> %s (%.1f%%); file %s -> %s (%.1f%%); statuses %s; %d identity failures; %.0f s" % (
         rep["archive"], rep["png_entries"], rep["png_replaced"], human(png_before), human(png_after),
@@ -281,10 +341,169 @@ def cmd_png(args) -> int:
 # music
 # ---------------------------------------------------------------------------
 
+def _find_tool(name: str) -> str:
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    suffix = ".exe" if os.name == "nt" else ""
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", name + suffix)
+    if os.path.isfile(cand):
+        return cand
+    return name
+
+
 def ffprobe(path: str) -> dict:
-    r = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+    r = subprocess.run([_find_tool("ffprobe"), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
                        capture_output=True, text=True)
     return json.loads(r.stdout or "{}")
+
+
+def _ogv_worker(task):
+    idx, data, vq, aq = task
+    ffmpeg_bin = _find_tool("ffmpeg")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.ogv")
+        dst = os.path.join(td, "out.ogv")
+        with open(src, "wb") as f:
+            f.write(data)
+        p1 = ffprobe(src)
+        streams1 = p1.get("streams") or []
+        v1 = next((s for s in streams1 if s.get("codec_type") == "video"), None)
+        a1 = next((s for s in streams1 if s.get("codec_type") == "audio"), None)
+        if not v1 or v1.get("codec_name") != "theora":
+            return idx, None, "not theora: %s" % (v1.get("codec_name") if v1 else "none"), {}
+
+        has_skeleton = any(s.get("codec_type") == "data" for s in streams1)
+        dur1 = float((p1.get("format") or {}).get("duration") or v1.get("duration") or 0)
+        vdur1 = float(v1.get("duration") or dur1 or 0)
+        adur1 = float(a1.get("duration") or 0) if a1 is not None else 0.0
+        cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-c:v", "libtheora", "-q:v", str(vq), "-pix_fmt", "yuv420p"]
+        if a1 is not None:
+            cmd += ["-map", "0:a:0", "-c:a", "libvorbis", "-q:a", str(aq)]
+        if dur1 > 0:
+            cmd += ["-t", "%.6f" % dur1]
+        cmd.append(dst)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            return idx, None, "ffmpeg: %s" % r.stderr.strip()[:200], {}
+        out = open(dst, "rb").read()
+        p2 = ffprobe(dst)
+        streams2 = p2.get("streams") or []
+        v2 = next((s for s in streams2 if s.get("codec_type") == "video"), None)
+        a2 = next((s for s in streams2 if s.get("codec_type") == "audio"), None)
+        dur2 = float((p2.get("format") or {}).get("duration") or (v2.get("duration") if v2 else 0) or 0)
+        vdur2 = float(v2.get("duration") or dur2 or 0) if v2 is not None else 0.0
+        adur2 = float(a2.get("duration") or 0) if a2 is not None else 0.0
+        info = {
+            "width": v1.get("width"), "height": v1.get("height"),
+            "fps": v1.get("r_frame_rate"),
+            "audio_rate": a1.get("sample_rate") if a1 else None,
+            "audio_channels": a1.get("channels") if a1 else None,
+            "duration": dur1, "duration_after": dur2,
+            "video_duration": vdur1, "video_duration_after": vdur2,
+            "audio_duration": adur1, "audio_duration_after": adur2,
+            "before": len(data), "after": len(out),
+        }
+        if not v2 or v2.get("codec_name") != "theora":
+            return idx, None, "output missing theora video", info
+        if v2.get("width") != v1.get("width") or v2.get("height") != v1.get("height"):
+            return idx, None, "dimensions changed %sx%s -> %sx%s" % (
+                v1.get("width"), v1.get("height"), v2.get("width"), v2.get("height")), info
+        if a1 is not None:
+            if not a2 or a2.get("codec_name") != "vorbis":
+                return idx, None, "output missing vorbis audio", info
+            if a2.get("sample_rate") != a1.get("sample_rate") or a2.get("channels") != a1.get("channels"):
+                return idx, None, "audio format changed", info
+            if adur1 > 0 and abs(adur1 - adur2) > 0.25:
+                return idx, None, "audio duration drift %.3f s" % (adur2 - adur1), info
+        if has_skeleton:
+            # Ogg Skeleton (`fishead`) containers can declare a metadata duration longer
+            # than the final video frame when trailing hold frames precede the audio end.
+            if vdur1 > 0 and vdur2 < vdur1 * 0.85:
+                return idx, None, "video truncated %.2fs -> %.2fs" % (vdur1, vdur2), info
+        elif dur1 > 0 and abs(dur1 - dur2) > 0.25:
+            return idx, None, "duration drift %.3f s" % (dur2 - dur1), info
+        if len(out) >= len(data):
+            return idx, None, "not smaller", info
+        return idx, out, "ok", info
+
+
+def cmd_ogv(args) -> int:
+    """Re-encode Ogg Theora/Vorbis cutscene entries (`.ogv`) inside a KAGE archive (Release 34)."""
+    t0 = time.time()
+    src_arc = ar.Archive(args.source) if getattr(args, "source", None) else None
+    from_source = 0
+    with ar.Archive(args.archive) as a:
+        tasks = []
+        for e in a.entries:
+            if e.size < 32:
+                continue
+            se = src_arc.by_key.get(e.key) if src_arc is not None else None
+            if se is not None:
+                # Quick sniff on source before decoding whole large entry
+                head = src_arc.decode(se)[:4096]
+                if sniff(head) != "ogv-theora":
+                    continue
+                data = src_arc.decode(se)
+                from_source += 1
+            else:
+                off, ln = a.raw_extent(e)
+                if a.version == 0:
+                    probe_n = min(ln, 4096) & ~3
+                    if probe_n < 32:
+                        continue
+                    head = ar.raw_decode(bytes(a.buf[off:off + probe_n]), e.h2, probe_n)
+                    if sniff(head) != "ogv-theora":
+                        continue
+                data = a.decode(e)
+                if sniff(data) != "ogv-theora":
+                    continue
+            tasks.append((e.index, data, args.vquality, args.aquality))
+
+        before = sum(len(d) for _i, d, _vq, _aq in tasks)
+        replaced: dict[int, bytes] = {}
+        statuses: dict[str, int] = {}
+        failures = []
+        infos: dict[int, dict] = {}
+        if tasks:
+            with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                for idx, out, status, info in ex.map(_ogv_worker, tasks):
+                    statuses[status] = statuses.get(status, 0) + 1
+                    infos[idx] = info
+                    if out is not None:
+                        replaced[idx] = out
+                    elif status != "not smaller":
+                        failures.append((idx, status))
+        after = before - sum(len(d) for i, d, _vq, _aq in tasks if i in replaced) + sum(len(v) for v in replaced.values())
+        items = []
+        for e in a.entries:
+            if e.index in replaced:
+                items.append({"h1": e.h1, "h2": e.h2, "data": replaced[e.index]})
+            else:
+                items.append({"h1": e.h1, "h2": e.h2, "src": a, "entry": e})
+        r = ar.write_archive(args.out, a.version, items, mode="auto")
+        rep = {
+            "archive": os.path.basename(args.archive), "out": args.out, "version": a.version,
+            "vquality": args.vquality, "aquality": args.aquality,
+            "source": args.source if src_arc is not None else None, "from_source": from_source,
+            "ogv_entries": len(tasks), "replaced": len(replaced),
+            "bytes_before": before, "bytes_after": after,
+            "file_before": len(a.buf), "file_after": r["size"],
+            "statuses": statuses, "failures": failures,
+            "seconds": round(time.time() - t0, 1),
+            "videos": [{"index": i, **infos.get(i, {})} for i, _d, _vq, _aq in tasks],
+        }
+    if src_arc is not None:
+        src_arc.close()
+    print("%s: %d OGV entries, %d replaced at q:v=%s q:a=%s; OGV bytes %s -> %s (%.1f%%); file %s -> %s (%.1f%%); statuses %s; %d failures; %.0f s" % (
+        rep["archive"], rep["ogv_entries"], rep["replaced"], args.vquality, args.aquality,
+        human(before), human(after), 100.0 * after / before if before else 0,
+        human(rep["file_before"]), human(rep["file_after"]),
+        100.0 * rep["file_after"] / rep["file_before"] if rep["file_before"] else 0,
+        statuses, len(failures), rep["seconds"]))
+    if args.json:
+        json.dump(rep, open(args.json, "w"), indent=1)
+    return 1 if failures else 0
 
 
 def _music_worker(task):
@@ -819,10 +1038,25 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_census)
     p = sub.add_parser("png"); p.add_argument("archive"); p.add_argument("out"); p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--reduce", action="store_true",
-                   help="let oxipng drop an opaque alpha channel (round 68). Measured at 0.00 %%: the engine's "
+                   help="let oxipng/png_opt drop an opaque alpha channel (round 68). Measured at 0.00 %%: the engine's "
                         "loader takes 8-bit RGB/RGBA only, so palette, greyscale and narrow depths are refused")
+    p.add_argument("--strip-ancillary", action="store_true",
+                   help="strip unused non-rendering PNG chunks (iCCP, iTXt, tEXt, cHRM, pHYs, gAMA, tIME)")
+    p.add_argument("--optimize-alpha", action="store_true",
+                   help="zero RGB under alpha==0 (100%% bit-exact GPU RGBA after isaac_fast_premultiply)")
+    p.add_argument("--no-zopfli", action="store_true", help="skip zopfli IDAT pass (zlib-9 + 6 filters only)")
+    p.add_argument("--zopfli-iters", type=int, default=5)
+    p.add_argument("--zopfli-max-bytes", type=int, default=32768)
+    p.add_argument("--backend", choices=("auto", "png_opt", "oxipng"), default="auto")
     p.add_argument("--level", type=int, default=4); p.add_argument("--json")
     p.set_defaults(fn=cmd_png)
+    p = sub.add_parser("ogv", help="re-encode Ogg Theora/Vorbis cutscenes (.ogv) with ffmpeg (Release 34)")
+    p.add_argument("archive"); p.add_argument("out")
+    p.add_argument("--vquality", default="6", help="libtheora -q:v quality (default 6)")
+    p.add_argument("--aquality", default="3", help="libvorbis -q:a quality (default 3)")
+    p.add_argument("--jobs", type=int, default=6); p.add_argument("--json")
+    p.add_argument("--source", help="archive to take pristine OGV bytes from (by key); the rest passes through from `archive`")
+    p.set_defaults(fn=cmd_ogv)
     p = sub.add_parser("music"); p.add_argument("archive"); p.add_argument("out"); p.add_argument("--music", required=True)
     p.add_argument("--quality", default="3"); p.add_argument("--jobs", type=int, default=6); p.add_argument("--json")
     p.add_argument("--source", help="archive to take the pristine music bytes from (by key); the rest passes through from `archive`")

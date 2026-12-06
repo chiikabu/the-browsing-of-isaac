@@ -554,6 +554,86 @@ async function streamed(bytes, format) {
 }
 export const gunzipBytes = (bytes) => streamed(bytes, 'gzip');
 export const inflateRawBytes = (bytes) => streamed(bytes, 'deflate-raw');
+
+// IMPK codec 2: compressed 16-bit PCM WAV body (stored as u32 LE trailerLen |
+// trailer | encodedAudio, e.g. MP3 VBR -q:a 4 or lossless FLAC -8), rehydrated
+// back to exact RIFF/WAVE bytes using the WAV header already held in `mod.heads`
+// and off-main-thread OfflineAudioContext.decodeAudioData() (universal across
+// Chrome, Edge, Firefox, Safari/iOS, file://, and about:srcdoc .svg builds).
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const audioDecodeCtxs = new Map();         // sampleRate -> OfflineAudioContext (capped to 8)
+function parseWavFmt(hdr) {
+  if (!hdr || hdr.length < 28 || hdr[0] !== 0x52 || hdr[1] !== 0x49 || hdr[2] !== 0x46 || hdr[3] !== 0x46) {
+    throw new Error('bad WAV header');
+  }
+  let p = 12;
+  while (p + 8 <= hdr.length) {
+    const sz = (hdr[p + 4] | (hdr[p + 5] << 8) | (hdr[p + 6] << 16) | (hdr[p + 7] << 24)) >>> 0;
+    if (hdr[p] === 0x66 && hdr[p + 1] === 0x6d && hdr[p + 2] === 0x74 && hdr[p + 3] === 0x20 && p + 24 <= hdr.length) {
+      const afmt = hdr[p + 8] | (hdr[p + 9] << 8);
+      const ch = hdr[p + 10] | (hdr[p + 11] << 8);
+      const rate = (hdr[p + 12] | (hdr[p + 13] << 8) | (hdr[p + 14] << 16) | (hdr[p + 15] << 24)) >>> 0;
+      const bps = hdr[p + 22] | (hdr[p + 23] << 8);
+      return { afmt, ch, rate, bps };
+    }
+    p += 8 + sz + (sz & 1);
+  }
+  throw new Error('WAV header missing fmt chunk');
+}
+function decodeAudioBrowser(audioBytes, ch, rate) {
+  const Ctx = (typeof OfflineAudioContext === 'function' && OfflineAudioContext)
+    || (typeof webkitOfflineAudioContext === 'function' && webkitOfflineAudioContext)
+    || null;
+  if (!Ctx) throw new Error('OfflineAudioContext unavailable for packed audio');
+  let ctx = audioDecodeCtxs.get(rate);
+  if (!ctx) {
+    if (audioDecodeCtxs.size >= 8) audioDecodeCtxs.delete(audioDecodeCtxs.keys().next().value);
+    ctx = new Ctx(Math.max(1, ch), 1, rate);
+    audioDecodeCtxs.set(rate, ctx);
+  }
+  // Always copy audioBytes into its own ArrayBuffer: decodeAudioData detaches its input.
+  return ctx.decodeAudioData(audioBytes.slice().buffer);
+}
+export async function decodeAudioWav(hdr, stored, size, decodeAudio) {
+  if (!stored || stored.length < 5) throw new Error('truncated codec 2 audio');
+  const trailerLen = (stored[0] | (stored[1] << 8) | (stored[2] << 16) | (stored[3] << 24)) >>> 0;
+  if (4 + trailerLen >= stored.length) throw new Error('invalid codec 2 trailer');
+  if (!hdr || !hdr.length || hdr.length + trailerLen > size) throw new Error('codec 2 requires WAV header');
+  const { afmt, ch, rate, bps } = parseWavFmt(hdr);
+  if (afmt !== 1 || bps !== 16 || (ch !== 1 && ch !== 2) || !rate) {
+    throw new Error(`unsupported codec 2 WAV format (${afmt}/${ch}/${rate}/${bps})`);
+  }
+  const audioBytes = stored.subarray(4 + trailerLen);
+  const ab = decodeAudio ? await decodeAudio(audioBytes, { channels: ch, sampleRate: rate })
+    : await decodeAudioBrowser(audioBytes, ch, rate);
+  const out = new Uint8Array(size);
+  out.set(hdr, 0);
+  const pcmOff = hdr.length, pcmBytes = size - pcmOff - trailerLen;
+  const wantFrames = Math.floor(pcmBytes / (ch * 2));
+  const gotFrames = Math.min(wantFrames, ab.length | 0);
+  const srcCh = ab.numberOfChannels | 0;
+  const s16 = new Int16Array(wantFrames * ch);
+  for (let c = 0; c < ch; c++) {
+    const plane = ab.getChannelData(c < srcCh ? c : 0);
+    for (let f = 0, k = c; f < gotFrames; f++, k += ch) {
+      const x = plane[f];
+      const v = Math.round(x < 0 ? x * 32768 : x * 32767);
+      s16[k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+    }
+  }
+  if (IS_LITTLE_ENDIAN) {
+    out.set(new Uint8Array(s16.buffer), pcmOff);
+  } else {
+    for (let i = 0; i < s16.length; i++) {
+      const v = s16[i];
+      out[pcmOff + i * 2] = v & 0xff;
+      out[pcmOff + i * 2 + 1] = (v >> 8) & 0xff;
+    }
+  }
+  if (trailerLen) out.set(stored.subarray(4, 4 + trailerLen), size - trailerLen);
+  return out;
+}
+
 // where an entry's packs are: `packed.base` absolute, or relative to the catalogue
 export function packBase(catalogueBase, entry) {
   const b = String((entry && entry.packed && entry.packed.base) || 'pk');
@@ -561,14 +641,17 @@ export function packBase(catalogueBase, entry) {
   return `${String(catalogueBase || '').replace(/\/+$/, '')}/${b.replace(/^\/+|\/+$/g, '')}`;
 }
 // index rows: [path, size, pack (or a list of packs for a split file), offset,
-// stored length (or a list), codec 0 raw / 1 raw deflate, sha256 prefix, WAV
-// header length]; packs: [name, stored bytes, lane]; heads: [pack, offset, length]
+// stored length (or a list), codec 0 raw / 1 raw deflate / 2 audio-decoded WAV,
+// sha256 prefix, WAV header length]; packs: [name, stored bytes, lane]; heads: [pack, offset, length]
 export function parseIndex(text) {
   const ix = JSON.parse(text);
   if (!ix || ix.v !== 1 || !Array.isArray(ix.packs) || !Array.isArray(ix.f)) throw new Error('not a pack index');
   for (const row of ix.f) {
     const p = Array.isArray(row[2]) ? row[2] : [row[2]];
+    const codec = row[5];
     if (typeof row[0] !== 'string' || !safeRel(row[0]) || p.some((i) => !ix.packs[i])) throw new Error(`a bad index row: ${row[0]}`);
+    if (codec !== 0 && codec !== 1 && codec !== 2) throw new Error(`unsupported pack codec ${codec}: ${row[0]}`);
+    if (codec === 2 && (!(row[7] > 0) || !ix.heads)) throw new Error(`codec 2 requires WAV header: ${row[0]}`);
   }
   for (const [path, i] of ix.alias || []) if (!safeRel(path) || !ix.f[i]) throw new Error(`a bad alias: ${path}`);
   return ix;
@@ -780,6 +863,7 @@ export const STAGE_TRAILS_KEY = 'isaac-stage-trails';
 export function createStageTrails(storage, opts) {
   const o = opts || {};
   const key = o.key || STAGE_TRAILS_KEY;
+  const stream = o.stream ? String(o.stream) : '';
   const maxPerStage = o.maxPerStage == null ? 32 : o.maxPerStage;
   const maxStages = o.maxStages == null ? 40 : o.maxStages;
   const store = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null);
@@ -787,11 +871,12 @@ export function createStageTrails(storage, opts) {
   const seenByStage = new Map();            // stageKey -> Set(`${src}@${off}@${len}`)
   let currentKey = null, dirty = false, recordedThisSession = 0;
 
-  // Load persisted stage trails safely
+  // Load persisted stage trails safely; discard stale trails when Stream B changes
   if (store && typeof store.getItem === 'function') {
     try {
       const raw = JSON.parse(store.getItem(key) || 'null');
-      const entries = raw && raw.v === 1 && raw.stages && typeof raw.stages === 'object' ? Object.entries(raw.stages) : [];
+      const streamMatch = raw && (raw.stream || '') === stream;
+      const entries = raw && raw.v === 1 && streamMatch && raw.stages && typeof raw.stages === 'object' ? Object.entries(raw.stages) : [];
       for (const [sk, list] of entries) {
         if (!sk || !Array.isArray(list)) continue;
         const clean = [], seen = new Set();
@@ -823,7 +908,8 @@ export function createStageTrails(storage, opts) {
     try {
       const obj = {};
       for (const [sk, list] of stages) if (list.length) obj[sk] = list;
-      store.setItem(key, JSON.stringify({ v: 1, stages: obj }));
+      const payload = stream ? { v: 1, stream, stages: obj } : { v: 1, stages: obj };
+      store.setItem(key, JSON.stringify(payload));
       return true;
     } catch { return false; }
   }
@@ -883,7 +969,7 @@ export function createStageTrails(storage, opts) {
   function stats() {
     let totalWindows = 0;
     for (const list of stages.values()) totalWindows += list.length;
-    return { stages: stages.size, totalWindows, currentKey, recordedThisSession };
+    return { stages: stages.size, totalWindows, currentKey, recordedThisSession, stream };
   }
   return { enter, record, mergePlan, flush, stats, get: (sk) => (stages.get(String(sk)) || []).map((w) => w.slice()) };
 }
@@ -1056,6 +1142,7 @@ export function createPackedMods(opts) {
   const holdBytes = o.holdBytes == null ? (48 << 20) : o.holdBytes;
   const fileBytes = o.fileBytes == null ? (16 << 20) : o.fileBytes;
   const onWait = o.onWait || (() => {});
+  const decodeAudio = typeof o.decodeAudio === 'function' ? o.decodeAudio : null;
   const clock = o.now || (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
   const files = new Map();                 // engine path -> { mod, row, i }
   const mods = new Map();                  // id -> { id, base, index, heads, headAt }
@@ -1174,9 +1261,16 @@ export function createPackedMods(opts) {
         parts.forEach((b, k2) => { stored.set(b.subarray(8, 8 + ln[k2]), at); at += ln[k2]; });
       } else stored = (await pack(e.mod, p)).subarray(off, off + ln);
       if (away.length) slot.from = away.some((n) => cameFrom.get(n) === 'net') ? 'net' : 'cache';
-      const out = codec === 1 ? await inflateRawBytes(stored) : stored;
+      let out;
+      if (codec === 0) out = stored;
+      else if (codec === 1) out = await inflateRawBytes(stored);
+      else if (codec === 2) {
+        const hl = e.row[7], hAt = e.mod.headAt.get(e.i);
+        const hdr = hl && hAt != null && e.mod.heads ? e.mod.heads.subarray(hAt, hAt + hl) : null;
+        out = await decodeAudioWav(hdr, stored, size, decodeAudio);
+      } else throw new Error(`${path}: unsupported pack codec ${codec}`);
       if (out.length !== size) throw new Error(`${path}: ${out.length} bytes out of its pack, ${size} in the index`);
-      if (cache && (codec === 1 || Array.isArray(p))) {
+      if (cache && (codec !== 0 || Array.isArray(p))) {
         if (isStreamOnce(e)) lastStream = { k, bytes: out };
         else { putDecoded(k, out); trim(); }
       }

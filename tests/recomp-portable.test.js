@@ -1491,3 +1491,63 @@ print(json.dumps(out))
   assert.match(result.refusals.offline, /an offline page \(the payload is inline\)/);
   assert.match(result.refusals['no data'], /carries no portable data/);
 });
+
+test('portable R34 Option A: packed trails expand losslessly, slim manifest keeps top files, and minify_assets preserves hooks', (t) => {
+  if (!python) { t.skip('no python 3 on PATH'); return; }
+  const rawTrail = [
+    ['resources/packed/afterbirthp.a', 0, WIN],
+    ['resources/packed/afterbirthp.a', 3 * WIN, WIN],
+    ['resources/packed/afterbirth.a', 12345, 65536],
+  ];
+  const rawRunTrail = [
+    ['resources/packed/afterbirthp.a', 5 * WIN, WIN],
+    ['resources/packed/music.a', 0, WIN],
+  ];
+  const packed = JSON.parse(runPy(String.raw`
+import sys, json
+sys.path.insert(0, "scripts/recomp/assets")
+import portable as P
+raw_t = [["resources/packed/afterbirthp.a", 0, P.WINDOW], ["resources/packed/afterbirthp.a", 3 * P.WINDOW, P.WINDOW], ["resources/packed/afterbirth.a", 12345, 65536]]
+raw_r = [["resources/packed/afterbirthp.a", 5 * P.WINDOW, P.WINDOW], ["resources/packed/music.a", 0, P.WINDOW]]
+slim = P.slim_manifest({
+  "format": "isaac-recomp-dist/1",
+  "files": [
+    {"path": "boot.wasm", "size": 1234, "sha256": "0123456789abcdef9999", "encodings": {"gz": 500}},
+    {"path": "isaac.segs.bin", "size": 567, "sha256": "fedcba98765432109999"},
+    {"path": "instance/resources/packed/music.a", "size": 9999, "sha256": "aaaaaaaaaaaaaaaaaaaa"},
+  ],
+})
+mods = {"play.mjs": "const base = new URL('.', document.baseURI); export function go() { return base; }"}
+scripts = {"recipe": P.RECIPE_JS, "provider": P.PROVIDER_JS, "loader": P.MODULE_LOADER_JS}
+min_m, min_s, min_c = P.minify_assets(mods, scripts, "/* c */ body { color: #ffffff; margin: 0px; }")
+print(json.dumps({
+  "trail": P.pack_trail(raw_t),
+  "runTrail": P.pack_trail(raw_r),
+  "slim": slim,
+  "hasBaseUri": "document.baseURI" in min_m["play.mjs"],
+  "hasRecipeFn": "function isaacRecipeDecode(" in min_s["recipe"],
+  "cssSmaller": len(min_c) < len("/* c */ body { color: #ffffff; margin: 0px; }"),
+  "providerSmaller": len(min_s["provider"]) < len(P.PROVIDER_JS),
+}))
+`));
+  assert.deepEqual(packed.trail.d, ['resources/packed/afterbirthp.a', 'resources/packed/afterbirth.a']);
+  assert.deepEqual(packed.trail.r, [[0, 0], [0, 3], [1, 12345, 65536]]);
+  assert.deepEqual(packed.slim, {
+    files: [
+      { path: 'boot.wasm', size: 1234, sha256: '0123456789abcdef' },
+      { path: 'isaac.segs.bin', size: 567, sha256: 'fedcba9876543210' },
+    ],
+  });
+  assert.equal(packed.hasBaseUri, true);
+  assert.equal(packed.hasRecipeFn, true);
+  assert.equal(packed.cssSmaller, true);
+  assert.equal(packed.providerSmaller, true);
+  // Verify PROVIDER_JS expands packed trail & runTrail in-place on window.__isaacPortableData
+  const data = chunkData(1, 1);
+  data.trail = packed.trail;
+  data.runTrail = packed.runTrail;
+  const h = deferredPortable(data);
+  assert.deepEqual(data.trail, rawTrail);
+  assert.deepEqual(data.runTrail, rawRunTrail);
+  assert.deepEqual(h.provider.trail, rawTrail);
+});

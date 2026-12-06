@@ -122,7 +122,10 @@ test('a damaged recipe never rebuilds the archive bytes silently', { skip: !pyth
 
 test('the page and its reader Worker both decode recipe windows (flag 2)', () => {
   const portable = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'portable.py'), 'utf8');
-  assert.equal((portable.match(/'<script>' \+ RECIPE_JS \+ PROVIDER_JS \+ '<\/script>'/g) || []).length, 2, 'both page builders define the decoder ahead of the provider');
+  const hasChunked = portable.includes("'<script>' + recipe_js + '\\n' + provider_js + '</script>'")
+    && portable.includes('recipe_js, provider_js, loader_js = RECIPE_JS, PROVIDER_JS, MODULE_LOADER_JS');
+  const hasInline = portable.includes("'<script>' + RECIPE_JS + PROVIDER_JS + '</script>'");
+  assert.ok(hasChunked && hasInline, 'both page builders define the decoder ahead of the provider');
   assert.ok(portable.includes("if (z === '2') return isaacRecipeDecode(await inflate(stored));"), 'the main-thread window path rebuilds a recipe');
   assert.ok(portable.includes("+ '!' + (+S[p.s].wz.charAt(w.k) || 0) + '*'"), 'the Worker URL carries the flag as 0, 1 or 2');
   const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');

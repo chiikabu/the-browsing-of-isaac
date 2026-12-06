@@ -807,7 +807,9 @@ function startReader() {
   let list = null;
   try { list = JSON.parse(localStorage.getItem(TRAIL_KEY) || 'null'); } catch (e) { list = null; }
   if (!Array.isArray(list)) list = [];
-  const jobs = list.map(([src, off, len]) => [`${src}@${off}@${len}`, windowUrl(src, off, len), len]);
+  const jobs = list
+    .map(([src, off, len]) => [`${src}@${off}@${len}`, windowUrl(src, off, len), len])
+    .filter(([, u]) => u);
   let w;
   // the page's recipe decoder (recipe.js, defined by the portable page) goes along, as text
   const recipeSrc = typeof window.isaacRecipeDecode === 'function' ? '\n' + String(window.isaacRecipeDecode) + '\n' : '';
@@ -927,12 +929,38 @@ function armRunTrail() {
 }
 let runPrefetched = 0;
 window.isaacRunTrail = () => ({ recording: runRecording, recorded: runRecorded, read: runTrail.length, armed: runArmed, prefetched: runPrefetched, stored: storedRunTrail().length });
-// ---- Release 32: opportunistic per-floor seed/stage preloader ------------------------
+// ---- Release 32/34: opportunistic per-floor seed/stage preloader ---------------------
 // Fired synchronously by host_preload.c (Module.isaacFloorHint) whenever a new
 // run or floor finishes populating its RoomDescriptor list. Never suspends JSPI,
 // never blocks Level::Init, evicts prior-floor prefetched buffers first, and
 // strictly respects navigator.deviceMemory budgets (Chromebook memcap=660 safe).
-const stageTrails = createStageTrails();
+// Release 34: key all persisted Stream B trails by Stream B identity so returning
+// visitors cleanly drop stale r14b window offsets when r34b ships.
+const TRAIL_STREAM_KEY = 'isaac-trail-stream';
+function resolveStreamBId() {
+  if (cfg.isaacStreamBId) return String(cfg.isaacStreamBId);
+  const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+  const sb = pdata && Array.isArray(pdata.streams) ? pdata.streams.find((st) => st && !st.gz) : null;
+  if (sb) {
+    const v = Array.isArray(sb.v) && sb.v.length ? `${sb.v[0]}:${sb.v[sb.v.length - 1]}:${sb.v.length}` : '';
+    const b = sb.bytes ? String(sb.bytes) : '';
+    if (v || b) return `${b}:${v}`;
+    if (sb.base) return String(sb.base);
+  }
+  if (pdata && pdata.base) return String(pdata.base);
+  return '';
+}
+const streamBId = resolveStreamBId();
+if (streamBId && typeof localStorage !== 'undefined') {
+  try {
+    if (localStorage.getItem(TRAIL_STREAM_KEY) !== streamBId) {
+      localStorage.removeItem(TRAIL_KEY);
+      localStorage.removeItem(RUN_TRAIL_KEY);
+      localStorage.setItem(TRAIL_STREAM_KEY, streamBId);
+    }
+  } catch (e) { /* blocked storage */ }
+}
+const stageTrails = createStageTrails(undefined, { stream: streamBId });
 const preloadDisabled = params.get('preload') === '0' || params.get('ISAAC_PRELOAD') === '0';
 let floorHints = 0, lastFloorGen = 0, lastFloorKey = '', lastHint = null, floorHintTimer = null;
 let workerStageSent = 0, workerStageMisses = 0, modPrioritizedTotal = 0;
@@ -1006,6 +1034,7 @@ window.isaacPreloadStats = () => {
   return {
     floorHints,
     lastHint,
+    streamBId,
     stageTrails: stageTrails.stats(),
     workerPrefetch: {
       sent: workerStageSent,

@@ -155,9 +155,6 @@ def main():
         fh.write('extern const uint32_t g_dva[G_NDISPATCH];\n')
         fh.write('extern const recomp_fn g_dfn[G_NDISPATCH];\n')
         fh.write('#define G_NBLOCK %du\n' % len(blocks))
-        if blocks:
-            fh.write('extern const uint32_t g_bva[G_NBLOCK];\n')
-            fh.write('extern const recomp_fn g_bfn[G_NBLOCK];\n')
         fh.write('int isaac_lifted_dispatch(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('int isaac_lifted_dispatch_cached(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_va, recomp_fn *ic_fn);\n')
@@ -193,12 +190,61 @@ def main():
             fh.write(','.join(n for _, n in entries[i:i + 4]) + ',\n')
         fh.write('};\n\n')
         if blocks:
-            fh.write('const uint32_t g_bva[G_NBLOCK] = {\n')
-            for i in range(0, len(blocks), 8):
-                fh.write(','.join('0x%08xu' % v for v, _ in blocks[i:i + 8]) + ',\n')
-            fh.write('};\nconst recomp_fn g_bfn[G_NBLOCK] = {\n')
-            for i in range(0, len(blocks), 4):
-                fh.write(','.join(n for _, n in blocks[i:i + 4]) + ',\n')
+            if blocks[0][0] < TEXT_LO:
+                raise SystemExit("block target below TEXT_LO: %#x" % blocks[0][0])
+            dfn_idx = {name: i for i, (_, name) in enumerate(entries)}
+            extra_owners = sorted({name for _, name in blocks} - entry_names)
+            owner_map = dict(dfn_idx)
+            for name in extra_owners:
+                owner_map[name] = len(owner_map)
+
+            def _uleb(buf, v):
+                while True:
+                    b = v & 0x7f
+                    v >>= 7
+                    if v:
+                        buf.append(b | 0x80)
+                    else:
+                        buf.append(b)
+                        return
+
+            bva_enc = bytearray()
+            prev_off = 0
+            for v, _ in blocks:
+                cur_off = v - TEXT_LO
+                if cur_off < prev_off:
+                    raise SystemExit("blocks not sorted: %#x" % v)
+                _uleb(bva_enc, cur_off - prev_off)
+                prev_off = cur_off
+
+            bfn_rle = bytearray()
+            prev_oid = 0
+            bi = 0
+            nb = len(blocks)
+            while bi < nb:
+                oid = owner_map[blocks[bi][1]]
+                bj = bi + 1
+                while bj < nb and owner_map[blocks[bj][1]] == oid:
+                    bj += 1
+                d = oid - prev_oid
+                zz = (d << 1) if d >= 0 else (((-d) << 1) - 1)
+                _uleb(bfn_rle, zz)
+                _uleb(bfn_rle, bj - bi)
+                prev_oid = oid
+                bi = bj
+
+            fh.write('#define G_NBFN_EXTRA %du\n' % len(extra_owners))
+            if extra_owners:
+                fh.write('static const recomp_fn g_bfn_extra[G_NBFN_EXTRA] = {\n')
+                for i in range(0, len(extra_owners), 4):
+                    fh.write(','.join(extra_owners[i:i + 4]) + ',\n')
+                fh.write('};\n')
+            fh.write('static const uint8_t g_bva_enc[%du] = {\n' % len(bva_enc))
+            for i in range(0, len(bva_enc), 24):
+                fh.write(','.join(str(x) for x in bva_enc[i:i + 24]) + ',\n')
+            fh.write('};\nstatic const uint8_t g_bfn_rle[%du] = {\n' % len(bfn_rle))
+            for i in range(0, len(bfn_rle), 24):
+                fh.write(','.join(str(x) for x in bfn_rle[i:i + 24]) + ',\n')
             fh.write('};\n\n')
         fh.write('#define DPAGE_BITS %du\n#define DPAGE_COUNT %du\n' %
                  (DPAGE_BITS, len({(v - TEXT_LO) >> DPAGE_BITS for v, _ in entries})))
@@ -244,6 +290,22 @@ static void build_index(void) {
 }
 
 #if G_NBLOCK
+static inline uint32_t b_uleb(const uint8_t **p) {
+  uint32_t v = 0u, sh = 0u;
+  for (;;) {
+    uint8_t b = *(*p)++;
+    v |= (uint32_t)(b & 0x7fu) << sh;
+    if (!(b & 0x80u)) return v;
+    sh += 7u;
+  }
+}
+static inline recomp_fn bfn_from_oid(uint32_t oid) {
+#if G_NBFN_EXTRA
+  return oid < G_NDISPATCH ? g_dfn[oid] : g_bfn_extra[oid - G_NDISPATCH];
+#else
+  return g_dfn[oid];
+#endif
+}
 static void build_bindex(void) {
   size_t pages = ((size_t)(G_TEXT_HI - G_TEXT_LO) + (1u << BPAGE_BITS) - 1u) >> BPAGE_BITS;
   size_t directory_bytes = pages * sizeof(uint32_t);
@@ -258,11 +320,20 @@ static void build_bindex(void) {
   memset(g_bindex_pages, 0, directory_bytes);
   memset(g_bindex, 0xFF, leaf_bytes);
   uint32_t next_page = 1u << BPAGE_BITS;
+  const uint8_t *bp = g_bva_enc;
+  const uint8_t *rp = g_bfn_rle;
+  uint32_t off = 0u, oid = 0u, run_left = 0u;
   for (uint32_t i = 0; i < G_NBLOCK; ++i) {
-    uint32_t off = g_bva[i] - G_TEXT_LO;
+    off += b_uleb(&bp);
+    if (!run_left) {
+      uint32_t zz = b_uleb(&rp);
+      oid += (zz >> 1) ^ (0u - (zz & 1u));
+      run_left = b_uleb(&rp);
+    }
+    --run_left;
     uint32_t *page = &g_bindex_pages[off >> BPAGE_BITS];
     if (!*page) { *page = next_page; next_page += 1u << BPAGE_BITS; }
-    g_bindex[*page + (off & ((1u << BPAGE_BITS) - 1u))] = i;
+    g_bindex[*page + (off & ((1u << BPAGE_BITS) - 1u))] = oid;
   }
 }
 #endif
@@ -274,10 +345,10 @@ static int dispatch_block(uint32_t va, CpuState *restrict cpu) {
   if (!g_bindex) build_bindex();
   uint32_t off = va - G_TEXT_LO;
   if (off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO)) return 0;
-  uint32_t bid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
-  if (bid == 0xFFFFFFFFu) return 0;
+  uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+  if (oid == 0xFFFFFFFFu) return 0;
   g_reentry_eip = va;
-  g_bfn[bid](cpu);
+  bfn_from_oid(oid)(cpu);
   return 1;
 #else
   (void)va;
@@ -373,9 +444,9 @@ int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_v
         return 1;
       }
       if (!g_bindex) build_bindex();
-      uint32_t bid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
-      if (bid == 0xFFFFFFFFu) return 0;
-      recomp_fn bfn = g_bfn[bid];
+      uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+      if (oid == 0xFFFFFFFFu) return 0;
+      recomp_fn bfn = bfn_from_oid(oid);
       bc->va = va; bc->fn = bfn;
       g_reentry_eip = va;
       bfn(cpu);

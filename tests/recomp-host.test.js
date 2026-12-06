@@ -101,8 +101,24 @@ test('memory image: identity addressing, measured size', (t) => {
   assert.equal(m.imageBase, 0x00400000);
   assert.equal(m.sizeOfImage, 9428992);
   assert.match(m.addressingModel, /identity/i);
-  // .reloc is dead weight once mapped at the preferred base.
+  // .reloc and .rsrc are dead weight (identity mapped at preferred base; Win32 resource APIs stubbed).
   assert.ok(m.droppedSections.includes('.reloc'));
+  assert.ok(m.droppedSections.includes('.rsrc'));
+  // Release 34: unread .text machine code and .rdata PE loader tail (EXPORT+IMPORT) are stripped,
+  // while keeping all switch jump/index tables, EH thunks, adjustor thunks, and host_lua.c patterns.
+  assert.equal(m.textStripped, true);
+  assert.ok(m.textKeepSummary.groups.jtab.spans === 590 && m.textKeepSummary.groups.jtab.bytes === 30004,
+    'all 590 4-byte switch jump tables preserved');
+  assert.ok(m.textKeepSummary.groups.idxtab.spans >= 260 && m.textKeepSummary.groups.idxtab.bytes >= 18000,
+    'all 1-byte switch index tables preserved');
+  assert.ok(m.textKeepSummary.groups.eh_thunks.spans >= 1800, 'all MSVC __ehhandler thunks preserved');
+  assert.ok(m.textKeepSummary.groups.adjustor_thunks.spans >= 19, 'all .reloc adjustor/jmp thunks preserved');
+  assert.ok(m.textKeepSummary.groups.lua_gc_template_key.spans >= 60, 'host_lua.c gc_template_key carved out');
+  assert.ok(m.textKeepSummary.groups.lua_gc_trivial_dtor.spans >= 20, 'host_lua.c gc_trivial_dtor carved out');
+  assert.ok(m.textKeepSummary.groups.lua_lb_pe_match.spans >= 40, 'host_lua.c lb_pe_match fingerprints carved out');
+  assert.ok(m.rdataLoaderStripped.bytes >= 130000, 'PE EXPORT+IMPORT metadata zeroed in .rdata');
+  assert.ok(m.variants.segmented.raw < 1_500_000 && m.variants.segmented.gzip < 500_000,
+    `stripped isaac.segs.bin stays compact (raw=${m.variants.segmented.raw}, gzip=${m.variants.segmented.gzip})`);
   // The wasm memory must be able to hold the whole image.
   assert.ok(m.minimumWasmMemoryBytes >= m.imageBase + m.sizeOfImage);
   // Shipping form must actually be smaller than the raw image.

@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -99,13 +101,22 @@ def catalogue_script(args) -> str:
 def scramble(data: bytes, pos: int, key: bytes) -> bytes:
     """XOR `data`, which starts at `pos` in its stream. Reversible from any
     offset, which a range read needs."""
-    if not key:
+    if not key or not data:
         return data
-    out = bytearray(data)
-    for i in range(len(out)):
-        at = pos + i
-        out[i] ^= key[at & 0xFF] ^ ((at >> 8) & 0xFF)
-    return bytes(out)
+    try:
+        import numpy as np
+        at = np.arange(pos, pos + len(data), dtype=np.int64)
+        return (
+            np.frombuffer(data, np.uint8)
+            ^ np.frombuffer(key, np.uint8)[at & 0xFF]
+            ^ ((at >> 8) & 0xFF).astype(np.uint8)
+        ).tobytes()
+    except ImportError:
+        out = bytearray(data)
+        for i in range(len(out)):
+            at = pos + i
+            out[i] ^= key[at & 0xFF] ^ ((at >> 8) & 0xFF)
+        return bytes(out)
 
 
 def minify_js(src: str) -> str:
@@ -193,6 +204,174 @@ def minify_js(src: str) -> str:
             continue
         prev = emit(c); i += 1
     return "".join(out)
+
+
+def _emsdk_node_modules() -> str | None:
+    """Locate a node_modules directory carrying terser / clean-css (e.g. emsdk)."""
+    candidates = []
+    if os.environ.get("EMSDK"):
+        candidates.append(os.path.join(os.environ["EMSDK"], "upstream", "emscripten", "node_modules"))
+    home = os.path.expanduser("~")
+    candidates.extend([
+        os.path.join(home, "emsdk", "upstream", "emscripten", "node_modules"),
+        r"C:\emsdk\upstream\emscripten\node_modules",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "node_modules"),
+    ])
+    for path in candidates:
+        if os.path.isdir(os.path.join(path, "terser")):
+            return os.path.abspath(path)
+    return None
+
+
+def _minify_css_regex(css: str) -> str:
+    s = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    s = re.sub(r"\s+", " ", s)
+    return re.sub(r"\s*([{}:;,>~+])\s*", r"\1", s).strip()
+
+
+_BATCH_MINIFY_JS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const modRoot = process.argv[1];
+const terser = require(path.join(modRoot, 'terser'));
+let CleanCSS = null;
+for (const rel of ['clean-css', path.join('html-minifier-terser', 'node_modules', 'clean-css')]) {
+  try { CleanCSS = require(path.join(modRoot, rel)); break; } catch {}
+}
+
+function escapeTemplate(code) {
+  return code.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+}
+
+(async () => {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const out = { modules: {}, scripts: {}, css: input.css ?? null };
+  for (const [name, rawSrc] of Object.entries(input.modules || {})) {
+    let src = rawSrc;
+    if (name === 'boot_web.mjs') {
+      const m = /const READER_WORKER = `([\s\S]*?)\r?\n`;/.exec(src);
+      if (m) {
+        const cooked = new Function('return `' + m[1] + '`')();
+        const wres = await terser.minify(cooked, {
+          module: false,
+          compress: { passes: 2 },
+          mangle: { reserved: ['isaacRecipeDecode', 'onmessage', 'postMessage', 'self'] },
+        });
+        if (wres.code) {
+          new Function(wres.code);
+          src = src.slice(0, m.index) + 'const READER_WORKER = `' + escapeTemplate(wres.code) + '`;' + src.slice(m.index + m[0].length);
+        }
+      }
+    }
+    const res = await terser.minify(src, {
+      module: true,
+      toplevel: true,
+      compress: { passes: 2 },
+      mangle: { toplevel: true },
+    });
+    if (!res.code) throw new Error('terser returned empty code for ' + name);
+    out.modules[name] = res.code;
+  }
+  for (const [name, src] of Object.entries(input.scripts || {})) {
+    const isRecipe = name === 'recipe';
+    const res = await terser.minify(src, {
+      module: false,
+      toplevel: false,
+      compress: { passes: 2, unused: !isRecipe },
+      mangle: isRecipe ? { reserved: ['isaacRecipeDecode'] } : true,
+    });
+    if (!res.code) throw new Error('terser returned empty code for script ' + name);
+    if (isRecipe && !res.code.includes('function isaacRecipeDecode(')) {
+      throw new Error('terser dropped function isaacRecipeDecode');
+    }
+    out.scripts[name] = res.code;
+  }
+  if (typeof input.css === 'string' && CleanCSS) {
+    const cres = new CleanCSS({ level: 2 }).minify(input.css);
+    if (!cres.errors.length && cres.styles) out.css = cres.styles;
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + '\n'); process.exit(1); });
+"""
+
+
+def minify_assets(modules: dict[str, str], scripts: dict[str, str] | None = None,
+                  css: str | None = None) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Option A build-time minification: batched Terser (module+toplevel+READER_WORKER) and
+    clean-css level 2 when available, falling back cleanly to minify_js / regex CSS."""
+    scripts = scripts or {}
+    mod_root = _emsdk_node_modules()
+    node = shutil.which("node")
+    if mod_root and node:
+        payload = json.dumps({"modules": modules, "scripts": scripts, "css": css}, ensure_ascii=False)
+        r = subprocess.run([node, "-e", _BATCH_MINIFY_JS, mod_root], input=payload, text=True,
+                           encoding="utf-8", capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("minify_assets (terser) failed:\n" + r.stderr)
+        res = json.loads(r.stdout)
+        out_mods = res["modules"]
+        out_scripts = res["scripts"]
+        out_css = res["css"] if res.get("css") is not None else (_minify_css_regex(css) if css is not None else None)
+    else:
+        out_mods = {k: minify_js(v) for k, v in modules.items()}
+        out_scripts = {k: minify_js(v) for k, v in scripts.items()}
+        out_css = _minify_css_regex(css) if css is not None else None
+    for k, v in out_mods.items():
+        if "]]>" in v:
+            raise RuntimeError(f"minified module {k} contains XML CDATA terminator ]]>")
+    for k, v in out_scripts.items():
+        if "]]>" in v:
+            raise RuntimeError(f"minified script {k} contains XML CDATA terminator ]]>")
+    return out_mods, out_scripts, out_css
+
+
+def minify_html_style(html: str, minified_css: str | None = None) -> str:
+    """Replace the first <style>...</style> body with its minified CSS."""
+    m = re.search(r"(<style>)([\s\S]*?)(</style>)", html)
+    if not m:
+        return html
+    css = minified_css if minified_css is not None else _minify_css_regex(m.group(2))
+    return html[:m.start(2)] + css + html[m.end(2):]
+
+
+def pack_trail(entries):
+    """Dictionary-index a [[path, off, len], ...] trail into {d: [...], r: [...]} (lossless).
+
+    Window-aligned 1 MiB reads become 2-element [dictIdx, off // WIN] pairs; any other read
+    stays 3-element [dictIdx, off, len]. PROVIDER_JS expands it in place before play.mjs runs.
+    """
+    if not isinstance(entries, list) or not entries:
+        return entries
+    d, idx, rows = [], {}, []
+    for item in entries:
+        path, off, ln = item[0], item[1], item[2]
+        k = idx.get(path)
+        if k is None:
+            k = len(d)
+            idx[path] = k
+            d.append(path)
+        if ln == WINDOW and off % WINDOW == 0:
+            rows.append([k, off // WINDOW])
+        else:
+            rows.append([k, off, ln])
+    return {"d": d, "r": rows}
+
+
+def slim_manifest(m: dict, keep: set[str] | None = None) -> dict:
+    """Keep only the minimal {path, size, sha256[:16]} entries play.mjs reads (boot.wasm,
+    isaac.segs.bin, boot-trail.json), dropping build metadata and per-instance entries already
+    carried in window.__isaacPortableData.index."""
+    top = set(TOP_FILES)
+    files = []
+    for f in (m.get("files") or []):
+        p = f.get("path")
+        if p not in top or (keep is not None and p not in keep):
+            continue
+        entry = {"path": p, "size": f["size"]}
+        if f.get("sha256"):
+            entry["sha256"] = f["sha256"][:16]
+        files.append(entry)
+    return {"files": files}
 
 
 def human(n: int) -> str:
@@ -409,12 +588,14 @@ def _strip_local(node):
     return node
 
 
-def manifest_for(dist: str, files: list[dict]) -> dict:
+def manifest_for(dist: str, files: list[dict], slim: bool = True) -> dict:
     try:
         m = json.loads(read(os.path.join(dist, "dist.json")).decode("utf-8"))
     except Exception:
         m = {}
     keep = {f["dist"] for f in files}
+    if slim:
+        return slim_manifest(_strip_local(m), keep)
     m["files"] = [f for f in (m.get("files") or []) if f.get("path") in keep]
     return _strip_local(m)
 
@@ -480,6 +661,17 @@ PROVIDER_JS = r"""
 (function () {
   var P = window.__isaacPortableData, S = P.streams;
   var WIN = 1048576, CACHE_MAX = 256 * WIN, AHEAD = 8, STREAM_WIDTH = 6;
+  function expandTrail(t) {
+    if (!t || Array.isArray(t) || !t.d) return t;
+    var out = new Array(t.r.length);
+    for (var i = 0; i < t.r.length; i++) {
+      var e = t.r[i];
+      out[i] = e.length === 2 ? [t.d[e[0]], e[1] * WIN, WIN] : [t.d[e[0]], e[1], e[2]];
+    }
+    return out;
+  }
+  if (P.trail && !Array.isArray(P.trail)) P.trail = expandTrail(P.trail);
+  if (P.runTrail && !Array.isArray(P.runTrail)) P.runTrail = expandTrail(P.runTrail);
   // Whole-read chunks are unwrapped once. Windowed chunks keep their stored,
   // scrambled bytes: only a demanded window is copied, unscrambled and inflated.
   var cache = new Map(), cacheBytes = 0, flight = new Map();
@@ -1118,14 +1310,17 @@ def cmd_chunks(args) -> int:
     # the largest thing in part A: 10.98 -> 10.55 MB, 3.9%, for 282 s. Across
     # part A that is ~0.55 MB for about six minutes of build, which is why it is
     # a flag and not the default.
-    def _gzip(b):
+    def _gzip_fast(b):
+        return gzip.compress(b, 9, mtime=0)
+
+    def _gzip_a(b):
         if not args.zopfli:
             return gzip.compress(b, 9, mtime=0)
         try:
             import zopfli.gzip
         except ImportError:
             raise SystemExit("--zopfli needs the zopfli package (pip install zopfli)")
-        return zopfli.gzip.compress(b)
+        return zopfli.gzip.compress(b, numiterations=getattr(args, "zopfli_iters", 15))
 
     # Round 89: which chunks of a compressed stream actually ARE compressed. A
     # window of Theora or Vorbis gives back 100.0% of what it is handed, so
@@ -1135,11 +1330,11 @@ def cmd_chunks(args) -> int:
     # with the gzip magic by chance, and 522 windows make that a 1-in-125 bet.
     zflag = {}
 
-    def emit_for(tag, gz, size):
+    def emit_for(tag, gz, size, gzfn=_gzip_fast):
         def emit(i, b):
             body = b
             if gz:
-                packed = _gzip(b)
+                packed = gzfn(b)
                 if len(packed) <= len(b) - (len(b) >> 6):      # at least 1.6% off
                     body = packed
                 zflag.setdefault(tag, []).append(1 if body is not b else 0)
@@ -1155,16 +1350,34 @@ def cmd_chunks(args) -> int:
         written[0] = sum(os.path.getsize(os.path.join(data_dir, n))
                          for n in os.listdir(data_dir) if n.endswith(".bin"))
     else:
-        n_a = cut(whole, a_size, emit_for("a", True, a_size))
+        if args.zopfli:
+            a_chunks = []
+            cut(whole, a_size, lambda i, b: a_chunks.append((i, b)))
+            def _pack_a(pair):
+                i, b = pair
+                packed = _gzip_a(b)
+                is_gz = len(packed) <= len(b) - (len(b) >> 6)
+                body = scramble(packed if is_gz else b, i * a_size, key)
+                with open(os.path.join(data_dir, "a%d.bin" % i), "wb") as f:
+                    f.write(body)
+                return i, (1 if is_gz else 0), len(body)
+            with ThreadPoolExecutor(max_workers=min(4, max(1, len(a_chunks)))) as ex:
+                results = sorted(ex.map(_pack_a, a_chunks))
+            n_a = len(results)
+            zflag["a"] = [r[1] for r in results]
+            written[0] += sum(r[2] for r in results)
+        else:
+            n_a = cut(whole, a_size, emit_for("a", True, a_size, _gzip_fast))
         if b_wingz:
-            packer = WindowPacker(b_size // WINDOW, key, data_dir, "b", _gzip,
-                                  recipe_for=_recipe_windows(windowed, b_len, args.recipe or []))
+            vorbis_q = getattr(args, "recipe_vorbis", None)
+            packer = WindowPacker(b_size // WINDOW, key, data_dir, "b", _gzip_fast,
+                                  recipe_for=_recipe_windows(windowed, b_len, args.recipe or [], vorbis=vorbis_q))
             cut(windowed, WINDOW, packer.add)
             packer.flush()
             n_b = packer.chunks
             written[0] += packer.written
         else:
-            n_b = cut(windowed, b_size, emit_for("b", b_gz, b_size))
+            n_b = cut(windowed, b_size, emit_for("b", b_gz, b_size, _gzip_fast))
     # Round 86d: a token per chunk, from that chunk's own bytes, which rides in
     # its URL. jsDelivr answers these with `max-age=604800`, so a returning
     # visitor keeps chunks for a week -- and a rebuild that changes only part A
@@ -1212,20 +1425,34 @@ def cmd_chunks(args) -> int:
     # the boot trail is small and boot_web.mjs asks for it by name: inline it so the
     # page needs nothing beside itself
     trail = os.path.join(args.dist, "boot-trail.json")
+    trail_count = 0
     if os.path.isfile(trail):
-        data["trail"] = json.loads(read(trail).decode("utf-8"))
-    head = ('<script>window.__isaacPortableData = ' + json.dumps(data, separators=(",", ":")) + ';</script>\n'
-            + catalogue_script(args) +
-            '<script>' + RECIPE_JS + PROVIDER_JS + '</script>')
+        raw_trail = json.loads(read(trail).decode("utf-8"))
+        trail_count = len(raw_trail)
+        data["trail"] = raw_trail if args.plain else pack_trail(raw_trail)
     mods = {rel: read(os.path.join(args.dist, rel)).decode("utf-8") for rel in MODULES}
+    html = page_source(args.dist).replace('<script type="module" src="./play.mjs"></script>', "")
+    recipe_js, provider_js, loader_js = RECIPE_JS, PROVIDER_JS, MODULE_LOADER_JS
     if not args.plain:
         before = sum(len(v) for v in mods.values())
-        mods = {k: minify_js(v) for k, v in mods.items()}
+        style_m = re.search(r"<style>([\s\S]*?)</style>", html)
+        css_in = style_m.group(1) if style_m else None
+        mods, min_scripts, min_css = minify_assets(
+            mods, {"recipe": RECIPE_JS, "provider": PROVIDER_JS, "loader": MODULE_LOADER_JS}, css_in
+        )
+        recipe_js = min_scripts["recipe"]
+        provider_js = min_scripts["provider"]
+        loader_js = min_scripts["loader"]
+        if min_css is not None:
+            html = minify_html_style(html, min_css)
         after = sum(len(v) for v in mods.values())
         print("  modules minified: %s -> %s" % (human(before), human(after)))
-    tail = ('\n<script>window.__isaacModules = ' + json.dumps(mods) + ';</script>\n'
-            '<script>' + MODULE_LOADER_JS + '</script>')
-    html = page_source(args.dist).replace('<script type="module" src="./play.mjs"></script>', "")
+    head = ('<script>window.__isaacPortableData = ' + json.dumps(data, separators=(",", ":"), ensure_ascii=False) + ';</script>\n'
+            + catalogue_script(args) +
+            '<script>' + recipe_js + '\n' + provider_js + '</script>')
+    mods_json = json.dumps(mods, separators=(",", ":"), ensure_ascii=False).replace("</script", "<\\/script")
+    tail = ('\n<script>window.__isaacModules = ' + mods_json + ';</script>\n'
+            '<script>' + loader_js + '</script>')
     html = inject_at_end(inject_at_end(html, head), tail)
     with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
@@ -1235,7 +1462,7 @@ def cmd_chunks(args) -> int:
     print("  read by range, raw  : %d x %s  (%s)" % (n_b, human(b_size), human(b_len)))
     print("  page %s (%s) -- %s"
           % (os.path.join(out_dir, "index.html"), human(len(html.encode("utf-8"))),
-             "the modules and the boot trail (%d reads) are in it, nothing else is needed" % len(data["trail"])
+             "the modules and the boot trail (%d reads) are in it, nothing else is needed" % trail_count
              if "trail" in data else "the modules are in it and NO boot trail: archive prefetch uses file order"))
     print("  base URL: %s" % data["base"])
     if n_a + n_b > 64:
@@ -1488,10 +1715,13 @@ def main(argv=None) -> int:
                    help="windowed archives (version 0, archive.py repack --version 0) to ship as "
                         "window recipes: plain entry bytes plus losslessly coded 16-bit PCM, "
                         "rebuilt by the page (recipe.py, recipe.js); needs --window-gz")
+    p.add_argument("--recipe-vorbis", type=float, default=None,
+                   help="libvorbis quality for WAV entries inside --recipe windows (e.g. 4.0)")
     p.add_argument("--zopfli", action="store_true",
-                   help="compress the whole-read chunks with zopfli instead of gzip -9 -- the same "
-                        "gzip format the page already decodes, ~0.55 MB smaller, ~6 minutes slower "
-                        "to build (round 88)")
+                   help="compress the whole-read chunks with parallel zopfli instead of gzip -9 -- "
+                        "the same gzip format the page already decodes, ~0.6-0.8 MB smaller")
+    p.add_argument("--zopfli-iters", type=int, default=15,
+                   help="zopfli iteration count when --zopfli is set (default 15)")
     p.add_argument("--key-b64", help="scramble with this key instead of one derived from the sizes, so "
                                      "chunks that did not change keep the bytes already uploaded")
     p.add_argument("--key-of", help="take --key-b64 out of an earlier build's index.html")

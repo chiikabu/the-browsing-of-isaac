@@ -23,8 +23,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -521,6 +524,38 @@ def sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _find_ffmpeg() -> str | None:
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "ffmpeg" + (".exe" if os.name == "nt" else ""))
+    return local if os.path.isfile(local) else None
+
+
+def encode_menu_sound_mp3(wav_bytes: bytes, ffmpeg: str | None = None) -> bytes | None:
+    """Encode a menu WAV to deterministic universal MP3 VBR -q:a 4 (LAME gapless).
+    Returns MP3 bytes when smaller than wav_bytes, else None (caller keeps WAV)."""
+    ff = ffmpeg or _find_ffmpeg()
+    if not ff:
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.wav")
+        dst = os.path.join(td, "out.mp3")
+        with open(src, "wb") as f:
+            f.write(wav_bytes)
+        r = subprocess.run(
+            [ff, "-y", "-loglevel", "error", "-i", src,
+             "-map_metadata", "-1", "-id3v2_version", "0", "-write_xing", "1",
+             "-c:a", "libmp3lame", "-q:a", "4", dst],
+            capture_output=True,
+        )
+        if r.returncode != 0 or not os.path.isfile(dst):
+            return None
+        with open(dst, "rb") as f:
+            mp3 = f.read()
+        return mp3 if 0 < len(mp3) < len(wav_bytes) else None
+
+
 def build(bundle_dir: str, quiet: bool = False) -> dict:
     t0 = time.time()
     arch = os.path.join(bundle_dir, ARCHIVE)
@@ -572,15 +607,31 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
                   % (ARCHIVE, r["entries"], r["size"], r["passthrough"], r["encoded"]))
     elif not quiet:
         print("page-assets: %s already carries the EDIT FILE sheet" % ARCHIVE)
-    # the page's files
+    # the page's files (encode the 7 menu WAV sounds to universal MP3 VBR -q:a 4 when ffmpeg is available)
     written = {}
+    sound_files = {}
+    ffmpeg = _find_ffmpeg()
     files = dict(EXTRACT)
     raw[SHEET] = patched
     for key, name in files.items():
         data = raw[key]
-        with open(os.path.join(out_dir, name), "wb") as f:
+        out_name = name
+        if name.endswith(".wav"):
+            mp3 = encode_menu_sound_mp3(data, ffmpeg=ffmpeg)
+            if mp3 is not None:
+                out_name = name[:-4] + ".mp3"
+                data = mp3
+                stale = os.path.join(out_dir, name)
+                if os.path.isfile(stale):
+                    os.unlink(stale)
+            else:
+                stale = os.path.join(out_dir, name[:-4] + ".mp3")
+                if os.path.isfile(stale):
+                    os.unlink(stale)
+            sound_files[name] = out_name
+        with open(os.path.join(out_dir, out_name), "wb") as f:
             f.write(data)
-        written[name] = data
+        written[out_name] = data
     with A.Archive(base) as br:
         for key, name in BASE_EXTRACT.items():
             data = entry_bytes(br, key)
@@ -590,6 +641,7 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
     written.update(build_hud(bundle_dir, out_dir))
     browser_files, browser = build_browser(bundle_dir, out_dir)
     written.update(browser_files)
+    snd = lambda wav_name: sound_files.get(wav_name, wav_name)
     menu = {
         "format": "isaac-page-assets-1",
         "sheet": "saveselectmenu.png", "paper": "seedunlockpaper.png", "cursor": "cursor.png", "widget": "seedwidget.png",
@@ -599,8 +651,8 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
                   "cursor": list(CURSOR), "title": list(TITLE),
                   "widget": [0, 0, 144, 96]},
         "colours": {"paper": list(facts["paper"]), "ink": list(facts["ink"])},
-        "sounds": {"open": "menu_noteappear.wav", "close": "menu_notehide.wav", "move": "menu_scroll.wav",
-                   "select": "menu_flip_light.wav", "back": "paper_out.wav", "delete": "menu_rip.wav", "paper_in": "paper_in.wav"},
+        "sounds": {"open": snd("menu_noteappear.wav"), "close": snd("menu_notehide.wav"), "move": snd("menu_scroll.wav"),
+                   "select": snd("menu_flip_light.wav"), "back": snd("paper_out.wav"), "delete": snd("menu_rip.wav"), "paper_in": snd("paper_in.wav")},
         "sound_ids": {"menu_scroll": 282, "menu_noteappear": 283, "menu_notehide": 284, "paper_in": 17, "paper_out": 18,
                       "menu_flip_light": 569, "menu_rip": 571},
         "game_size": [480, 270],

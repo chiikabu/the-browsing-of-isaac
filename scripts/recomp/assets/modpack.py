@@ -50,6 +50,7 @@ usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import io
@@ -57,7 +58,10 @@ import json
 import os
 import re
 import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 import zipfile
 import zlib
 
@@ -211,6 +215,15 @@ PACK_MAGIC = b"IMPK\x01\x00\x00\x00"
 PACK_MAX = 19 * MIB              # 19,922,944 < 20,000,000: jsDelivr refuses a GitHub file over 20 MB
 STORED_LIMIT = 20_000_000
 PACK_SKIP_TOP = {"basementrenovator", ".git", ".github"}     # editor data a game never reads
+# Release 34 (--strip-junk): non-game extensions Isaac's engine cannot load + verified 0-ref fanart dirs/logos.
+PACK_SKIP_EXTS = frozenset((
+    ".jpg", ".jpeg", ".gif", ".zip", ".rar", ".7z", ".mp4", ".webm",
+    ".pdn", ".psd", ".ase", ".aseprite", ".fbx", ".blend", ".xcf",
+    ".mp3", ".webp", ".md", ".bat", ".mern",
+))
+PACK_SKIP_PREFIXES = ("resources/art/", "resources/horses/")
+PACK_SKIP_EXACT = frozenset(("logo_reloaded_animated.gif", "logo_reheated.png", "logo_reloaded.png"))
+MP3_VALID_RATES = frozenset((8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000))
 
 
 def wav_header_end(d: bytes) -> int:
@@ -227,6 +240,72 @@ def wav_header_end(d: bytes) -> int:
     return 0
 
 
+def parse_wav_pcm16(d: bytes) -> tuple[int, int, int, int, bytes] | None:
+    """Return (hdr_len, ch, rate, pcm_bytes, trailer) for a 16-bit PCM RIFF/WAVE, else None."""
+    if len(d) < 44 or d[:4] != b"RIFF" or d[8:12] != b"WAVE":
+        return None
+    p, fmt = 12, None
+    while p + 8 <= len(d):
+        cid = d[p:p + 4]
+        sz = struct.unpack_from("<I", d, p + 4)[0]
+        if cid == b"fmt " and sz >= 16:
+            tag, ch, rate, _br, _ba, bits = struct.unpack_from("<HHIIHH", d, p + 8)
+            fmt = (tag, ch, rate, bits)
+        elif cid == b"data":
+            if not fmt or fmt[0] != 1 or fmt[3] != 16 or fmt[1] not in (1, 2) or not fmt[2]:
+                return None
+            hl = p + 8
+            frame = fmt[1] * 2
+            avail = min(sz, len(d) - hl)
+            pcm_len = (avail // frame) * frame
+            if pcm_len < frame * 64:
+                return None
+            return hl, fmt[1], fmt[2], pcm_len, d[hl + pcm_len:]
+        p += 8 + sz + (sz & 1)
+    return None
+
+
+def encode_wav_codec2(d: bytes, codec_name: str, quality: float = 4.0) -> bytes | None:
+    """Encode a 16-bit PCM WAV into IMPK codec 2 envelope: u32 trailerLen | trailer | audio."""
+    info = parse_wav_pcm16(d)
+    if not info:
+        return None
+    hl, ch, rate, pcm_len, trailer = info
+    if codec_name == "mp3" and rate not in MP3_VALID_RATES:
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for --wav-codec " + codec_name)
+    # Build a clean headerless-trailer WAV containing ONLY exact pcm_len frames so ffmpeg
+    # encodes the exact PCM span without tripping on trailing metadata chunks.
+    pcm = d[hl:hl + pcm_len]
+    fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, ch, rate, rate * ch * 2, ch * 2, 16)
+    data_chunk = struct.pack("<4sI", b"data", len(pcm)) + pcm
+    clean_wav = struct.pack("<4sI4s", b"RIFF", 4 + len(fmt_chunk) + len(data_chunk), b"WAVE") + fmt_chunk + data_chunk
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.wav")
+        with open(src, "wb") as f:
+            f.write(clean_wav)
+        if codec_name == "mp3":
+            dst = os.path.join(td, "out.mp3")
+            cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", src, "-map_metadata", "-1",
+                   "-id3v2_version", "0", "-write_xing", "1", "-c:a", "libmp3lame", "-q:a", str(quality), dst]
+        elif codec_name == "flac":
+            dst = os.path.join(td, "out.flac")
+            cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", src, "-map_metadata", "-1",
+                   "-c:a", "flac", "-compression_level", "8", dst]
+        else:
+            raise ValueError("unsupported wav codec: " + codec_name)
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode != 0:
+            return None
+        with open(dst, "rb") as f:
+            audio = f.read()
+    if not audio:
+        return None
+    return struct.pack("<I", len(trailer)) + trailer + audio
+
+
 def _deflate_raw(b: bytes) -> bytes:
     c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
     return c.compress(b) + c.flush()
@@ -237,7 +316,17 @@ def _inflate_raw(b: bytes) -> bytes:
     return d.decompress(b) + d.flush()
 
 
-def _packed_files(folder: str) -> list[tuple[str, str]]:
+def _should_skip_junk(rel: str) -> bool:
+    low = rel.lower()
+    if low in PACK_SKIP_EXACT:
+        return True
+    if low.startswith(PACK_SKIP_PREFIXES):
+        return True
+    _, ext = os.path.splitext(low)
+    return ext in PACK_SKIP_EXTS
+
+
+def _packed_files(folder: str, strip_junk: bool = False) -> list[tuple[str, str]]:
     folder = long_path(folder)
     out = []
     for dp, dn, fn in os.walk(folder):
@@ -249,7 +338,10 @@ def _packed_files(folder: str) -> list[tuple[str, str]]:
         for f in sorted(fn):
             if f.lower() in SKIP_NAMES:
                 continue
-            out.append(((rel + "/" if rel else "") + f, os.path.join(dp, f)))
+            rpath = (rel + "/" if rel else "") + f
+            if strip_junk and _should_skip_junk(rpath):
+                continue
+            out.append((rpath, os.path.join(dp, f)))
     return out
 
 
@@ -262,16 +354,43 @@ def _lane(rel: str, boot: set) -> str:
     return "wav" if low.endswith(".wav") else "lazy"
 
 
-def pack_mod(folder: str, pk_dir: str, mid: str, meta: dict, boot=(), target_mib: float = 4.0) -> dict:
+def pack_mod(folder: str, pk_dir: str, mid: str, meta: dict, boot=(), target_mib: float = 4.0,
+             wav_codec: str = "none", wav_quality: float = 4.0, opt_png: bool = False,
+             strip_junk: bool = False) -> dict:
     """Write one mod's packs and index into pk_dir; returns the catalogue's `packed`
     fields plus the index's name and the names of every file written."""
     boot = {b.lower() for b in boot}
     target = int(target_mib * MIB)
-    files = _packed_files(folder)
-    bodies, entries, heads = {}, [], bytearray()
+    files = _packed_files(folder, strip_junk=strip_junk)
+
+    # Read files once and optionally batch-optimize unique PNGs in parallel (bit-exact GPU RGBA).
+    raw_items: list[tuple[str, bytes]] = []
+    png_unique: dict[str, bytes] = {}
     for rel, full in files:
         with open(full, "rb") as f:
             b = f.read()
+        raw_items.append((rel, b))
+        if opt_png and rel.lower().endswith(".png"):
+            h0 = hashlib.sha256(b).hexdigest()
+            if h0 not in png_unique:
+                png_unique[h0] = b
+
+    png_opt_map: dict[str, bytes] = {}
+    if opt_png and png_unique:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import png_opt as PO  # noqa: E402
+        res = PO.optimize_png_many(list(png_unique.items()), strip_ancillary=True, optimize_alpha=True,
+                                   use_zopfli=True, zopfli_iters=5, kage_strict=False, verify=True)
+        for h0, (out_b, status) in res.items():
+            png_opt_map[h0] = out_b if status == "ok" else png_unique[h0]
+
+    # Collect unique bodies and identify candidate codec-2 WAVs for parallel ffmpeg encoding.
+    bodies, entries, heads = {}, [], bytearray()
+    wav_candidates: list[tuple[str, bytes]] = []
+    for rel, b in raw_items:
+        if opt_png and rel.lower().endswith(".png"):
+            h0 = hashlib.sha256(b).hexdigest()
+            b = png_opt_map.get(h0, b)
         h = hashlib.sha256(b).hexdigest()
         hl = wav_header_end(b) if rel.lower().endswith(".wav") else 0
         if hl:
@@ -282,9 +401,25 @@ def pack_mod(folder: str, pk_dir: str, mid: str, meta: dict, boot=(), target_mib
         if body is None:
             z = _deflate_raw(b) if len(b) >= 64 else b
             codec = 1 if len(z) <= 0.95 * len(b) else 0
-            bodies[h] = {"stored": z if codec else b, "codec": codec, "lane": lane, "first": rel}
+            bodies[h] = {"stored": z if codec else b, "codec": codec, "lane": lane, "first": rel, "raw_len": len(b)}
+            if wav_codec in ("mp3", "flac") and hl and rel.lower().endswith(".wav"):
+                wav_candidates.append((h, b))
         elif lane == "eager":
             body["lane"] = "eager"                  # a body any eager path needs is eager
+
+    wav_coded = 0
+    if wav_candidates:
+        def _enc(pair):
+            h, b = pair
+            return h, encode_wav_codec2(b, wav_codec, wav_quality)
+        workers = min(8, os.cpu_count() or 8, len(wav_candidates))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for h, env in ex.map(_enc, wav_candidates):
+                if env is not None and len(env) <= 0.95 * len(bodies[h]["stored"]):
+                    bodies[h]["stored"] = env
+                    bodies[h]["codec"] = 2
+                    wav_coded += 1
+
     packs, place = [], {}
 
     def new_pack(lane):
@@ -351,11 +486,12 @@ def pack_mod(folder: str, pk_dir: str, mid: str, meta: dict, boot=(), target_mib
     eager = sum(n[1] for n in names if n[2] == "eager")
     return {"index": iname, "indexBytes": len(gz), "eagerBytes": eager, "storedBytes": sum(n[1] for n in names),
             "packs": len(names), "unpacked": index["bytes"], "files": len(entries), "aliases": len(alias),
-            "uniqueBodies": len(bodies), "largest": max(n[1] for n in names), "written": written}
+            "uniqueBodies": len(bodies), "wavCoded": wav_coded, "largest": max(n[1] for n in names), "written": written}
 
 
-def verify_packed(folder: str, pk_dir: str, iname: str) -> tuple[int, int, int]:
-    """Every file of the folder out of the packs, byte for byte, against the source;
+def verify_packed(folder: str, pk_dir: str, iname: str,
+                  opt_png: bool = False, strip_junk: bool = False) -> tuple[int, int, int]:
+    """Every file of the folder out of the packs, verified against the source;
     every pack's and the index's name against its bytes. (files checked, mismatches,
     largest stored file)"""
     with open(os.path.join(pk_dir, iname), "rb") as f:
@@ -375,15 +511,22 @@ def verify_packed(folder: str, pk_dir: str, iname: str) -> tuple[int, int, int]:
     if largest >= STORED_LIMIT:
         bad += 1
 
-    def body_of(row):
-        p, off, ln, codec = row[2], row[3], row[4], row[5]
+    def raw_of(row):
+        p, off, ln = row[2], row[3], row[4]
         if isinstance(p, list):
-            s = b"".join(packs[pi][len(PACK_MAGIC):len(PACK_MAGIC) + li] for pi, li in zip(p, ln))
-        else:
-            s = packs[p][off:off + ln]
-        return _inflate_raw(s) if codec == 1 else s
+            return b"".join(packs[pi][len(PACK_MAGIC):len(PACK_MAGIC) + li] for pi, li in zip(p, ln))
+        return packs[p][off:off + ln]
 
-    src = dict(_packed_files(folder))
+    def body_of(row):
+        s = raw_of(row)
+        return _inflate_raw(s) if row[5] == 1 else s
+
+    po = None
+    if opt_png:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import png_opt as po  # noqa: E402
+
+    src = dict(_packed_files(folder, strip_junk=strip_junk))
     if set(src) != {r[0] for r in index["f"]}:
         bad += 1
     hp = index["heads"]
@@ -392,8 +535,31 @@ def verify_packed(folder: str, pk_dir: str, iname: str) -> tuple[int, int, int]:
     for row in index["f"]:
         with open(src[row[0]], "rb") as f:
             want = f.read()
-        if body_of(row) != want or len(want) != row[1] or hashlib.sha256(want).hexdigest()[:16] != row[6]:
-            bad += 1
+        codec = row[5]
+        if codec == 2:
+            env = raw_of(row)
+            if not row[7] or len(env) < 5 or len(want) != row[1] or hashlib.sha256(want).hexdigest()[:16] != row[6]:
+                bad += 1
+            else:
+                tlen = struct.unpack_from("<I", env, 0)[0]
+                if 4 + tlen >= len(env) or row[7] + tlen > len(want):
+                    bad += 1
+                elif tlen and env[4:4 + tlen] != want[len(want) - tlen:]:
+                    bad += 1
+                else:
+                    aud = env[4 + tlen:]
+                    valid_magic = aud[:3] == b"ID3" or aud[:4] == b"fLaC" or (len(aud) >= 2 and aud[0] == 0xFF and (aud[1] & 0xE0) == 0xE0)
+                    if not valid_magic:
+                        bad += 1
+        elif opt_png and row[0].lower().endswith(".png"):
+            got = body_of(row)
+            if len(got) != row[1] or hashlib.sha256(got).hexdigest()[:16] != row[6]:
+                bad += 1
+            elif got != want and po.verify_png_rgba(want, got, optimize_alpha=True) != "ok":
+                bad += 1
+        else:
+            if body_of(row) != want or len(want) != row[1] or hashlib.sha256(want).hexdigest()[:16] != row[6]:
+                bad += 1
         if row[7]:
             if blob[at:at + row[7]] != want[:row[7]]:
                 bad += 1
@@ -421,6 +587,14 @@ def main(argv=None) -> int:
     ap.add_argument("--boot-list", help="JSON list (or lines) of a packed mod's files a measured boot opens: "
                                         "they go in its eager lane (paths relative to the mod, or mods/<dir>/...)")
     ap.add_argument("--pack-mib", type=float, default=4.0, help="a packed mod's pack target, MiB (default 4)")
+    ap.add_argument("--wav-codec", choices=("none", "mp3", "flac"), default="none",
+                    help="Release 34: encode 16-bit PCM WAVs in packed mods as IMPK codec 2 (mp3 or flac)")
+    ap.add_argument("--wav-quality", type=float, default=4.0,
+                    help="LAME VBR quality for --wav-codec mp3 (default 4.0, ~165 kbps transparent)")
+    ap.add_argument("--opt-png", action="store_true",
+                    help="Release 34: losslessly optimize PNGs in packed mods via png_opt.py (bit-exact GPU RGBA)")
+    ap.add_argument("--strip-junk", action="store_true",
+                    help="Release 34: drop unreferenced non-game extensions and fanart dirs in packed mods")
     ap.add_argument("--experimental", action="append", default=[],
                     help="round 123: a catalogue id or Workshop id whose entry is marked \"experimental\": true "
                          "(the browser warns that it may be buggy and slow). Repeatable")
@@ -542,8 +716,11 @@ def main(argv=None) -> int:
         if mid in packed_src:
             folder, meta = packed_src[mid]
             os.makedirs(pk_dir, exist_ok=True)
-            info = pack_mod(folder, pk_dir, mid, dict(meta, workshop=e.get("workshop")), boot=boot, target_mib=args.pack_mib)
-            checked, bad, largest = verify_packed(folder, pk_dir, info["index"])
+            info = pack_mod(folder, pk_dir, mid, dict(meta, workshop=e.get("workshop")), boot=boot,
+                            target_mib=args.pack_mib, wav_codec=args.wav_codec, wav_quality=args.wav_quality,
+                            opt_png=args.opt_png, strip_junk=args.strip_junk)
+            checked, bad, largest = verify_packed(folder, pk_dir, info["index"],
+                                                  opt_png=args.opt_png, strip_junk=args.strip_junk)
             if bad:
                 print("  %s: the round trip out of the packs FAILED (%d mismatch(es))" % (e["name"], bad))
                 return 1
