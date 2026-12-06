@@ -25,6 +25,7 @@ const fixture = String.raw`
 #include <emscripten/html5.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void isaac_gl_enable_vertex_attrib_array(GLuint index);
@@ -37,6 +38,9 @@ void isaac_gl_draw_arrays_instanced(GLenum mode, GLint first, GLsizei count,
                                    GLsizei prims);
 void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
                            uint32_t indices_va);
+void isaac_gl_reset_state(void);
+uint32_t isaac_gl_ring_cap(int which);
+void isaac_gl_lazy_drip_reset(void);
 
 void isaac_log(const char *fmt, ...) {
     va_list ap;
@@ -294,6 +298,71 @@ EMSCRIPTEN_KEEPALIVE uint32_t pixel(int x, int y) {
          | ((uint32_t)rgba[3] << 24u);
 }
 EMSCRIPTEN_KEEPALIVE int error(void) { return (int)glGetError(); }
+EMSCRIPTEN_KEEPALIVE uint32_t ring_cap(int which) { return isaac_gl_ring_cap(which); }
+EMSCRIPTEN_KEEPALIVE void reset_low_ram(int low) {
+    setenv("ISAAC_LOW_RAM", low ? "1" : "0", 1);
+    isaac_gl_reset_state();
+    isaac_gl_lazy_drip_reset();
+}
+
+static uint8_t *g_lazy_check_dst;
+static uint32_t g_lazy_check_w, g_lazy_check_bands, g_lazy_check_nulls;
+static void lazy_capture_upload(uint32_t target, uint32_t level, uint32_t ifmt,
+                                uint32_t w, uint32_t h, uint32_t border,
+                                uint32_t format, uint32_t type,
+                                uint32_t y, uint32_t rows, const uint8_t *px) {
+    (void)target; (void)level; (void)ifmt; (void)h; (void)border; (void)format; (void)type;
+    if (!px) { ++g_lazy_check_nulls; return; }
+    ++g_lazy_check_bands;
+    memcpy(g_lazy_check_dst + (size_t)y * (size_t)g_lazy_check_w * 4u, px, (size_t)rows * (size_t)w * 4u);
+}
+
+// Release 35: test > 4 MiB (1024x1280 = 5 MiB) 2-pass exact-size lazy encode,
+// bit-exact RGBA decode, and ISAAC_LOW_RAM=1 1 MiB vs desktop 4 MiB banding.
+EMSCRIPTEN_KEEPALIVE int lazy_large_case(int low_ram) {
+    const uint32_t w = 1024u, h = 1280u;
+    const size_t raw = (size_t)w * (size_t)h * 4u; /* 5 MiB > 4 MiB exact-pass threshold */
+    setenv("ISAAC_LOW_RAM", low_ram ? "1" : "0", 1);
+    isaac_gl_lazy_drip_reset();
+    isaac_lazy_set_band(0u);
+    uint8_t *src = (uint8_t *)malloc(raw);
+    uint8_t *dst = (uint8_t *)malloc(raw);
+    if (!src || !dst) { free(src); free(dst); return -1; }
+    memset(src, 0, raw);
+    memset(dst, 0x5au, raw);
+    // Mix repeat runs and literal gradients so both token types run across > 4 MiB
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t *row = src + (size_t)y * (size_t)w * 4u;
+        if ((y & 7u) == 0u) {
+            for (uint32_t x = 0; x < 64u; ++x) {
+                row[x * 4u + 0u] = (uint8_t)((x * 3u + y) & 255u);
+                row[x * 4u + 1u] = (uint8_t)((y * 5u) & 255u);
+                row[x * 4u + 2u] = (uint8_t)(x ^ 0xa5u);
+                row[x * 4u + 3u] = 255u;
+            }
+        } else if ((y & 3u) == 1u) {
+            for (uint32_t x = 100u; x < 180u; ++x) {
+                row[x * 4u + 0u] = 0x77u; row[x * 4u + 1u] = 0x77u;
+                row[x * 4u + 2u] = 0x77u; row[x * 4u + 3u] = 0x77u;
+            }
+        }
+    }
+    int ok_defer = isaac_lazy_tex_defer(42u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, src);
+    if (!ok_defer || !isaac_lazy_tex_pending(42u)) { free(src); free(dst); return -2; }
+    g_lazy_check_dst = dst; g_lazy_check_w = w; g_lazy_check_bands = 0u; g_lazy_check_nulls = 0u;
+    int ok_mat = isaac_lazy_tex_materialize(42u, lazy_capture_upload);
+    int eq = (memcmp(src, dst, raw) == 0);
+    // Also verify incompressible > 4 MiB texture is cleanly refused (LAZY_OVER)
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < raw; i += 4u) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        memcpy(src + i, &rng, 4u);
+    }
+    int refused = !isaac_lazy_tex_defer(43u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, src);
+    free(src); free(dst);
+    if (!ok_mat || !eq || !refused || g_lazy_check_nulls != 1u) return -3;
+    return (int)g_lazy_check_bands;
+}
 `;
 
 const buildFixture = String.raw`
@@ -309,6 +378,7 @@ if not emcc:
     sys.exit(0)
 host = root / 'scripts/recomp/host'
 command = [emcc, str(temporary / 'fixture.c'), str(host / 'src/host_gl_clientarrays.c'),
+           str(host / 'src/host_gl_lazy.c'),
            '-I', str(host / 'include'), '-O2', '-std=gnu11', '--no-entry',
            '-sENVIRONMENT=web', '-sMODULARIZE=1', '-sEXPORT_NAME=createClientArrays',
            '-sSINGLE_FILE=1', '-sINITIAL_MEMORY=33554432', '-sALLOW_MEMORY_GROWTH=0',
@@ -373,7 +443,7 @@ test('client arrays render exact spans at the Wasm memory boundary', async (t) =
   let skipped;
   withWasmBuildCache({
     tag: 'recomp-gl-clientarrays',
-    files: [filename, buildBoot, join(host, 'src', 'host_gl_clientarrays.c'), join(host, 'include', 'isaac_host.h')],
+    files: [filename, buildBoot, join(host, 'src', 'host_gl_clientarrays.c'), join(host, 'src', 'host_gl_lazy.c'), join(host, 'include', 'isaac_host.h')],
     extra: JSON.stringify({ EMCC: process.env.EMCC, EMSDK: process.env.EMSDK }),
     wasmPath: modulePath,
     build() {
@@ -483,9 +553,35 @@ test('client arrays render exact spans at the Wasm memory boundary', async (t) =
       const staged = await draw(page, '_unsupported_type_case', [0]);
       assert.deepEqual(staged, raw);
     });
+    await t.test('Release 35: ISAAC_LOW_RAM=1 shrinks VBO/IBO rings (1 MiB / 256 KiB) while preserving desktop defaults (4 MiB / 1 MiB)', async () => {
+      await page.evaluate(() => window.fixture._reset_low_ram(0));
+      expectPixels(await draw(page, '_render_case', [0, 0x1406, 3, 32, 2, 0, 0]), magenta);
+      const desktopCaps = await page.evaluate(() => [window.fixture._ring_cap(0), window.fixture._ring_cap(1)]);
+      assert.deepEqual(desktopCaps, [4 * 1024 * 1024, 1 * 1024 * 1024], 'desktop VBO/IBO ring sizes unchanged');
+
+      await page.evaluate(() => window.fixture._reset_low_ram(1));
+      expectPixels(await draw(page, '_render_case', [0, 0x1406, 3, 32, 2, 0, 1]), cyan);
+      const lowCaps = await page.evaluate(() => [window.fixture._ring_cap(0), window.fixture._ring_cap(1)]);
+      assert.deepEqual(lowCaps, [1 * 1024 * 1024, 256 * 1024], 'low-RAM mobile VBO/IBO ring sizes halved/quartered');
+    });
+    await t.test('Release 35: >4 MiB lazy textures use 2-pass exact encode and adaptive 1 MiB / 4 MiB upload bands', async () => {
+      const desktopBands = await page.evaluate(() => window.fixture._lazy_large_case(0));
+      const lowRamBands = await page.evaluate(() => window.fixture._lazy_large_case(1));
+      assert.equal(desktopBands, 2, '5 MiB texture materializes in 2 x 4 MiB bands on desktop');
+      assert.equal(lowRamBands, 5, '5 MiB texture materializes in 5 x 1 MiB bands under ISAAC_LOW_RAM=1');
+    });
     await page.close();
   } finally {
     await browser?.close();
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+});
+
+test('Release 35: host_gl_webgl.c low-RAM 1 MiB band and 30-present stale fence expiry contract', () => {
+  const gl = readFileSync(join(host, 'src', 'host_gl_webgl.c'), 'utf8');
+  assert.ok(gl.includes('#define TEX_BAND_BYTES (4u << 20)'), 'desktop 4 MiB band constant preserved');
+  assert.ok(gl.includes('#define TEX_BAND_BYTES_LOW_RAM (1u << 20)'), 'low-RAM 1 MiB band constant defined');
+  assert.ok(gl.includes('getenv("ISAAC_LOW_RAM")') && gl.includes('tex_band_bytes()'), 'tex_band_bytes honors ISAAC_LOW_RAM');
+  assert.ok(gl.includes('#define RP_FENCE_STALE_PRESENTS 30u') && gl.includes('g_rp_fence_present'),
+    'rp_harvest expires stale fences after 30 presents');
 });

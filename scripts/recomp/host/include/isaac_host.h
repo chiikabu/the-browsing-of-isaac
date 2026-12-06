@@ -100,42 +100,43 @@ extern "C" {
  * it. They are host-written but guest-readable, and corrupting them breaks the
  * guest, not the runtime.
  */
-/* Round 24f grew the guest heap from 192 MiB to 768 MiB: the game preloads its
- * whole sound catalogue -- 1,557 WAV samples, 269 MB of PCM once the DLC
- * archives are mounted -- and the old arena ran out at 201 MB live.
+/* Round 24f grew the guest heap from 192 MiB to 768 MiB for the preloaded sound
+ * catalogue (1,557 WAV samples, 269 MB of PCM). Round 66 took it to 512 MiB and
+ * round 69 to 384 MiB. Round 127 (host_snd_lazy.c) detached all 1,538 unplayed
+ * sound buffers, dropping vanilla's post-boot live guest heap to 84.6 MiB and
+ * peak to 88.4 MiB (147.3 MiB across a 100-item / 30-floor Mother run).
  *
- * Round 66 took it to 512 MiB and round 69 to 384 on the engine's own evidence. The arena is
- * committed with the wasm memory, so its size is resident bytes on every
- * machine that opens the page, and the high-water report in host_shims_heap.c
- * peaks at 350.1 MiB -- the same figure after 900, 4,000 and 6,000 frames,
- * because the catalogue is nearly all of it and it is preloaded at boot. 512
- * leaves 162 MiB of deliberate headroom and takes INITIAL_MEMORY from 1088 MiB
- * to 832. The host base (-sGLOBAL_BASE) is 0x24000000; build_boot.py /
- * build_selftest.py carry the same number, recomp_rt.h's RECOMP_GUEST_LIMIT
- * matches it, and INITIAL_MEMORY clears it. */
-#define ISAAC_SHIM_BASE       0x1b000000u       /* one 16-byte slot per import */
-#define ISAAC_SHIM_STRIDE     16u
-#define ISAAC_TEB_VA          0x1a000000u       /* fake TEB                    */
-#define ISAAC_PEB_VA          0x1a001000u
-#define ISAAC_TLS_ARRAY_VA    0x1a002000u       /* TEB+0x2c expansion slots */
-#define ISAAC_TLS_BLOCK_VA    0x1a003000u       /* TLS block copy, index 0   */
-#define ISAAC_TLS_BLOCK_SIZE  0x400u
+ * Release 35 returns the fixed guest arena to 192 MiB and compacts the ~48.7 MiB
+ * of dead gaps between heap, stack, TEB/modules/handles, shims, and the 1 MiB
+ * guard so ISAAC_HOST_BASE_VA (-sGLOBAL_BASE) drops from 0x1c000000 (448 MiB)
+ * to 0x0d000000 (208 MiB, -240 MiB). Heavy mods and mega-runs overflow smoothly
+ * via Round 101 overflow segments in host_shims_heap.c. build_boot.py,
+ * build_selftest.py, recomp_rt.h (RECOMP_GUEST_LIMIT), and oracle_replay.c
+ * carry the same host base. */
 #define ISAAC_HEAP_VA         0x00d00000u       /* VirtualAlloc arena          */
-#define ISAAC_HEAP_SIZE       0x18000000u       /* 384 MiB                     */
-#define ISAAC_STACK_TOP_VA    0x19ff0000u       /* guest stack grows down      */
+#define ISAAC_HEAP_SIZE       0x0c000000u       /* 192 MiB                     */
+#define ISAAC_STACK_TOP_VA    0x0ce00000u       /* guest stack grows down      */
 #define ISAAC_STACK_SIZE      0x00100000u       /* PE StackReserve, measured   */
+
+#define ISAAC_TEB_VA          0x0ce00000u       /* fake TEB                    */
+#define ISAAC_PEB_VA          0x0ce01000u
+#define ISAAC_TLS_ARRAY_VA    0x0ce02000u       /* TEB+0x2c expansion slots    */
+#define ISAAC_TLS_BLOCK_VA    0x0ce03000u       /* TLS block copy, index 0     */
+#define ISAAC_TLS_BLOCK_SIZE  0x400u
 
 /* Module handles and kernel-object handles. Guest-side, because the guest holds
  * them, but in ranges nothing else uses so a stray handle is recognisable. */
-#define ISAAC_MODULE_BASE     0x1a010000u       /* HMODULE tokens, stride 0x1000 */
+#define ISAAC_MODULE_BASE     0x0ce10000u       /* HMODULE tokens, stride 0x1000 */
 #define ISAAC_MODULE_STRIDE   0x1000u
-#define ISAAC_HANDLE_BASE     0x1a030000u       /* kernel objects, stride 16     */
+#define ISAAC_HANDLE_BASE     0x0ce40000u       /* kernel objects, stride 16     */
 #define ISAAC_HANDLE_STRIDE   16u
+#define ISAAC_SHIM_BASE       0x0ce80000u       /* one 16-byte slot per import   */
+#define ISAAC_SHIM_STRIDE     16u
 
-#define ISAAC_GUEST_LIMIT_VA  0x1bf00000u       /* nothing guest above this    */
-#define ISAAC_GUARD_VA        0x1bf00000u
+#define ISAAC_GUEST_LIMIT_VA  0x0cf00000u       /* nothing guest above this    */
+#define ISAAC_GUARD_VA        0x0cf00000u
 #define ISAAC_GUARD_SIZE      0x00100000u
-#define ISAAC_HOST_BASE_VA    0x1c000000u       /* -sGLOBAL_BASE=469762048     */
+#define ISAAC_HOST_BASE_VA    0x0d000000u       /* -sGLOBAL_BASE=218103808     */
 
 /* Round 101: the guest heap's overflow segments (host_shims_heap.c). When the
  * arena below the limit is full, the allocator takes a segment from the host's
@@ -147,7 +148,7 @@ extern "C" {
  * A segment is guest memory in every sense but its address, so a pointer into
  * one has to pass the check below. Weak, so every build links whether or not
  * it carries the allocator; {lo, size} per segment. */
-#define ISAAC_OVF_MAX 16u
+#define ISAAC_OVF_MAX 64u
 __attribute__((weak)) uint32_t g_isaac_ovf_n;
 __attribute__((weak)) uint32_t g_isaac_ovf[ISAAC_OVF_MAX][2];
 

@@ -27,6 +27,7 @@ import { createPackStore, createPackDownloader, createModUpdater } from './mods.
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
 import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
+await (async () => {
 // The page's own folder. Relative to document.baseURI, not location.href: inside the
 // .svg build the page is an iframe's srcdoc, whose location is about:srcdoc (not a
 // base any URL can be resolved against) and whose base URL is the .svg's.
@@ -56,7 +57,7 @@ const canvas = $('canvas'), overlay = $('overlay'), playBtn = $('play'), statusE
 const STATS = params.get('stats') === '1';
 if (STATS) { $('fps').hidden = false; $('stages').hidden = false; overlay.classList.add('stats'); }
 let moduleReady = false, bootReady = false, mainStarted = false, gameReady = false, audioOutput = null;
-let errorShown = false;
+let errorShown = false, lastError = null, lastEnabledMods = null;
 let sticksTag = null, touchControls = null, lastStill = false;
 overlay.setAttribute('aria-busy', 'true');
 $('bar').setAttribute('aria-label', 'Startup progress');
@@ -226,8 +227,16 @@ function setStatus(text, detail) {
 // chunked build, so the reader Worker still fetches in parallel) or with bytes (the
 // single-file build, which has them inline). Absent, everything below is unchanged.
 const portable = (typeof window !== 'undefined' && window.isaacPortable) || null;
-if (portable && typeof portable.progress === 'function' && window.__isaacPortableData)
-  window.__isaacPortableData.onProgress = render;
+
+// Wire basic error-panel buttons before the capability check so an early
+// unsupported-browser notice has working Reload / Copy log / Dismiss controls.
+if ($('copylog-btn')) $('copylog-btn').addEventListener('click', () => {
+  const text = (window.isaacLog || []).join('\n');
+  const done = () => { $('copylog-btn').textContent = 'Copied'; };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+});
+if ($('reload-btn')) $('reload-btn').addEventListener('click', () => location.reload());
+if ($('dismiss-btn')) $('dismiss-btn').addEventListener('click', () => { $('error').hidden = true; });
 
 // Check actual APIs before starting the pipeline, not browser names or versions.
 // The native engine still requires JSPI and a WebGL 2 context.
@@ -235,7 +244,7 @@ let runtimeError = '';
 let gpuRenderer = 'gpu?';   // read off the probe context below, for the frame-rate line's machine note
 if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function'
   || typeof WebAssembly.promising !== 'function') {
-  runtimeError = 'This game requires WebAssembly JavaScript Promise Integration (JSPI). Update your browser or use a browser with JSPI support.';
+  runtimeError = 'This game requires WebAssembly JavaScript Promise Integration (JSPI), which this browser does not support yet (iOS 18 Safari does not support JSPI). Use Chrome 137+, Edge 137+, Firefox 153+, or Safari 27 / iOS 27+.';
 } else {
   let gl = null;
   try { gl = document.createElement('canvas').getContext('webgl2'); } catch { /* unsupported or disabled */ }
@@ -250,9 +259,13 @@ if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'fun
   }
 }
 if (runtimeError) {
-  showError('Browser not supported', runtimeError);
-  throw new Error(runtimeError);
+  if (window.__isaacPortableData) window.__isaacPortableData.onProgress = null;
+  for (const id of ['bar', 'percentage', 'loader-isaac', 'status']) { const el = $(id); if (el) el.hidden = true; }
+  showError('Browser not supported', runtimeError, false, { unsupported: true });
+  return;
 }
+if (portable && typeof portable.progress === 'function' && window.__isaacPortableData)
+  window.__isaacPortableData.onProgress = render;
 
 // ---- manifest + index: the totals, the versions ------------------------------
 let manifest = null;
@@ -410,14 +423,108 @@ hooks.fetchBytes = async (url) => {
   if (expected && got !== expected) console.warn(`${rel}: ${got} bytes, the index says ${expected}`);
   return out;
 };
+function isLowRamDevice() {
+  try {
+    const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  } catch { return false; }
+}
+function moduleImportsMemory(mod) {
+  try {
+    return !!(mod && typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function'
+      && typeof WebAssembly.Module.imports === 'function'
+      && WebAssembly.Module.imports(mod).some((imp) => imp && imp.kind === 'memory'));
+  } catch { return false; }
+}
+function createAdaptiveWasmMemory() {
+  const lowRam = params.get('ISAAC_LOW_RAM') === '1' || (params.get('ISAAC_LOW_RAM') !== '0' && isLowRamDevice());
+  const tiers = lowRam
+    ? [{ initial: 4608, maximum: 16384 }, { initial: 4096, maximum: 12288 }, { initial: 4096, maximum: 8192 }, { initial: 4096, maximum: 6144 }]
+    : [{ initial: 6144, maximum: 32767 }, { initial: 4608, maximum: 16384 }, { initial: 4096, maximum: 12288 }, { initial: 4096, maximum: 8192 }, { initial: 4096, maximum: 6144 }];
+  let lastErr = null;
+  for (let i = 0; i < tiers.length; i++) {
+    const t = tiers[i];
+    try {
+      const mem = new WebAssembly.Memory(t);
+      window.isaacWasmMemoryStats = {
+        initialPages: t.initial, maximumPages: t.maximum,
+        initialMiB: t.initial / 16, maximumMiB: Math.floor(t.maximum / 16),
+        lowRam, retries: i,
+      };
+      return mem;
+    } catch (e) {
+      lastErr = e;
+      if (!(e instanceof RangeError || (e && e.name === 'RangeError'))) throw e;
+    }
+  }
+  throw lastErr || new RangeError('WebAssembly.Memory allocation failed');
+}
+let compiledWasm = null;
+async function compilePortableWasm() {
+  const st = stages.module;
+  st.received = 0; render();
+  if (typeof portable.streamFor === 'function' && typeof WebAssembly.compileStreaming === 'function' && typeof Response === 'function') {
+    const stream = portable.streamFor('boot.wasm');
+    if (stream) {
+      const mod = await WebAssembly.compileStreaming(new Response(stream, { headers: { 'Content-Type': 'application/wasm' } }));
+      st.received = st.total || st.received; st.done = true; render();
+      window.isaacWasmStreamed = true;
+      return mod;
+    }
+  }
+  if (typeof WebAssembly.compile === 'function') {
+    let bytes = await portable.bytesFor('boot.wasm', 0, 0);
+    st.received = bytes.length; st.done = true; render();
+    const mod = await WebAssembly.compile(bytes);
+    try { if (bytes.buffer && typeof bytes.buffer.transfer === 'function' && !bytes.buffer.detached) bytes.buffer.transfer(0); } catch { /* GC reclaims */ }
+    bytes = null;
+    window.isaacWasmStreamed = false;
+    return mod;
+  }
+  return null;
+}
+hooks.prepareWasm = async (cfg) => {
+  if (!portable) return;
+  try {
+    compiledWasm = await compilePortableWasm();
+    if (compiledWasm && !cfg.wasmMemory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(compiledWasm)) {
+      cfg.wasmMemory = createAdaptiveWasmMemory();
+    }
+  } catch (e) {
+    showError('The module failed to load', e && e.message || String(e));
+    throw e;
+  }
+};
 hooks.instantiateWasm = (info, receive) => {
   (async () => {
     const st = stages.module;
+    if (compiledWasm) {
+      const mod = compiledWasm;
+      compiledWasm = null;
+      const res = await WebAssembly.instantiate(mod, info);
+      const instance = res && res.instance ? res.instance : res;
+      moduleReady = true; st.done = true; render();
+      setStatus('loading');
+      receive(instance, mod);
+      return;
+    }
     st.received = 0; render();
     if (portable) {
-      // no server to stream from: the bytes are inline or in a chunk, so the
-      // module is compiled from them directly (no instantiateStreaming, and so
-      // none of round 40's code-cache benefit -- a portable build pays that)
+      // Stream-compile when available so no 45 MB contiguous Uint8Array is allocated
+      // (#33), and detach bytes before WebAssembly.instantiate allocates linear memory (#34).
+      const mod = await compilePortableWasm();
+      if (mod) {
+        if (info && info.env && !info.env.memory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(mod)) {
+          info.env.memory = createAdaptiveWasmMemory();
+        }
+        const res = await WebAssembly.instantiate(mod, info);
+        const instance = res && res.instance ? res.instance : res;
+        moduleReady = true; render();
+        setStatus('loading');
+        receive(instance, mod);
+        return;
+      }
       const bytes = await portable.bytesFor('boot.wasm', 0, 0);
       st.received = bytes.length; st.done = true; render();
       const { instance, module } = await WebAssembly.instantiate(bytes, info);
@@ -452,6 +559,7 @@ hooks.instantiateWasm = (info, receive) => {
 let moduleRef = null;
 hooks.beforeMain = (m) => new Promise((resolve) => {
   bootReady = true;
+  if (portable && typeof portable.startPrefetch === 'function') portable.startPrefetch();
   moduleRef = m;
   stages.boot.done = true; render();
   const start = () => {
@@ -548,22 +656,27 @@ function unlockAudio(m, focus = true) {
 }
 
 // ---- the error / ended panel ----------------------------------------------------
-let lastError = null, lastEnabledMods = null;
-function showError(title, text, ended = false) {
+function showError(title, text, ended = false, opts = null) {
   if (errorShown && !ended) return;
+  const unsupported = !!(opts && opts.unsupported);
   errorShown = true;
   lastError = { title, text: text || '', ended: !!ended };
-  renderProgress();
+  if (!unsupported) renderProgress();
   overlay.setAttribute('aria-busy', 'false');
   const panel = $('error');
   panel.className = ended ? 'ended' : '';
+  if (panel.style) panel.style.maxHeight = unsupported ? '92%' : '';
   $('error-title').textContent = title;
   $('error-text').textContent = text || '';
-  $('errlog').textContent = crashExcerpt(window.isaacLog || []).join('\n');
-  if ($('issue-btn')) $('issue-btn').hidden = !!ended;
+  if ($('errlog')) {
+    $('errlog').textContent = unsupported ? '' : crashExcerpt(window.isaacLog || []).join('\n');
+    $('errlog').hidden = unsupported;
+  }
+  if ($('copylog-btn')) $('copylog-btn').hidden = unsupported;
+  if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported;
   panel.hidden = false;
   // a stop with mods on or a corrupt suspended run: both ways out are on the panel
-  if (!ended) { offerNoMods(); offerClearRun(); }
+  if (!ended && !unsupported) { offerNoMods(); offerClearRun(); }
 }
 
 // ---- starting without mods (round 101) -------------------------------------------
@@ -731,12 +844,6 @@ let syncAmbient = () => {};
     syncAmbient();
   } catch { /* decoration */ }
 })();
-$('copylog-btn').addEventListener('click', () => {
-  const text = (window.isaacLog || []).join('\n');
-  const done = () => { $('copylog-btn').textContent = 'Copied'; };
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
-});
-$('reload-btn').addEventListener('click', () => location.reload());
 // a page whose markup was built before round 101 has no such button: made here
 if (!$('nomods-btn')) {
   const b = document.createElement('button');
@@ -821,7 +928,6 @@ $('clearrun-btn').addEventListener('click', async () => {
   try { await clearSavedRuns(); } catch (e) { console.warn('[saves] could not clear saved run:', e.message); }
   location.reload();
 });
-$('dismiss-btn').addEventListener('click', () => { $('error').hidden = true; });
 window.addEventListener('error', (ev) => showError('A script error', ev.message));
 window.addEventListener('unhandledrejection', (ev) => showError('The pipeline failed', String(ev.reason && ev.reason.message || ev.reason)));
 
@@ -1845,3 +1951,4 @@ try {
 setStatus('loading');
 stages.module.received = 0;
 import('./boot_web.mjs').catch((e) => showError('The pipeline failed', e.message));
+})();

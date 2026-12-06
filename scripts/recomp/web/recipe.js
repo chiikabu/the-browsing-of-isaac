@@ -142,6 +142,9 @@ function isaacRecipeDecode(src, vorbis) {
   // the stream decoded into one plane per channel, `need` frames long at most: each
   // output is copied straight to its place, and what lies past the share is not copied
   function webcodecs(head, packets, need) {
+    if (typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') {
+      return Promise.reject(new Error('WebCodecs AudioDecoder (Vorbis) is not supported in this browser'));
+    }
     return new Promise(function (resolve, reject) {
       var planes = [], frames = 0;
       for (var c0 = 0; c0 < head.ch; c0++) planes.push(new Float32Array(need));

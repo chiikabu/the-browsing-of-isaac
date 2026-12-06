@@ -21,7 +21,8 @@
  * host mapping (and IndexedDB for saves) without changing these handlers.
  */
 #include "isaac_host.h"
-#define FS_WIN_SLOTS 32           /* round 41: LRU windows per windowed file (see fs_window_read) */
+#define FS_WIN_SLOTS         32u  /* round 41: max LRU windows per windowed file (desktop) */
+#define FS_WIN_SLOTS_LOW_RAM 8u   /* R35: low-RAM / mobile LRU window cap (-48..96 MiB host heap) */
 #include "shim_decls.h"
 
 #include <stdlib.h>
@@ -43,7 +44,11 @@
  * sorting last (its whole resources/sfx) were dropped without a word. The
  * slot shrank to fit (the window caches moved out, below), so the table costs
  * about what 16,384 slots did. */
-#define FS_SLOTS      65536u
+/* Release 35: g_fs / g_fs_hash / g_kid_* grow dynamically from FS_SLOTS_INIT
+ * (1,024 slots, ~204 KB) up to FS_SLOTS_MAX (65,536 slots) instead of reserving
+ * 13.25 MiB of static .bss upfront on vanilla / light-mod sessions. */
+#define FS_SLOTS_INIT 1024u
+#define FS_SLOTS_MAX  65536u
 #define FS_FILE_RG    64u
 #define FS_FIND_RG    8u
 /* Round 107: 4096 (was 2048). Fiend Folio's resources/gfx/effects/dogs holds
@@ -97,22 +102,22 @@ typedef struct {
 #define FS_WIN_FILES 64u
 static fs_wincache g_wc[FS_WIN_FILES];
 
-static fs_entry g_fs[FS_SLOTS];
+static fs_entry *g_fs;
+static uint32_t  g_fs_cap;
 
-/* Round 12f: key -> slot hash index (open addressing, FNV-1a). fs_find was a
- * strcmp over all 16384 slots per lookup -- 1 s of a 12 s boot once the
- * allocator stopped hiding it. A delete takes its own entry out
- * (fs_hash_remove). */
-#define FS_HASH 262144u                      /* round 95: 4x FS_SLOTS, as before */
-static uint32_t g_fs_hash[FS_HASH];          /* slot index + 1, 0 = empty */
+/* Round 12f / Release 35: key -> slot hash index (open addressing, FNV-1a).
+ * Capacity is always 4 * g_fs_cap (power of two) and rehashed when g_fs grows. */
+static uint32_t *g_fs_hash;          /* slot index + 1, 0 = empty */
+static uint32_t  g_fs_hash_cap;
 static uint32_t fs_hash_key(const char *k) {
     uint32_t h = 2166136261u;
     for (; *k; ++k) { h ^= (uint8_t)*k; h *= 16777619u; }
     return h;
 }
 static void fs_hash_insert(uint32_t slot) {
-    uint32_t h = fs_hash_key(g_fs[slot].key) & (FS_HASH - 1u);
-    while (g_fs_hash[h]) h = (h + 1u) & (FS_HASH - 1u);
+    const uint32_t M = g_fs_hash_cap - 1u;
+    uint32_t h = fs_hash_key(g_fs[slot].key) & M;
+    while (g_fs_hash[h]) h = (h + 1u) & M;
     g_fs_hash[h] = slot + 1u;
 }
 /* Take one live slot out of the open-addressing table (backward-shift delete:
@@ -121,7 +126,8 @@ static void fs_hash_insert(uint32_t slot) {
  * delete, which made a boot that deletes thousands of files with a large mod
  * installed take minutes (61k entries x every DeleteFileA/RemoveDirectoryA). */
 static void fs_hash_remove(uint32_t slot) {
-    const uint32_t M = FS_HASH - 1u;
+    if (!g_fs_hash || !g_fs_hash_cap) return;
+    const uint32_t M = g_fs_hash_cap - 1u;
     uint32_t i = fs_hash_key(g_fs[slot].key) & M;
     while (g_fs_hash[i] && g_fs_hash[i] != slot + 1u) i = (i + 1u) & M;
     if (!g_fs_hash[i]) return;                       /* not indexed */
@@ -240,8 +246,10 @@ static int fs_key(const char *p, char *out, size_t cap) {
 }
 
 static fs_entry *fs_find(const char *key) {
-    uint32_t h = fs_hash_key(key) & (FS_HASH - 1u);
-    for (uint32_t n = 0; n < FS_HASH && g_fs_hash[h]; ++n, h = (h + 1u) & (FS_HASH - 1u)) {
+    if (!g_fs || !g_fs_hash || !g_fs_hash_cap) return NULL;
+    const uint32_t M = g_fs_hash_cap - 1u;
+    uint32_t h = fs_hash_key(key) & M;
+    for (uint32_t n = 0; n < g_fs_hash_cap && g_fs_hash[h]; ++n, h = (h + 1u) & M) {
         fs_entry *e = &g_fs[g_fs_hash[h] - 1u];
         if (e->live && strcmp(e->key, key) == 0) return e;
     }
@@ -254,28 +262,57 @@ static fs_entry *fs_find(const char *key) {
  * deletes only clear `live`, which a listing checks. */
 static uint32_t g_fs_gen = 1u;
 static uint32_t g_kid_gen;                   /* generation the index was built for */
-static uint32_t g_kid_head[FS_SLOTS], g_kid_tail[FS_SLOTS], g_kid_next[FS_SLOTS];   /* slot + 1, 0 = none */
+static uint32_t *g_kid_head, *g_kid_tail, *g_kid_next;   /* slot + 1, 0 = none */
+static uint32_t g_kid_cap;
 
 static uint32_t g_fs_next_free;              /* rotating hint for fs_new */
 static uint32_t g_fs_high;                   /* round 95: one past the highest slot ever used; scans stop there */
+
+static int fs_ensure_cap(uint32_t need) {
+    if (g_fs_cap >= need) return 1;
+    uint32_t ncap = g_fs_cap ? g_fs_cap : FS_SLOTS_INIT;
+    while (ncap < need && ncap < FS_SLOTS_MAX) ncap <<= 1;
+    if (ncap < need) return 0;
+    uint32_t nhcap = ncap * 4u;
+    uint32_t *nhash = (uint32_t *)calloc(nhcap, sizeof *nhash);
+    if (!nhash) return 0;
+    fs_entry *nfs = (fs_entry *)realloc(g_fs, (size_t)ncap * sizeof *nfs);
+    if (!nfs) { free(nhash); return 0; }
+    memset(nfs + g_fs_cap, 0, (size_t)(ncap - g_fs_cap) * sizeof *nfs);
+    free(g_fs_hash);
+    g_fs = nfs;
+    g_fs_cap = ncap;
+    g_fs_hash = nhash;
+    g_fs_hash_cap = nhcap;
+    for (uint32_t i = 0; i < g_fs_high; ++i)
+        if (g_fs[i].live) fs_hash_insert(i);
+    return 1;
+}
+uint32_t isaac_fs_slot_cap(void) { return g_fs_cap; }
+
 static fs_entry *fs_new(const char *key, int is_dir) {
     fs_entry *e = fs_find(key);
     if (e) return e;
-    for (unsigned n = 0; n < FS_SLOTS; ++n) {
-        uint32_t i = (g_fs_next_free + n) % FS_SLOTS;
-        if (!g_fs[i].live) {
-            memset(&g_fs[i], 0, sizeof g_fs[i]);
-            strncpy(g_fs[i].key, key, sizeof g_fs[i].key - 1);
-            g_fs[i].is_dir = (uint8_t)is_dir;
-            g_fs[i].live = 1;
-            fs_hash_insert(i);
-            ++g_fs_gen;
-            g_fs_next_free = (i + 1u) % FS_SLOTS;
-            if (i + 1u > g_fs_high) g_fs_high = i + 1u;
-            return &g_fs[i];
-        }
+    if (!g_fs_cap && !fs_ensure_cap(FS_SLOTS_INIT)) return NULL;
+    uint32_t slot = 0xFFFFFFFFu;
+    for (uint32_t n = 0; n < g_fs_cap; ++n) {
+        uint32_t i = (g_fs_next_free + n) % g_fs_cap;
+        if (!g_fs[i].live) { slot = i; break; }
     }
-    return NULL;
+    if (slot == 0xFFFFFFFFu) {
+        uint32_t old_cap = g_fs_cap;
+        if (old_cap >= FS_SLOTS_MAX || !fs_ensure_cap(old_cap * 2u)) return NULL;
+        slot = old_cap;
+    }
+    memset(&g_fs[slot], 0, sizeof g_fs[slot]);
+    strncpy(g_fs[slot].key, key, sizeof g_fs[slot].key - 1);
+    g_fs[slot].is_dir = (uint8_t)is_dir;
+    g_fs[slot].live = 1;
+    fs_hash_insert(slot);
+    ++g_fs_gen;
+    g_fs_next_free = (slot + 1u) % g_fs_cap;
+    if (slot + 1u > g_fs_high) g_fs_high = slot + 1u;
+    return &g_fs[slot];
 }
 
 static void fs_window_drop(fs_entry *e);
@@ -357,6 +394,27 @@ static int isaac_fs_lazy_pread_js(const char *src, uint8_t *dst, uint32_t off, u
 #endif
 static uint32_t g_window_min_override;            /* selftest: bytes, 0 = env/default */
 void isaac_fs_set_window_min(uint32_t bytes) { g_window_min_override = bytes; }
+static uint32_t g_win_slots_override;             /* selftest: slots, 0 = env/default */
+void isaac_fs_set_win_slots(uint32_t slots) {
+    if (slots > FS_WIN_SLOTS) slots = FS_WIN_SLOTS;
+    g_win_slots_override = slots;
+}
+uint32_t isaac_fs_resolve_win_slots(const char *slots_env, const char *low_ram_env) {
+    if (slots_env && *slots_env) {
+        unsigned long n = strtoul(slots_env, NULL, 10);
+        if (n < 1ul) n = 1ul;
+        if (n > FS_WIN_SLOTS) n = FS_WIN_SLOTS;
+        return (uint32_t)n;
+    }
+    if (low_ram_env && *low_ram_env == '1') return FS_WIN_SLOTS_LOW_RAM;
+    return FS_WIN_SLOTS;
+}
+uint32_t isaac_fs_win_slots(void) {
+    if (g_win_slots_override) return g_win_slots_override;
+    static uint32_t v;
+    if (!v) v = isaac_fs_resolve_win_slots(getenv("ISAAC_FS_WIN_SLOTS"), getenv("ISAAC_LOW_RAM"));
+    return v;
+}
 static uint32_t fs_window_min(void) {
     static uint32_t v;
     if (g_window_min_override) return g_window_min_override;
@@ -456,7 +514,7 @@ void isaac_fs_overlay_stats(uint32_t *attached, uint32_t *hits, uint64_t *bytes)
 }
 static uint32_t fs_u32le(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static fs_entry *fs_overlay_entry(const fs_wincache *w) {
-    if (!w->ovl_slot) return NULL;
+    if (!w->ovl_slot || !g_fs || w->ovl_slot > g_fs_cap) return NULL;
     fs_entry *o = &g_fs[w->ovl_slot - 1u];
     return (o->live && o->data && o->size == w->ovl_size) ? o : NULL;   /* replaced or deleted: gone */
 }
@@ -642,7 +700,7 @@ int isaac_fs_archive_lookup(const char *rel_path, const char **src_out,
     uint8_t best_prio = 0u;
     for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
         const fs_wincache *w = &g_wc[i];
-        if (!w->used || w->arch_state != 2u || !w->entry_slot || !w->arch_ents || !w->arch_count)
+        if (!w->used || w->arch_state != 2u || !w->entry_slot || !g_fs || w->entry_slot > g_fs_cap || !w->arch_ents || !w->arch_count)
             continue;
         if (best_src && w->arch_prio <= best_prio) continue;
         const fs_entry *e = &g_fs[w->entry_slot - 1u];
@@ -671,7 +729,7 @@ uint32_t isaac_fs_archive_file_size(const char *src) {
     if (!src) return 0u;
     for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
         const fs_wincache *w = &g_wc[i];
-        if (!w->used || !w->entry_slot) continue;
+        if (!w->used || !w->entry_slot || !g_fs || w->entry_slot > g_fs_cap) continue;
         const fs_entry *e = &g_fs[w->entry_slot - 1u];
         if (!e->live || !e->windowed || e->wc != i + 1u) continue;
         const char *s = e->src ? e->src : e->key;
@@ -683,7 +741,7 @@ int isaac_fs_window_resident(const char *src, uint32_t win_off) {
     if (!src) return 0;
     for (unsigned i = 0; i < FS_WIN_FILES; ++i) {
         const fs_wincache *w = &g_wc[i];
-        if (!w->used || !w->entry_slot) continue;
+        if (!w->used || !w->entry_slot || !g_fs || w->entry_slot > g_fs_cap) continue;
         const fs_entry *e = &g_fs[w->entry_slot - 1u];
         if (!e->live || !e->windowed || e->wc != i + 1u) continue;
         const char *s = e->src ? e->src : e->key;
@@ -706,22 +764,23 @@ static uint32_t fs_window_read(fs_entry *e, uint64_t pos, uint32_t want, uint8_t
                           isaac_snd_fill_target() ? " fill" : "");
     }
     fs_wincache *w = &g_wc[e->wc - 1u];
+    const unsigned nslots = isaac_fs_win_slots();
     while (done < want) {
         uint64_t p = pos + done;
-        unsigned k, hit = FS_WIN_SLOTS;
+        unsigned k, hit = nslots;
         if (p >= e->size) break;
         k = w->win_last;
-        if (w->win[k] && p >= w->win_off[k] && p < (uint64_t)w->win_off[k] + w->win_len[k]) hit = k;
-        else for (k = 0; k < FS_WIN_SLOTS; ++k)
+        if (k < nslots && w->win[k] && p >= w->win_off[k] && p < (uint64_t)w->win_off[k] + w->win_len[k]) hit = k;
+        else for (k = 0; k < nslots; ++k)
             if (w->win[k] && p >= w->win_off[k] && p < (uint64_t)w->win_off[k] + w->win_len[k]) { hit = k; break; }
-        if (hit == FS_WIN_SLOTS) {
+        if (hit == nslots) {
             uint32_t got = fs_overlay_read(w, p, want - done, dst + done);
             if (got) { done += got; continue; }               /* round 99: a WAV header block, no window */
             uint64_t start = p & ~(uint64_t)(FS_WIN - 1u);
             uint32_t len = (uint32_t)((e->size - start) < FS_WIN ? (e->size - start) : FS_WIN);
             int n;
             unsigned oldest = 0;
-            for (k = 0; k < FS_WIN_SLOTS; ++k) {          /* an empty slot, else the least recently used */
+            for (k = 0; k < nslots; ++k) {          /* an empty slot, else the least recently used */
                 if (!w->win[k]) { oldest = k; break; }
                 if (w->win_tick[k] < w->win_tick[oldest]) oldest = k;
             }
@@ -1266,10 +1325,23 @@ static void fs_strip_wildcard(char *p) {
         p[n - 2] = 0;
 }
 
-static void fs_kids_build(void) {
-    memset(g_kid_head, 0, sizeof g_kid_head);
-    memset(g_kid_tail, 0, sizeof g_kid_tail);
-    for (unsigned i = 0; i < g_fs_high; ++i) {
+static int fs_kids_build(void) {
+    if (!g_fs || !g_fs_cap) return 0;
+    if (g_kid_cap < g_fs_cap) {
+        uint32_t *nh = (uint32_t *)realloc(g_kid_head, (size_t)g_fs_cap * sizeof *nh);
+        if (!nh) return 0;
+        g_kid_head = nh;
+        uint32_t *nt = (uint32_t *)realloc(g_kid_tail, (size_t)g_fs_cap * sizeof *nt);
+        if (!nt) return 0;
+        g_kid_tail = nt;
+        uint32_t *nn = (uint32_t *)realloc(g_kid_next, (size_t)g_fs_cap * sizeof *nn);
+        if (!nn) return 0;
+        g_kid_next = nn;
+        g_kid_cap = g_fs_cap;
+    }
+    memset(g_kid_head, 0, (size_t)g_fs_cap * sizeof *g_kid_head);
+    memset(g_kid_tail, 0, (size_t)g_fs_cap * sizeof *g_kid_tail);
+    for (uint32_t i = 0; i < g_fs_high; ++i) {
         if (!g_fs[i].live) continue;
         const char *k = g_fs[i].key;
         const char *sl = strrchr(k, '/');
@@ -1285,6 +1357,7 @@ static void fs_kids_build(void) {
         g_kid_tail[ps] = i + 1u;
     }
     g_kid_gen = g_fs_gen;
+    return 1;
 }
 
 /* Open a directory snapshot for `key` (children only, one level).
@@ -1298,7 +1371,7 @@ static int fs_find_open(const char *key) {
     uint32_t sid = 0xFFFFFFFFu;
     for (unsigned s = 0; s < FS_FIND_RG; ++s) if (!g_find_used[s]) { sid = s; break; }
     if (sid == 0xFFFFFFFFu) return -2;
-    if (g_kid_gen != g_fs_gen) fs_kids_build();
+    if (g_kid_gen != g_fs_gen && !fs_kids_build()) return -2;
     uint32_t cnt = 0;
     for (uint32_t j = g_kid_head[dir - g_fs]; j && cnt < FS_FIND_MAX; j = g_kid_next[j - 1u])
         if (g_fs[j - 1u].live) g_find_ids[sid][cnt++] = j - 1u;   /* deleted since the build */
@@ -1445,7 +1518,7 @@ static uint32_t fs_tok_to_idx(uint32_t tok) {
 
 static fs_entry *fs_file_entry(uint32_t idx) {
     uint32_t ei = g_file_idx[idx];
-    if (ei >= FS_SLOTS) return NULL;
+    if (!g_fs || ei >= g_fs_cap) return NULL;
     fs_materialise(&g_fs[ei]);                /* lazy bytes arrive on first use */
     return &g_fs[ei];
 }

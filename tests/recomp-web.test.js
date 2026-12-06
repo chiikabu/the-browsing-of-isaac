@@ -1090,3 +1090,317 @@ test('R34: play.html uses 4 pixel-exact lossless WebP data URIs and page_assets.
   const pa = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'page_assets.py'), 'utf8');
   assert.ok(pa.includes('def encode_menu_sound_mp3(') && pa.includes('-c:a", "libmp3lame", "-q:a", "4"'), 'page_assets.py encodes menu WAVs to universal MP3 VBR -q:a 4');
 });
+
+function buildPlayDom(search = '') {
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  const elements = new Map();
+  const main = { requestFullscreen: async () => {}, appendChild() {}, insertBefore() {} };
+  for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) {
+    const classes = new Set(), listeners = new Map();
+    const attributes = new Map([...tag.matchAll(/\b([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
+    const el = {
+      hidden: /\bhidden\b/.test(tag), open: false, style: {}, textContent: '', title: '',
+      classList: {
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
+        toggle: (c, f = !classes.has(c)) => { if (f) classes.add(c); else classes.delete(c); return f; },
+      },
+      setAttribute: (k, v) => attributes.set(k, String(v)),
+      removeAttribute: (k) => attributes.delete(k),
+      getAttribute: (k) => attributes.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      focus() {},
+      getContext: () => null,
+      closest: (sel) => sel === 'main' ? main : null,
+      click() { for (const fn of listeners.get('click') || []) fn(); },
+    };
+    elements.set(id, el);
+  }
+  const document = {
+    hidden: false,
+    baseURI: `https://game.invalid/play.html${search}`,
+    getElementById: (id) => elements.get(id) || null,
+    createElement: () => ({ getContext: (kind) => kind === 'webgl2' ? { getExtension: () => null } : null }),
+    addEventListener() {},
+  };
+  return { elements, document };
+}
+
+function playSourceForVm() {
+  return readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8')
+    .replace(/^import .+ from '.+';\r?$/gm, '')
+    .replace("import('./boot_web.mjs')", '__importBoot()');
+}
+
+test('R35 #35: missing JSPI or WebGL 2 shows Browser not supported cleanly without TDZ error or 25% freeze', async () => {
+  const source = playSourceForVm();
+  for (const mode of ['no-jspi', 'no-webgl2']) {
+    const { elements, document } = buildPlayDom();
+    if (mode === 'no-webgl2') document.createElement = () => ({ getContext: () => null });
+    let reloaded = 0, fetches = 0, bootImports = 0;
+    const portableData = { onProgress: () => { throw new Error('stale onProgress should be cleared'); } };
+    const window = {
+      __isaacPortableData: portableData,
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 100 }] },
+        index: [],
+        progress: () => ({ received: 100, total: 100 }),
+        bytesFor: async () => new Uint8Array(),
+      },
+      addEventListener() {},
+      isaacLog: ['stale log'],
+    };
+    const loc = new URL('https://game.invalid/play.html');
+    loc.reload = () => { reloaded += 1; };
+    const context = {
+      window, document, location: loc,
+      navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: mode === 'no-jspi' ? {} : { Suspending() {}, promising: (fn) => fn },
+      fetch: async () => { fetches += 1; throw new Error('fetch must not run'); },
+      requestAnimationFrame: () => {},
+      setInterval: () => {},
+      __importBoot: async () => { bootImports += 1; },
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    assert.equal(elements.get('error').hidden, false, `${mode}: #error panel is visible`);
+    assert.equal(elements.get('error-title').textContent, 'Browser not supported');
+    if (mode === 'no-jspi') {
+      assert.match(elements.get('error-text').textContent, /JSPI/);
+      assert.match(elements.get('error-text').textContent, /iOS 18 Safari/);
+      assert.match(elements.get('error-text').textContent, /Chrome 137\+/);
+      assert.match(elements.get('error-text').textContent, /Safari 27/);
+    } else {
+      assert.match(elements.get('error-text').textContent, /WebGL 2/);
+    }
+    for (const id of ['bar', 'percentage', 'loader-isaac', 'status', 'errlog', 'copylog-btn', 'issue-btn']) {
+      assert.equal(elements.get(id).hidden, true, `${mode}: #${id} is hidden`);
+    }
+    assert.equal(portableData.onProgress, null, `${mode}: clears portable onProgress so loader never freezes at 25%`);
+    assert.equal(fetches, 0, `${mode}: makes zero fetches`);
+    assert.equal(bootImports, 0, `${mode}: never imports boot_web.mjs`);
+    elements.get('reload-btn').click();
+    assert.equal(reloaded, 1, `${mode}: Reload button works`);
+    elements.get('dismiss-btn').click();
+    assert.equal(elements.get('error').hidden, true, `${mode}: Dismiss button hides #error`);
+  }
+});
+
+test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memory on RangeError, and defers startPrefetch', async () => {
+  const source = playSourceForVm();
+
+  // Case 1: Low-RAM mobile with streamFor + Memory RangeError retry cascade + deferred startPrefetch
+  {
+    const { elements, document } = buildPlayDom();
+    const frames = [];
+    let streamForCalls = 0, bytesForCalls = 0, startPrefetchCalls = 0, compileStreamingCalls = 0, instantiateCalls = 0;
+    const memAttempts = [];
+    const fakeModule = { tag: 'compiled-wasm' };
+    const fakeInstance = { exports: { _isaac_run_boot() {} } };
+    const streamedBytes = [];
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 12 }] },
+        index: [],
+        progress: () => ({ received: 12, total: 12 }),
+        streamFor: (rel) => {
+          assert.equal(rel, 'boot.wasm');
+          streamForCalls += 1;
+          const chunks = [new Uint8Array([0, 97, 115, 109, 1, 0]), new Uint8Array([0, 0, 1, 2, 3, 4])];
+          let i = 0;
+          return new ReadableStream({
+            pull(c) { if (i < chunks.length) c.enqueue(chunks[i++]); else c.close(); },
+          });
+        },
+        bytesFor: async () => { bytesForCalls += 1; return new Uint8Array(12); },
+        startPrefetch: () => { startPrefetchCalls += 1; return true; },
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) {
+      memAttempts.push([desc.initial, desc.maximum]);
+      if (memAttempts.length <= 2) throw new RangeError('Out of memory: Cannot allocate Wasm memory for new instance');
+      this.desc = desc;
+    }
+    function FakeModule() {}
+    FakeModule.imports = (mod) => mod === fakeModule ? [{ module: 'env', name: 'memory', kind: 'memory' }] : [];
+    const context = {
+      window, document, location: new URL('https://game.invalid/play.html'),
+      navigator: { deviceMemory: 4, userAgent: 'Mozilla/5.0 (Linux; Android 10) Chrome/137.0.0.0 Mobile' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, Response, ReadableStream, console,
+      performance: { now: () => 0 },
+      WebAssembly: {
+        Suspending() {}, promising: (fn) => fn,
+        Memory: FakeMemory,
+        Module: FakeModule,
+        async compileStreaming(resp) {
+          compileStreamingCalls += 1;
+          assert.equal(resp.headers.get('Content-Type'), 'application/wasm');
+          const rd = resp.body.getReader();
+          for (;;) {
+            const c = await rd.read();
+            if (c.done) break;
+            streamedBytes.push(...c.value);
+          }
+          return fakeModule;
+        },
+        async instantiate(mod, info) {
+          instantiateCalls += 1;
+          assert.equal(mod, fakeModule);
+          assert.ok(info && info.env && info.env.memory instanceof FakeMemory);
+          return fakeInstance; // bare WebAssembly.Instance (spec return for Module overload)
+        },
+      },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: (fn) => frames.push(fn),
+      setInterval: () => {},
+      __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    const hooks = window.isaacPageHooks;
+    assert.equal(typeof hooks.prepareWasm, 'function');
+    const cfg = {};
+    await hooks.prepareWasm(cfg);
+    assert.equal(streamForCalls, 1, 'uses portable.streamFor("boot.wasm")');
+    assert.equal(bytesForCalls, 0, 'does not allocate full contiguous boot.wasm via bytesFor');
+    assert.equal(compileStreamingCalls, 1);
+    assert.deepEqual(streamedBytes, [0, 97, 115, 109, 1, 0, 0, 0, 1, 2, 3, 4]);
+    assert.equal(window.isaacWasmStreamed, true);
+    assert.deepEqual(memAttempts, [[4608, 16384], [4096, 12288], [4096, 8192]]);
+    assert.ok(cfg.wasmMemory instanceof FakeMemory);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 4096, maximumPages: 8192, initialMiB: 256, maximumMiB: 512, lowRam: true, retries: 2,
+    });
+    assert.equal(startPrefetchCalls, 0, 'Stream B prefetch stays deferred during compile & memory allocation');
+
+    const instResult = await new Promise((resolve) => {
+      hooks.instantiateWasm({ env: { memory: cfg.wasmMemory } }, (instance, mod) => resolve({ instance, mod }));
+    });
+    assert.equal(instantiateCalls, 1);
+    assert.equal(compileStreamingCalls, 1, 'reuses precompiled module without recompiling');
+    assert.equal(instResult.instance, fakeInstance);
+    assert.equal(instResult.mod, fakeModule);
+
+    await hooks.beforeMain({ isaacAudio: null });
+    assert.equal(startPrefetchCalls, 1, 'starts Stream B prefetch once host boot succeeds (beforeMain)');
+    assert.equal(elements.get('error').hidden, true);
+  }
+
+  // Case 2: Desktop fallback (no streamFor) compiles via bytesFor + detaches ArrayBuffer + desktop 384/2048 tier
+  {
+    const { document } = buildPlayDom();
+    const rawBuf = new ArrayBuffer(16);
+    const rawView = new Uint8Array(rawBuf);
+    const fakeModule = { tag: 'fallback-wasm' };
+    const memAttempts = [];
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => rawView,
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) { memAttempts.push([desc.initial, desc.maximum]); this.desc = desc; }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://game.invalid/play.html'),
+      navigator: { deviceMemory: 16, userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/137.0.0.0' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: {
+        Suspending() {}, promising: (fn) => fn,
+        Memory: FakeMemory,
+        Module: FakeModule,
+        compile: async (bytes) => { assert.equal(bytes.byteLength, 16); return fakeModule; },
+      },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {},
+      setInterval: () => {},
+      __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    const cfg = {};
+    await window.isaacPageHooks.prepareWasm(cfg);
+    assert.equal(window.isaacWasmStreamed, false);
+    if (typeof ArrayBuffer.prototype.transfer === 'function') {
+      assert.equal(rawBuf.detached, true, 'fallback compile detaches raw boot.wasm ArrayBuffer before WebAssembly.Memory');
+    }
+    assert.deepEqual(memAttempts, [[6144, 32767]]);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 6144, maximumPages: 32767, initialMiB: 384, maximumMiB: 2047, lowRam: false, retries: 0,
+    });
+  }
+
+  // Case 3: boot_web.mjs sets ISAAC_LOW_RAM=1 before URL param overrides, calls hooks.prepareWasm, and releases portable boot early
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const lowRamIdx = boot.indexOf("cfg.ENV.ISAAC_LOW_RAM = '1';");
+  const paramLoopIdx = boot.indexOf("for (const [k, v] of params) if (k.startsWith('ISAAC_'))");
+  assert.ok(lowRamIdx > 0 && paramLoopIdx > lowRamIdx, 'ISAAC_LOW_RAM auto-detection runs before URL param overrides');
+  const prepIdx = boot.indexOf('if (typeof hooks.prepareWasm === \'function\') await hooks.prepareWasm(cfg);');
+  const modIdx = boot.indexOf('m = await Module(cfg);');
+  assert.ok(prepIdx > 0 && modIdx > prepIdx, 'hooks.prepareWasm(cfg) runs immediately before Module(cfg)');
+  const relIdx = boot.indexOf('releasePortableBoot();');
+  const runBootIdx = boot.indexOf('m._isaac_run_boot(1)');
+  assert.ok(relIdx > 0 && runBootIdx > relIdx, 'releasePortableBoot() frees Stream A chunks before _isaac_run_boot(1)');
+});
+
+test('R35: recipe.js rejects cleanly when WebCodecs AudioDecoder is unavailable', async () => {
+  const src = readFileSync(join(root, 'scripts', 'recomp', 'web', 'recipe.js'), 'utf8');
+  const ctx = { Uint8Array, Uint16Array, Uint32Array, Int16Array, Float32Array, DataView, ArrayBuffer, Promise, Error, Math };
+  new Script(src).runInNewContext(ctx);
+  // Minimal valid v2 recipe with 1 head + 1 segment (kind 1) containing 1 Vorbis part (kind 3) and 1 packet
+  const bytes = [];
+  const u8 = (v) => bytes.push(v & 255);
+  const u16 = (v) => { u8(v); u8(v >>> 8); };
+  const u32 = (v) => { u8(v); u8(v >>> 8); u8(v >>> 16); u8(v >>> 24); };
+  u8(82); u8(87); u8(2);      // "RW", version 2
+  u32(4); u16(1);             // outLen=4, nseg=1
+  u8(1);                      // 1 head
+  u8(1); u32(44100); u32(2); u8(1); u8(2); // ch=1, rate=44100, desc=[1,2]
+  u8(1);                      // segment kind 1
+  u32(4); u32(1); u8(0); u16(1); // segLen=4, key=1, skip=0, nparts=1
+  u8(3);                      // part kind 3 (Vorbis)
+  u8(1); u32(2); u32(0); u32(4); u32(0); u8(0); u32(1); u32(2); // ch=1, fr=2, sk=0, tk=4, lead=0, hidx=0, npk=1, vcl=2
+  u8(1); u8(0xaa);            // 1 packet of length 1 (LEB128 1, byte 0xaa)
+  await assert.rejects(
+    () => ctx.isaacRecipeDecode(new Uint8Array(bytes)),
+    /WebCodecs AudioDecoder \(Vorbis\) is not supported/,
+  );
+});

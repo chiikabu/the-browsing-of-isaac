@@ -68,9 +68,9 @@ if LUA_SRC.joinpath("lua.h").exists():
 # so a wild guest write cannot reach the dispatch table or CpuState. See the
 # address-space map in isaac_host.h. INITIAL_MEMORY must clear GLOBAL_BASE plus
 # the host's own needs (14.2 MB dispatch table + statics + stack + malloc).
-LDFLAGS = ["-sINITIAL_MEMORY=536870912", "-sALLOW_MEMORY_GROWTH=1",
-           "-sMAXIMUM_MEMORY=4294967296",
-           "-sGLOBAL_BASE=469762048", "-sSTACK_SIZE=1048576",   # round 66: host base 0x24000000
+LDFLAGS = ["-sINITIAL_MEMORY=268435456", "-sALLOW_MEMORY_GROWTH=1",
+           "-sMAXIMUM_MEMORY=2147418112",
+           "-sGLOBAL_BASE=218103808", "-sSTACK_SIZE=1048576",   # R35: host base 0x0d000000
            "-sEXIT_RUNTIME=1", "-sASSERTIONS=1",
            "-sENVIRONMENT=node", "-sNODERAWFS=1", "-o"]
 

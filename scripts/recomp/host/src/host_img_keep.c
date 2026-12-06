@@ -42,10 +42,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define IMG_KEEP_SLOTS   256u
-#define IMG_KEEP_UNKNOWN (256u * 1024u)
-#define IMG_KEEP_MB      64u
-#define IMG_KEEP_IDLE_S  180u
+#define IMG_KEEP_SLOTS       256u
+#define IMG_KEEP_UNKNOWN     (256u * 1024u)
+#define IMG_KEEP_MB          64u
+#define IMG_KEEP_LOW_RAM_MB  16u
+#define IMG_KEEP_IDLE_S      180u
 #define IMG_SP_COPY      0x0040c550u      /* KAGE smart pointer: copy-construct (this = dst, arg = &src) */
 #define IMG_SP_DTOR      0x0040c440u      /* its destructor (this) */
 
@@ -152,14 +153,20 @@ static int g_keep_mode = -1, g_keep_log;
 static uint32_t g_keep_va;                            /* IMG_KEEP_SLOTS guest smart pointers, 8 bytes each */
 typedef struct { const CpuState *cpu; uint32_t src; } keep_ctx;
 
+uint64_t isaac_img_keep_resolve_budget(const char *img_keep_env, const char *low_ram_env) {
+    unsigned long def_mb = (low_ram_env && *low_ram_env == '1') ? IMG_KEEP_LOW_RAM_MB : IMG_KEEP_MB;
+    unsigned long mb = (img_keep_env && *img_keep_env) ? strtoul(img_keep_env, NULL, 10) : def_mb;
+    if (mb > 1024ul) mb = 1024ul;
+    return (uint64_t)mb << 20;
+}
+
 static int keep_on(void) {
     if (g_keep_mode < 0) {
-        const char *e = getenv("ISAAC_IMG_KEEP"), *t = getenv("ISAAC_IMG_KEEP_S"), *l = getenv("ISAAC_IMG_KEEP_LOG");
-        unsigned long mb = (e && *e) ? strtoul(e, NULL, 10) : IMG_KEEP_MB;
+        const char *e = getenv("ISAAC_IMG_KEEP"), *lr = getenv("ISAAC_LOW_RAM"), *t = getenv("ISAAC_IMG_KEEP_S"), *l = getenv("ISAAC_IMG_KEEP_LOG");
         unsigned long idle = (t && *t) ? strtoul(t, NULL, 10) : IMG_KEEP_IDLE_S;
-        if (mb > 1024ul) mb = 1024ul;
         if (idle > 86400ul) idle = 86400ul;
-        g_keep_budget = (uint64_t)mb << 20;
+        g_keep_budget = isaac_img_keep_resolve_budget(e, lr);
+        unsigned long mb = (unsigned long)(g_keep_budget >> 20);
         g_keep_idle_ms = (double)idle * 1000.0;
         g_keep_log = (l && *l && *l != '0');
         g_keep_mode = mb ? 1 : 0;

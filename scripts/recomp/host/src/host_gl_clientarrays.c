@@ -236,6 +236,22 @@ void isaac_gl_quad_census(uint32_t *quad_draws, uint32_t *other_blocks, uint32_t
 static gl_ring g_vring, g_iring;
 #define RING_VERTEX_BYTES (4u << 20)
 #define RING_INDEX_BYTES  (1u << 20)
+#define RING_VERTEX_BYTES_LOW_RAM (1u << 20)
+#define RING_INDEX_BYTES_LOW_RAM  (256u << 10)
+static int g_ring_low_ram = -1;
+static inline int ring_low_ram(void) {
+    if (g_ring_low_ram < 0) {
+        const char *e = getenv("ISAAC_LOW_RAM");
+        g_ring_low_ram = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_ring_low_ram;
+}
+static inline uint32_t ring_vertex_bytes(void) {
+    return ring_low_ram() ? RING_VERTEX_BYTES_LOW_RAM : RING_VERTEX_BYTES;
+}
+static inline uint32_t ring_index_bytes(void) {
+    return ring_low_ram() ? RING_INDEX_BYTES_LOW_RAM : RING_INDEX_BYTES;
+}
 
 /* Round 107: the attribute state WebGL is sent only when it changes. In the
  * heavy room 61% of all WebGL calls per frame were attribute churn: the engine
@@ -1004,6 +1020,7 @@ void isaac_gl_reset_state(void) {
     memset(g_gl_attr_on, 0, sizeof g_gl_attr_on);
     memset(g_gl_ptr, 0, sizeof g_gl_ptr);
     memset(&g_seg, 0, sizeof g_seg);
+    g_ring_low_ram = -1;
 }
 
 static void ensure_buffers(void) {
@@ -1043,6 +1060,7 @@ static uint32_t ring_put(GLenum target, gl_ring *r, uint32_t initial,
     return off;
 }
 uint32_t isaac_gl_ring_head(int which) { return which ? g_iring.head : g_vring.head; }
+uint32_t isaac_gl_ring_cap(int which) { return which ? g_iring.cap : g_vring.cap; }
 uint32_t isaac_gl_ring_orphans(int which) { return which ? g_iring.orphans : g_vring.orphans; }
 
 /* ------------------------------------------------------- intercepted API -- */
@@ -1270,7 +1288,7 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
                 }
             }
         }
-        uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES,
+        uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(),
                                isaac_g(base), bytes);
         g_vertex_bytes += bytes;
         for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
@@ -1295,7 +1313,7 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
         if (vertex_count) total = attribute_offset(total, a);
         total += attribute_span(a, vertex_count);
     }
-    uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, 0, total);
+    uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(), 0, total);
     uint32_t off = 0;
     for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
         attrib_state *a = &g_attribs[i];
@@ -1363,7 +1381,7 @@ static void vring_alloc_or_orphan(uint32_t min_bytes) {
     bind_array_buffer(g_vring.buf);
     if (g_vring.cap < need) {
         g_vring.cap = need + need / 2u;
-        if (g_vring.cap < RING_VERTEX_BYTES) g_vring.cap = RING_VERTEX_BYTES;
+        if (g_vring.cap < ring_vertex_bytes()) g_vring.cap = ring_vertex_bytes();
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)g_vring.cap, 0, GL_STREAM_DRAW);
     } else {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)g_vring.cap, 0, GL_STREAM_DRAW);
@@ -1579,7 +1597,7 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
             } else {
                 isaac_gl_flush_batch();
                 if (!quad_ibo_ready(type, draw_quads)) return 0;
-                at = ring_put(GL_ARRAY_BUFFER, &g_vring, RING_VERTEX_BYTES, NULL, bytes);
+                at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(), NULL, bytes);
             }
             sync_enables_batched();
             for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
@@ -1715,7 +1733,7 @@ void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type,
         iat = g_idx_at; ++g_idx_reuse;               /* the same indices: already in the ring */
         if (g_bound_ibo != g_iring.buf) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iring.buf); g_bound_ibo = g_iring.buf; }
     } else {
-        iat = ring_put(GL_ELEMENT_ARRAY_BUFFER, &g_iring, RING_INDEX_BYTES, isrc, ibytes);
+        iat = ring_put(GL_ELEMENT_ARRAY_BUFFER, &g_iring, ring_index_bytes(), isrc, ibytes);
         g_bound_ibo = g_iring.buf;                   /* ring_put bound it */
         g_index_bytes += ibytes;
         if (ibytes <= IDX_KEEP) { memcpy(g_idx_last, isrc, ibytes); g_idx_len = ibytes; g_idx_at = iat; g_idx_gen = g_iring.gen; g_idx_valid = 1; }

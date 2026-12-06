@@ -660,7 +660,18 @@ def page_source(dist: str) -> str:
 PROVIDER_JS = r"""
 (function () {
   var P = window.__isaacPortableData, S = P.streams;
-  var WIN = 1048576, CACHE_MAX = 256 * WIN, AHEAD = 8, STREAM_WIDTH = 6;
+  var WA = window.WebAssembly !== undefined ? window.WebAssembly : (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
+  var hasJSPI = !!(WA && typeof WA.Suspending === 'function' && typeof WA.promising === 'function');
+  var lowRam = (function () {
+    try {
+      var nav = window.navigator !== undefined ? window.navigator : (typeof navigator !== 'undefined' ? navigator : null);
+      if (!nav) return false;
+      var dm = Number(nav.deviceMemory);
+      if (dm > 0 && dm <= 4) return true;
+      return /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || '');
+    } catch (e) { return false; }
+  })();
+  var WIN = 1048576, CACHE_MAX = (lowRam ? 64 : 256) * WIN, AHEAD = lowRam ? 2 : 8, STREAM_WIDTH = lowRam ? 2 : 6;
   function expandTrail(t) {
     if (!t || Array.isArray(t) || !t.d) return t;
     var out = new Array(t.r.length);
@@ -674,8 +685,12 @@ PROVIDER_JS = r"""
   if (P.runTrail && !Array.isArray(P.runTrail)) P.runTrail = expandTrail(P.runTrail);
   // Whole-read chunks are unwrapped once. Windowed chunks keep their stored,
   // scrambled bytes: only a demanded window is copied, unscrambled and inflated.
+  // Stream A chunks belonging solely to boot.wasm stay compressed in `deferred`
+  // until streamed one by one into WebAssembly.compileStreaming (R35 #33/#34).
   var cache = new Map(), cacheBytes = 0, flight = new Map();
+  var deferred = new Map(), rawFlight = new Map();
   var inline = P.blobs || null, ranges = true;
+  var prefetchWanted = false, prefetchStarted = false, rangesReady = false;
   var readOnce = Object.create(null), headLeft = Object.create(null), evicted = [];
   var unread = new Map(), waiting = [];
   function wake() {
@@ -740,6 +755,18 @@ PROVIDER_JS = r"""
   }
   function count(s) { return S[s].stored.length; }
   function chunkLen(s, i) { return S[s].stored[i]; }
+  function logicalLen(s, i) {
+    var st = S[s];
+    return st.bytes ? Math.min(st.size, Math.max(0, st.bytes - i * st.size)) : 0;
+  }
+  function detach(u) {
+    try {
+      if (u && u.buffer && typeof u.buffer.transfer === 'function'
+          && u.byteOffset === 0 && u.byteLength === u.buffer.byteLength) {
+        u.buffer.transfer(0);
+      }
+    } catch (e) { /* already detached or non-transferable */ }
+  }
   function name(s, i, windowRange) {
     var v = S[s].v && S[s].v[i];
     var url = (S[s].base || P.base) + '/' + S[s].tag + i + '.bin' + (v ? '?v=' + v : '');
@@ -868,6 +895,24 @@ PROVIDER_JS = r"""
     if (!S[s].gz) return false;
     return S[s].z ? S[s].z.charAt(i) === '1' : true;
   }
+  var wasmOnly = Object.create(null);
+  (function () {
+    var bw = P.files && P.files['boot.wasm'];
+    if (!bw || !S[bw.s] || !S[bw.s].gz) return;
+    var st = S[bw.s], names = Object.keys(P.files);
+    for (var i = 0; i < count(bw.s); i++) {
+      if (!packed(bw.s, i)) continue;
+      var lo = i * st.size, hi = lo + logicalLen(bw.s, i);
+      if (hi <= lo || bw.at > lo || bw.at + bw.size < hi) continue;
+      var solo = true;
+      for (var j = 0; j < names.length; j++) {
+        if (names[j] === 'boot.wasm') continue;
+        var g = P.files[names[j]];
+        if (g.s === bw.s && g.at < hi && g.at + g.size > lo) { solo = false; break; }
+      }
+      if (solo) wasmOnly[bw.s + ':' + i] = 1;
+    }
+  })();
   var WOFF = [];
   function woff(s) {
     if (WOFF[s]) return WOFF[s];
@@ -882,34 +927,91 @@ PROVIDER_JS = r"""
   // .arrayBuffer()` here left a native copy of every inflated window and chunk in the
   // renderer that no garbage collection ever freed: 199 calls, 197 MB of the renderer's
   // buffer partition by frame 150 (memory-infra; .scratch/mobile-ui/api-bytes.mjs).
-  async function inflate(bytes) {
+  async function inflate(bytes, expectedSize, freeInput) {
     var ds = new DecompressionStream('gzip'), w = ds.writable.getWriter();
-    w.write(bytes).catch(function () { /* the readable side reports it */ });
-    w.close().catch(function () { /* the readable side reports it */ });
-    return await drain(ds.readable);
+    var wp = w.write(bytes).catch(function () { /* the readable side reports it */ });
+    var cp = w.close().catch(function () { /* the readable side reports it */ });
+    var out = await drain(ds.readable, expectedSize);
+    await wp; await cp;
+    if (freeInput) detach(bytes);
+    return out;
   }
-  async function drain(readable) {
-    var rd = readable.getReader(), parts = [], n = 0;
+  async function drain(readable, expectedSize) {
+    var rd = readable.getReader();
+    if (expectedSize > 0) {
+      var out = new Uint8Array(expectedSize), o = 0, extra = null;
+      for (;;) {
+        var c = await rd.read();
+        if (c.done) break;
+        var v = c.value;
+        if (!extra && o + v.length <= expectedSize) {
+          out.set(v, o); o += v.length;
+        } else {
+          if (!extra) extra = [o ? out.subarray(0, o) : new Uint8Array(0)];
+          extra.push(v); o += v.length;
+        }
+      }
+      if (!extra) return o === expectedSize ? out : out.slice(0, o);
+      var big = new Uint8Array(o), p = 0;
+      for (var j = 0; j < extra.length; j++) { big.set(extra[j], p); p += extra[j].length; }
+      return big;
+    }
+    var parts = [], n = 0;
     for (;;) {
-      var c = await rd.read();
-      if (c.done) break;
-      parts.push(c.value); n += c.value.length;
+      var c2 = await rd.read();
+      if (c2.done) break;
+      parts.push(c2.value); n += c2.value.length;
     }
     if (parts.length === 1) return parts[0];
-    var out = new Uint8Array(n), o = 0;
-    for (var i = 0; i < parts.length; i++) { out.set(parts[i], o); o += parts[i].length; }
-    return out;
+    var flat = new Uint8Array(n), q = 0;
+    for (var i = 0; i < parts.length; i++) { flat.set(parts[i], q); q += parts[i].length; }
+    return flat;
   }
   async function window1(s, k, stored) {
     var z = S[s].wz.charAt(k);
     // '2': a recipe (recipe.js) -- inflated, then rebuilt into the archive's own bytes
     if (z === '2') return isaacRecipeDecode(await inflate(stored));
-    return z === '1' ? await inflate(stored) : stored;
+    if (z === '1') {
+      var wlen = S[s].bytes ? Math.min(S[s].win, Math.max(0, S[s].bytes - k * S[s].win)) : 0;
+      return await inflate(stored, wlen, false);
+    }
+    return stored;
   }
   async function unpackWhole(s, i, raw) {
     if (S[s].wl) return raw;
     unscramble(raw, i * S[s].size);
-    return packed(s, i) ? await inflate(raw) : raw;
+    return packed(s, i) ? await inflate(raw, logicalLen(s, i), true) : raw;
+  }
+  async function fetchRaw(s, i) {
+    var r = await fetch(name(s, i)), size = chunkLen(s, i);
+    if (!r.ok) {
+      await discard(r);
+      throw new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
+    }
+    if (!wholeHeader(r, size)) {
+      await discard(r);
+      throw new Error('piece ' + s + ':' + i + ': invalid whole response');
+    }
+    return await body(r, s, i, 0, size);
+  }
+  function pieceRaw(s, i) {
+    var key = s + ':' + i, hit = deferred.get(key);
+    if (hit) return Promise.resolve(hit);
+    var pr = rawFlight.get(key);
+    if (!pr) {
+      pr = fetchRaw(s, i).then(function (u) {
+        rawFlight.delete(key); deferred.set(key, u); return u;
+      }, function (e) { rawFlight.delete(key); throw e; });
+      rawFlight.set(key, pr);
+    }
+    return pr;
+  }
+  async function takeRaw(s, i) {
+    var key = s + ':' + i, hit = deferred.get(key);
+    if (hit) { deferred.delete(key); return hit; }
+    var raw = await pieceRaw(s, i);
+    if (deferred.get(key) === raw) { deferred.delete(key); return raw; }
+    return raw.slice();
   }
   function piece(s, i, pre) {
     var key = s + ':' + i, hit = touch(key);
@@ -923,16 +1025,9 @@ PROVIDER_JS = r"""
     return pre ? pr : pr.then(function (u) { wasRead(key); return u; });
   }
   async function piece1(s, i) {
-    var r = await fetch(name(s, i)), size = chunkLen(s, i);
-    if (!r.ok) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
-    }
-    if (!wholeHeader(r, size)) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': invalid whole response');
-    }
-    return remember(s + ':' + i, await unpackWhole(s, i, await body(r, s, i, 0, size)));
+    var key = s + ':' + i;
+    var raw = (deferred.has(key) || rawFlight.has(key)) ? await takeRaw(s, i) : await fetchRaw(s, i);
+    return remember(key, await unpackWhole(s, i, raw));
   }
   function inWindow(p) {
     var st = S[p.s];
@@ -1084,7 +1179,8 @@ PROVIDER_JS = r"""
         if (paced) await room(key);
         if (loaded[key]) { markRead(key); continue; }
         try {
-          await piece(s, i, true);
+          if (wasmOnly[key]) await pieceRaw(s, i);
+          else await piece(s, i, true);
           if (unread.has(key)) { unread.set(key, true); wake(); }
         } catch (e) { markRead(key); /* a later demand retries the cleared flight */ }
       }
@@ -1135,10 +1231,54 @@ PROVIDER_JS = r"""
     var keys = Array.from(cache.keys());
     for (var k = 0; k < keys.length; k++) {
       if (!S[Number(keys[k].split(':')[0])].gz) continue;
-      freed += cache.get(keys[k]).length;
+      var buf = cache.get(keys[k]);
+      freed += buf.length;
       forget(keys[k]);
+      detach(buf);
     }
+    deferred.forEach(function (u) { freed += u.length; detach(u); });
+    deferred.clear();
     return { kept: n, freed: freed };
+  }
+  function startPrefetch() {
+    if (!P.base || !hasJSPI) return false;
+    prefetchWanted = true;
+    if (!rangesReady || ranges || prefetchStarted) return false;
+    prefetchStarted = true;
+    prefetchAll();
+    return true;
+  }
+  function streamFor(rel) {
+    if (!P.base || typeof ReadableStream !== 'function') return null;
+    if (kept[rel]) {
+      var kbuf = kept[rel].slice(), sent = false;
+      return new ReadableStream({
+        pull: function (c) { if (sent) c.close(); else { sent = true; c.enqueue(kbuf); } }
+      });
+    }
+    var parts = locate(rel, 0, 0);
+    if (!parts || !parts.length) return null;
+    var idx = 0;
+    return new ReadableStream({
+      async pull(controller) {
+        if (idx >= parts.length) { controller.close(); return; }
+        var p = parts[idx++], key = p.s + ':' + p.i, bytes;
+        if (S[p.s].gz) {
+          if (wasmOnly[key] && !cache.has(key) && p.within === 0 && p.take === logicalLen(p.s, p.i)) {
+            var raw = await takeRaw(p.s, p.i);
+            unscramble(raw, p.i * S[p.s].size);
+            bytes = packed(p.s, p.i) ? await inflate(raw, p.take, true) : raw;
+            markRead(key);
+          } else {
+            bytes = await slicePiece(p, await piece(p.s, p.i));
+          }
+        } else {
+          bytes = await ranged(p);
+        }
+        if (bytes.length !== p.take) throw new Error('piece ' + p.s + ':' + p.i + ': short decoded read');
+        controller.enqueue(bytes);
+      }
+    });
   }
   function keptBytes(rel, off, len) {
     var u = kept[rel];
@@ -1147,12 +1287,14 @@ PROVIDER_JS = r"""
   }
   window.isaacPortable = {
     release: release,
+    startPrefetch: startPrefetch,
+    streamFor: streamFor,
     manifest: P.manifest,
     index: P.index,
     trail: P.trail || null,
     status: P.status,
     ready: (async function () {
-      if (!P.base) return ranges;
+      if (!P.base || !hasJSPI) return ranges;
       var required = [];
       for (var s = 0; s < S.length; s++) {
         if (!S[s].gz) continue;
@@ -1160,7 +1302,11 @@ PROVIDER_JS = r"""
       }
       fetchList(required, 4);
       await probeRanges();
-      if (!ranges) prefetchAll();
+      rangesReady = true;
+      if (!ranges && prefetchWanted && !prefetchStarted) {
+        prefetchStarted = true;
+        prefetchAll();
+      }
       return ranges;
     })(),
     ranges: function () { return ranges; },

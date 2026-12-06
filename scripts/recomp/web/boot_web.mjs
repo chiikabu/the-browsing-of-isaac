@@ -113,6 +113,11 @@ const cfg = {
     // a live page (ISAAC_YIELD=1) with no budget plays until it is closed
     cfg.ENV.ISAAC_MAX_FRAMES = params.get('frames') || (params.get('ISAAC_YIELD') === '1' ? '100000000' : '5');
     cfg.ENV.ISAAC_LOG_TIME = '1';
+    try {
+      const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+      const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+      if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) cfg.ENV.ISAAC_LOW_RAM = '1';
+    } catch (e) { /* desktop defaults */ }
     for (const [k, v] of params) if (k.startsWith('ISAAC_')) cfg.ENV[k] = v;
   }],
 };
@@ -1143,11 +1148,8 @@ cfg.isaacWantsFrame = (n) => {
   // round 108: the boot's own reads are done: the rest of the packed mods comes in two at a time
   if (n === READER_CLEAR_FRAME && packedMods && packDownloader) packDownloader.pace(0);
   if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
-  // the same moment for the portable page's cached whole-read chunks (stream A: the
-  // engine, the image, the eagerly seeded archives), spent once the boot is over
-  if (n === READER_CLEAR_FRAME && window.isaacPortable && typeof window.isaacPortable.release === 'function') {
-    try { const r = window.isaacPortable.release(); log(`  released the boot's chunks: ${(r.freed / 1048576).toFixed(0)} MB, ${r.kept} small files kept`); } catch (e) { /* they stay cached */ }
-  }
+  // Fallback release if Stream A was not already released before host boot
+  if (n === READER_CLEAR_FRAME) releasePortableBoot();
   // the run's trail: fetched from here, recorded from here until the first run is
   // RUN_TRAIL_UNTIL game frames in (Game+0x264f8, the same counter readReadyState uses)
   if (n >= RUN_TRAIL_ARM_FRAME && !runArmed) { trailJobs = null; armRunTrail(); runRecording = !runRecorded; }
@@ -1427,8 +1429,16 @@ cfg.isaacInputPoll = (frame, out) => {
   return 1;
 };
 
+let portableReleased = false;
+function releasePortableBoot() {
+  if (portableReleased || !window.isaacPortable || typeof window.isaacPortable.release !== 'function') return;
+  portableReleased = true;
+  try { const r = window.isaacPortable.release(); log(`  released the boot's chunks: ${(r.freed / 1048576).toFixed(0)} MB, ${r.kept} small files kept`); } catch (e) { /* they stay cached */ }
+}
+
 let m;
 try {
+  if (typeof hooks.prepareWasm === 'function') await hooks.prepareWasm(cfg);
   m = await Module(cfg);
 } catch (e) {
   log(`module instantiation failed: ${e.message}`);
@@ -1755,6 +1765,10 @@ try {
     log(`  ${n} lua scripts written`);
     return n;
   });
+
+  // Release remaining Stream A chunks (e.g. a3) right after eager boot files are
+  // seeded, before _isaac_run_boot allocates engine heap & textures (Issues #33/#34).
+  releasePortableBoot();
 
   // --- boot + main
   done.bootRc = await stageOk('host boot (IAT + TEB + TLS + _initterm)', () => m._isaac_run_boot(1));

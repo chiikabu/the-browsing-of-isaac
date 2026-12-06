@@ -164,10 +164,18 @@ LDFLAGS = [
     # Round 97d: 640 MiB again. The codes are smaller (LEB128 token headers:
     # the boot's textures in 28.3 MB, not 35.1) and a kept texture is decoded
     # a 4 MB band at a time, not into one buffer of up to 64 MB.
-    "-sINITIAL_MEMORY=671088640",
-    "-sMAXIMUM_MEMORY=4294967296",
+    # Release 35 (#33/#34): Round 127 detached sound buffers dropped vanilla
+    # guest heap peak from 350 MiB to 88.4 MiB (147.3 MiB across 30-floor
+    # Mother), so the guest arena shrinks from 384 -> 192 MiB and dead address
+    # gaps pack down to GLOBAL_BASE = 208 MiB (0x0d000000, -240 MiB).
+    # INITIAL_MEMORY drops to 256 MiB (module min; desktop play.mjs passes
+    # 384 MiB via -sIMPORTED_MEMORY / Module.wasmMemory while 4 GB mobile
+    # cascades 288 -> 256 MiB) and MAXIMUM_MEMORY clamps to 32,767 pages
+    # (2 GiB - 64 KiB, exact 32-bit V8 kV8MaxWasmMemory32Pages limit).
+    "-sINITIAL_MEMORY=268435456",
+    "-sMAXIMUM_MEMORY=2147418112",
     "-sALLOW_MEMORY_GROWTH=1",
-    "-sGLOBAL_BASE=469762048",
+    "-sGLOBAL_BASE=218103808",
     "-sSTACK_SIZE=1048576",
     "-sASSERTIONS=1",
     "-sENVIRONMENT=node",
@@ -275,6 +283,8 @@ def main():
         LDFLAGS += ["-sJSPI", "-sJSPI_EXPORTS=isaac_run_main,isaac_run_boot",
                     "-sJSPI_IMPORTS=emscripten_sleep,__asyncjs__isaac_yield_js,isaac_fs_lazy_pread_js", "-sSUPPORT_LONGJMP=wasm"]
         LDFLAGS += ["-sENVIRONMENT=web", "-sFORCE_FILESYSTEM=1",
+                    "-sIMPORTED_MEMORY=1",
+                    "-sINCOMING_MODULE_JS_API=ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,wasmMemory",
                     "-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,FS,ENV",
                     "-sMAX_WEBGL_VERSION=2", "-sMIN_WEBGL_VERSION=2",
                     "-sGL_ENABLE_GET_PROC_ADDRESS=0", "-lGL"]

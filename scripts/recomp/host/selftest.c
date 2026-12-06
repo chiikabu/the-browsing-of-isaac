@@ -2017,6 +2017,9 @@ int main(int argc, char **argv) {
           "guest heap is above the image, so a .data overrun hits guest memory");
     check(ISAAC_GUARD_VA + ISAAC_GUARD_SIZE == ISAAC_HOST_BASE_VA,
           "the guard region abuts the host base with no gap");
+    { extern uint32_t isaac_fs_slot_cap(void);
+      check(isaac_fs_slot_cap() == 0u,
+            "r35 dynamic g_fs: zero host RAM allocated before first FS entry"); }
 
     /* 1. table shape: 622 static IAT imports + the dynamic (LoadLibrary/
      * GetProcAddress) exports the game resolves at runtime (RtlVerifyVersionInfo,
@@ -2278,7 +2281,7 @@ int main(int argc, char **argv) {
         }
         printf("      five 96 MiB blocks: %u in the arena, %u in %u overflow segment(s)\n",
                below, above, isaac_heap_overflow_segments());
-        check(all, "five 96 MiB blocks are all served although the arena holds 384 MiB");
+        check(all, "five 96 MiB blocks are all served although the arena holds 192 MiB");
         check(above >= 2 && below >= 1 && isaac_heap_overflow_segments() == above,
               "the blocks the arena cannot hold come from overflow segments above the host base");
         check(guest, "an overflow block is guest memory to isaac_is_guest_va, first byte to last");
@@ -3437,6 +3440,9 @@ int main(int argc, char **argv) {
         /* _access on a seeded file and a missing one */
         static const uint8_t one[1] = {7};
         check(isaac_fs_seed("data/access_probe.txt", one, 1) == 1, "seed a file for _access");
+        { extern uint32_t isaac_fs_slot_cap(void);
+          check(isaac_fs_slot_cap() == 1024u,
+                "r35 dynamic g_fs: starts at 1024 slots instead of 65536 static .bss"); }
         const char *ap1 = "data/access_probe.txt", *ap2 = "data/no_such_file.txt";
         for (unsigned i = 0; ; ++i) { *(uint8_t *)isaac_g(sb + 0x200 + i) = (uint8_t)ap1[i]; if (!ap1[i]) break; }
         for (unsigned i = 0; ; ++i) { *(uint8_t *)isaac_g(sb + 0x240 + i) = (uint8_t)ap2[i]; if (!ap2[i]) break; }
@@ -4345,13 +4351,15 @@ int main(int argc, char **argv) {
         lua_setglobal(L, "G");
         lua_pushinteger(L, (lua_Integer)SELFTEST_LUA_NEST);
         lua_setglobal(L, "NESTVA");
+        lua_pushinteger(L, (lua_Integer)(ISAAC_HOST_BASE_VA + 0x40u));
+        lua_setglobal(L, "HOSTVA");
         static const char *script =
             "local r = {}\n"
             "r[1] = B.r32(G) == 0x11223344 and B.r8(G) == 0x44 and B.r16(G + 2) == 0x1122\n"
             "B.w32(G + 4, 0xCAFEF00D) B.wf32(G + 40, 1.5) B.w8(G + 44, true)\n"
             "r[2] = B.r32(G + 4) == 0xCAFEF00D and B.rf32(G + 40) == 1.5 and B.r8(G + 44) == 1 and B.i2f(B.f2i(0.25)) == 0.25\n"
             "r[3] = B.stdstr(G + 8) == 'short' and B.str(G + 8) == 'short' and B.str(G + 8, 3) == 'sho'\n"
-            "r[4] = not pcall(B.r32, 0x10) and not pcall(B.r32, 0x1c000040) and not pcall(B.w32, 0xFFFFFFF0, 1)\n"
+            "r[4] = not pcall(B.r32, 0x10) and not pcall(B.r32, HOSTVA) and not pcall(B.w32, 0xFFFFFFF0, 1)\n"
             "local f = B.cfn(function(a, b) return a + b, 'x' end)\n"
             "local a, b = f(2, 3)\n"
             "r[5] = a == 5 and b == 'x'\n"
@@ -8031,6 +8039,173 @@ int main(int argc, char **argv) {
     }
 
     test_r32_preload();
+
+    /* Release 35 (#33/#34): compacted guest address map, 16 MiB overflow
+     * segments, dynamic FS slot/hash/kid tables, and ISAAC_LOW_RAM budgets. */
+    {
+        extern uint32_t isaac_heap_ovf_seg_bytes(void);
+        extern uint32_t isaac_fs_slot_cap(void);
+        extern uint32_t isaac_fs_resolve_win_slots(const char *slots_env, const char *low_ram_env);
+        extern void     isaac_fs_set_win_slots(uint32_t slots);
+        extern uint32_t isaac_fs_win_slots(void);
+        extern void     isaac_fs_set_lazy_preader(int (*fn)(const char *, uint8_t *, uint32_t, uint32_t));
+        extern void     isaac_fs_set_window_min(uint32_t bytes);
+        extern const uint8_t *isaac_fs_peek(const char *path, uint32_t *len);
+        extern uint64_t isaac_img_keep_resolve_budget(const char *img_keep_env, const char *low_ram_env);
+
+        check(ISAAC_HEAP_SIZE == 0x0c000000u && ISAAC_HOST_BASE_VA == 0x0d000000u && ISAAC_OVF_MAX >= 64u,
+              "r35 memory map: 192 MiB guest arena, compacted 208 MiB host base, 64 overflow slots");
+        check(isaac_heap_ovf_seg_bytes() == (16u << 20),
+              "r35 heap overflow: segment size is 16 MiB for smooth low-RAM growth");
+        check(isaac_img_keep_resolve_budget(NULL, NULL) == (64ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "0") == (64ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "1") == (16ull << 20)
+              && isaac_img_keep_resolve_budget("32", "1") == (32ull << 20)
+              && isaac_img_keep_resolve_budget("0", "1") == 0ull,
+              "r35 img_keep: 64 MiB desktop default, 16 MiB under ISAAC_LOW_RAM=1, explicit env overrides");
+        check(isaac_fs_resolve_win_slots(NULL, NULL) == 32u
+              && isaac_fs_resolve_win_slots(NULL, "0") == 32u
+              && isaac_fs_resolve_win_slots(NULL, "1") == 8u
+              && isaac_fs_resolve_win_slots("12", "1") == 12u
+              && isaac_fs_resolve_win_slots("0", NULL) == 1u
+              && isaac_fs_resolve_win_slots("99", NULL) == 32u,
+              "r35 fs_win_slots: 32 desktop default, 8 under ISAAC_LOW_RAM=1, explicit env clamped 1..32");
+
+        /* Dynamic FS table growth: force a live doubling past cap0 with intact
+         * rehashed lookups, directory listing (g_kid_*), and deletes. */
+        uint32_t cap0 = isaac_fs_slot_cap();
+        uint32_t nseed = cap0 < 2048u ? 1200u : cap0 + 16u;
+        int seeded_all = 1;
+        for (unsigned i = 0; i < nseed; ++i) {
+            char p[64];
+            uint8_t b[4] = { (uint8_t)(i & 0xffu), (uint8_t)(i >> 8), 0x5au, 0xa5u };
+            snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+            if (!isaac_fs_seed(p, b, sizeof b)) { seeded_all = 0; break; }
+        }
+        check(seeded_all && isaac_fs_slot_cap() > cap0 && isaac_fs_slot_cap() >= 2048u,
+              "r35 dynamic g_fs: grows cleanly past 1024 slots to >= 2048");
+        int lookup_ok = 1;
+        for (unsigned i = 0; i < nseed; i += 37u) {
+            char p[64];
+            snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+            uint32_t len = 0u;
+            const uint8_t *d = isaac_fs_peek(p, &len);
+            if (!d || len != 4u || d[0] != (uint8_t)(i & 0xffu) || d[1] != (uint8_t)(i >> 8)) {
+                lookup_ok = 0; break;
+            }
+        }
+        check(lookup_ok, "r35 dynamic g_fs: rehashed lookups return exact payloads after grow");
+
+        /* Directory listing across grown g_kid_* arrays sees all 1,000 files in d0 */
+        {
+            uint32_t pbuf = isaac_guest_alloc(256u), fbuf = isaac_guest_alloc(512u);
+            memcpy(isaac_g(pbuf), "r35_grow/d0/*", 14u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, pbuf);
+            isaac_w32(cpu.ESP + 8u, fbuf);
+            imp_kernel32__FindFirstFileA(&cpu);
+            uint32_t fh = cpu.EAX, found = 0u;
+            if (fh != 0xFFFFFFFFu) {
+                ++found;
+                for (;;) {
+                    memset(&cpu, 0, sizeof cpu);
+                    cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                    isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                    isaac_w32(cpu.ESP + 4u, fh);
+                    isaac_w32(cpu.ESP + 8u, fbuf);
+                    imp_kernel32__FindNextFileA(&cpu);
+                    if (!cpu.EAX) break;
+                    ++found;
+                }
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                imp_kernel32__FindClose(&cpu);
+            }
+            check(found == 1000u, "r35 dynamic g_kid_*: FindFirst/Next enumerates all 1000 files after grow");
+            /* Clean up seeded test files via DeleteFileA */
+            int del_ok = 1;
+            for (unsigned i = 0; i < nseed; ++i) {
+                char p[64];
+                snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+                memcpy(isaac_g(pbuf), p, strlen(p) + 1u);
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, pbuf);
+                imp_kernel32__DeleteFileA(&cpu);
+                if (cpu.EAX != 1u) { del_ok = 0; break; }
+            }
+            char lastp[64];
+            snprintf(lastp, sizeof lastp, "r35_grow/d%u/f%04u.bin", (nseed - 1u) / 1000u, nseed - 1u);
+            check(del_ok && isaac_fs_peek("r35_grow/d0/f0000.bin", NULL) == NULL
+                  && isaac_fs_peek(lastp, NULL) == NULL,
+                  "r35 dynamic g_fs: DeleteFileA removes entries cleanly after grow");
+            isaac_guest_free(pbuf);
+            isaac_guest_free(fbuf);
+        }
+
+        /* Adaptive FS_WIN_SLOTS LRU cap enforcement: with 2 slots, touching
+         * windows 0, 1, 2 evicts window 0 and forces a 4th pread on re-read. */
+        {
+            uint32_t pbuf = isaac_guest_alloc(128u), mbuf = isaac_guest_alloc(16u), rbuf = isaac_guest_alloc(64u);
+            isaac_fs_set_lazy_preader(selftest_preader);
+            isaac_fs_set_window_min(1u);
+            isaac_fs_set_win_slots(2u);
+            check(isaac_fs_win_slots() == 2u, "r35 fs_win_slots: runtime slot cap override active");
+            isaac_fs_seed_lazy("data/WinCap.bin", WIN_FILE_SIZE);
+            memcpy(isaac_g(pbuf), "data/WinCap.bin", 16u);
+            memcpy(isaac_g(mbuf), "rb", 3u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, pbuf);
+            isaac_w32(cpu.ESP + 8u, mbuf);
+            imp_api_ms_win_crt_stdio__fopen(&cpu);
+            uint32_t fh = cpu.EAX;
+            uint32_t p0 = g_pread_calls;
+            static const uint32_t offs[4] = { 16u, (1u << 20) + 16u, (2u << 20) + 16u, 16u };
+            int bytes_ok = (fh != 0u);
+            for (unsigned k = 0; k < 4u && fh; ++k) {
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                isaac_w32(cpu.ESP + 8u, offs[k]);
+                isaac_w32(cpu.ESP + 12u, 0u);
+                imp_api_ms_win_crt_stdio__fseek(&cpu);
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, rbuf);
+                isaac_w32(cpu.ESP + 8u, 1u);
+                isaac_w32(cpu.ESP + 12u, 16u);
+                isaac_w32(cpu.ESP + 16u, fh);
+                imp_api_ms_win_crt_stdio__fread(&cpu);
+                if (cpu.EAX != 16u) bytes_ok = 0;
+                for (unsigned j = 0; j < 16u && bytes_ok; ++j)
+                    if (*(uint8_t *)isaac_g(rbuf + j) != win_byte(offs[k] + j)) bytes_ok = 0;
+            }
+            if (fh) {
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                imp_api_ms_win_crt_stdio__fclose(&cpu);
+            }
+            check(bytes_ok && (g_pread_calls - p0) == 4u,
+                  "r35 fs_win_slots: 2-slot LRU cap evicts window 0 on 3rd window and refetches byte-exact");
+            isaac_fs_set_win_slots(0u);
+            isaac_fs_set_window_min(0u);
+            isaac_fs_set_lazy_preader(NULL);
+            isaac_guest_free(pbuf);
+            isaac_guest_free(mbuf);
+            isaac_guest_free(rbuf);
+        }
+    }
 
     isaac_module_report();
 

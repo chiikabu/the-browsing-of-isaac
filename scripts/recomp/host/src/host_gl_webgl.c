@@ -46,7 +46,9 @@
  * only (all the engine uses); the unpack alignment is the default 4 (the
  * engine never sets it). ISAAC_GL_TEX_BAND=0 keeps the whole uploads (the A/B). */
 #define TEX_BAND_BYTES (4u << 20)
+#define TEX_BAND_BYTES_LOW_RAM (1u << 20)
 static int g_tex_band_mode = -1;
+static int g_gl_low_ram = -1;
 static uint32_t g_tex_uploads, g_tex_banded, g_tex_bands;
 /* round 118: the RGBA bytes handed to glTexImage2D with pixels, kept or uploaded (host_img_keep.c sizes an image by them) */
 static uint64_t g_tex_image_bytes;
@@ -54,6 +56,16 @@ uint64_t isaac_gl_tex_image_bytes(void) { return g_tex_image_bytes; }
 static int tex_band_mode(void) {
     if (g_tex_band_mode < 0) { const char *e = getenv("ISAAC_GL_TEX_BAND"); g_tex_band_mode = (e && *e == '0') ? 0 : 1; }
     return g_tex_band_mode;
+}
+static inline int gl_low_ram(void) {
+    if (g_gl_low_ram < 0) {
+        const char *e = getenv("ISAAC_LOW_RAM");
+        g_gl_low_ram = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_gl_low_ram;
+}
+static inline uint32_t tex_band_bytes(void) {
+    return gl_low_ram() ? TEX_BAND_BYTES_LOW_RAM : TEX_BAND_BYTES;
 }
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -453,7 +465,7 @@ void isaac_web_gl_report(void) {
               g_gl_calls, g_gl_errors, g_present_count);
     isaac_glc_report();
     isaac_log("[isaac][gl] texture uploads: %u, %u of them in bands of %u MB (%u bands)%s",
-              g_tex_uploads, g_tex_banded, TEX_BAND_BYTES >> 20, g_tex_bands, tex_band_mode() ? "" : " -- ISAAC_GL_TEX_BAND=0");
+              g_tex_uploads, g_tex_banded, tex_band_bytes() >> 20, g_tex_bands, tex_band_mode() ? "" : " -- ISAAC_GL_TEX_BAND=0");
     isaac_log("[isaac][gl] redundant state calls skipped: useProgram %u, activeTexture %u, bindTexture %u, blend %u, viewport %u, "
               "attrib enables %u, uniforms %u, caps %u",
               gls_skip_prog, gls_skip_unit, gls_skip_tex, gls_skip_blend, gls_skip_vp, gls_skip_attrib, gls_skip_uniform, gls_skip_cap);
@@ -485,9 +497,10 @@ static void tex_upload(uint32_t target, uint32_t level, uint32_t ifmt, uint32_t 
                        uint32_t border, uint32_t format, uint32_t type, const uint8_t *px) {
     uint32_t bpp = type != GL_UNSIGNED_BYTE ? 0u : format == GL_RGBA ? 4u : format == GL_RGB ? 3u :
                    format == GL_LUMINANCE_ALPHA ? 2u : (format == GL_LUMINANCE || format == GL_ALPHA) ? 1u : 0u;
-    if (tex_band_mode() && px && bpp && w > 0 && h > 1 && (uint64_t)w * (uint64_t)h * bpp > (uint64_t)TEX_BAND_BYTES) {
+    const uint32_t band_bytes = tex_band_bytes();
+    if (tex_band_mode() && px && bpp && w > 0 && h > 1 && (uint64_t)w * (uint64_t)h * bpp > (uint64_t)band_bytes) {
         uint32_t row = (w * bpp + 3u) & ~3u;
-        uint32_t rows = TEX_BAND_BYTES / row;
+        uint32_t rows = band_bytes / row;
         uint32_t y;
         if (rows < 1u) rows = 1u;
         glTexImage2D(target, (GLint)level, (GLint)ifmt, (GLsizei)w, (GLsizei)h, (GLint)border, format, type, NULL);
@@ -608,7 +621,7 @@ static void tex_sub_rgb_as_rgba(uint32_t name, uint32_t x, uint32_t y, uint32_t 
     const uint32_t align = 4u;
     const size_t src_row = ((size_t)w * 3u + align - 1u) / align * align;
     const size_t dst_row = (size_t)w * 4u;
-    uint32_t band = dst_row ? (uint32_t)(TEX_BAND_BYTES / dst_row) : 1u;
+    uint32_t band = dst_row ? (uint32_t)(tex_band_bytes() / dst_row) : 1u;
     if (band < 1u) band = 1u;
     if (band > h) band = h;
     if (!w || !h) return;
@@ -1017,8 +1030,10 @@ static uint32_t g_rp_logged;
 /* WebGL2's getBufferSubData; Emscripten implements it, GLES3's gl3.h does not declare it */
 void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
 #define RP_RING 4
+#define RP_FENCE_STALE_PRESENTS 30u
 static GLuint g_rp_pbo[RP_RING];
 static GLsync g_rp_fence[RP_RING];
+static uint32_t g_rp_fence_present[RP_RING];
 static unsigned g_rp_next;                    /* the slot written next: the oldest */
 static uint8_t g_rp_px[4];
 static int g_rp_have;
@@ -1046,11 +1061,12 @@ static void rp_harvest(void) {
             glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 4, g_rp_px);
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             g_rp_have = 1;
-        } else if (st != GL_WAIT_FAILED) {
+        } else if (st != GL_WAIT_FAILED && (g_present_count - g_rp_fence_present[s]) < RP_FENCE_STALE_PRESENTS) {
             continue;                             /* still on the GPU */
         }
         glDeleteSync(g_rp_fence[s]);
         g_rp_fence[s] = 0;
+        g_rp_fence_present[s] = 0u;
         if (g_rp_inflight) --g_rp_inflight;
     }
 }
@@ -1068,7 +1084,7 @@ static void rp_issue(GLint x, GLint y) {
     g_rp_last_present = g_present_count;
     unsigned s = g_rp_next;
     g_rp_next = (g_rp_next + 1u) % RP_RING;
-    if (g_rp_fence[s]) { glDeleteSync(g_rp_fence[s]); g_rp_fence[s] = 0; if (g_rp_inflight) --g_rp_inflight; }   /* four footsteps late: dropped */
+    if (g_rp_fence[s]) { glDeleteSync(g_rp_fence[s]); g_rp_fence[s] = 0; g_rp_fence_present[s] = 0u; if (g_rp_inflight) --g_rp_inflight; }   /* four footsteps late: dropped */
     if (!g_rp_pbo[s]) {
         glGenBuffers(1, &g_rp_pbo[s]);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_rp_pbo[s]);
@@ -1079,7 +1095,7 @@ static void rp_issue(GLint x, GLint y) {
     glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     g_rp_fence[s] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (g_rp_fence[s]) ++g_rp_inflight;
+    if (g_rp_fence[s]) { g_rp_fence_present[s] = g_present_count; ++g_rp_inflight; }
 }
 GLFN(glReadPixels) {
     ENTER;

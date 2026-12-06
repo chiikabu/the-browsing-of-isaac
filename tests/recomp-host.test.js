@@ -837,3 +837,14 @@ test('round 48: an index block identical to the last upload is drawn from its ri
   assert.ok(/glBufferData\(target, \(GLsizeiptr\)r->cap, 0, GL_STREAM_DRAW\);\s*r->head = 0; \+\+r->gen;/.test(c), 'grow and wrap bump the generation');
   assert.ok(c.includes('%u identical index blocks reused'), 'the census');
 });
+
+test('Release 35 selftest proves compacted layout, dynamic FS table growth, and low-RAM caps at runtime', (t) => {
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r35 memory map: 192 MiB guest arena, compacted 208 MiB host base/);
+  assert.match(out, /r35 heap overflow: segment size is 16 MiB/);
+  assert.match(out, /r35 dynamic g_fs: grows cleanly past 1024 slots/);
+  assert.match(out, /r35 fs_win_slots: 2-slot LRU cap evicts window 0/);
+  assert.equal(b.run.failures, 0);
+});

@@ -109,9 +109,12 @@ static struct {
  * a segment are on the same free lists as the arena's; a block never coalesces
  * across the end of the region it lies in, and isaac_is_guest_va knows the
  * segments (isaac_host.h). A segment is never given back. */
-#define OVF_SEG_BYTES   (64u << 20)
+/* Release 35: 16 MiB overflow segments (was 64 MiB) so heavy mods / late runs
+ * grow smoothly on low-RAM mobile without 64 MiB overshoot jumps. */
+#define OVF_SEG_BYTES   (16u << 20)
 #define OVF_REQUEST_MAX 0x40000000u          /* one request: 1 GiB, far past anything the game asks for */
 static uint64_t g_ovf_bytes;
+uint32_t isaac_heap_ovf_seg_bytes(void) { return OVF_SEG_BYTES; }
 
 static uint32_t blk_size(uint32_t b) { return isaac_r32(b) & ~(ALIGN - 1u); }
 static int      blk_used(uint32_t b) { return (isaac_r32(b + 4) & (FLAG_USED | FLAG_TCACHE)) != 0u; }
