@@ -886,3 +886,18 @@ test('Release 37 (#28): native real-EntityPlayer co-op auto-spawn is wired, expo
   assert.match(out, /r37 coop spawn: skips duplicate spawn when slot already owns a live EntityPlayer/);
   assert.equal(b.run.failures, 0);
 });
+
+test('Release 38 (#28): save-file character unlocks and direct lobby StartNewGame are exported and verified', (t) => {
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /isaac_coop_char_unlocked\(/);
+  assert.match(xi, /isaac_coop_start_run\(/);
+  const bb = readFileSync(join(root, 'scripts', 'recomp', 'lift', 'build_boot.py'), 'utf8');
+  assert.match(bb, /"_isaac_coop_char_unlocked"/);
+  assert.match(bb, /"_isaac_coop_start_run"/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r38 coop unlocks: fresh save locks Cain\/Azazel and refuses locked spawn/);
+  assert.match(out, /r38 coop start_run: clears ONLINE_SCREEN and invokes Seeds::copy->Manager::StartNewGame/);
+  assert.equal(b.run.failures, 0);
+});

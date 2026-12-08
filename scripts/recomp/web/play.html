@@ -169,12 +169,14 @@
   #coop-guest-picker .coop-pick-center { flex: 1; min-width: 0; }
   #coop-pick-name { font-size: 18px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; color: #241e1c; }
   #coop-pick-kind { font-size: 11px; font-weight: 700; letter-spacing: .08em; color: #7a4236; margin-top: 2px; }
+  #coop-pick-kind.is-locked { color: #b23225; }
   #coop-guest-picker .coop-pick-actions { display: flex; justify-content: center; gap: 8px; margin-bottom: 8px; }
   #coop-guest-picker .coop-pick-actions button { background: #362f2d; color: #e9dec8; border: 2px solid #362f2d; border-radius: 2px;
     font-weight: 700; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; padding: 7px 12px; }
   #coop-guest-picker .coop-pick-actions button:hover { background: #4d423e; }
   #coop-pick-go { background: #8c2f23 !important; border-color: #362f2d !important; color: #f6ecda !important; }
-  #coop-pick-go:hover { background: #a8392b !important; }
+  #coop-pick-go:hover:not(:disabled) { background: #a8392b !important; }
+  #coop-pick-go:disabled { background: #6b615b !important; opacity: .65; cursor: not-allowed; }
   #coop-guest-picker .coop-pick-hint { font-size: 11px; color: #5b4d47; }
   #coop-guest-status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(370px, 88%);
     background: #e9dec8; color: #362f2d; border: 3px solid #362f2d; border-radius: 3px;

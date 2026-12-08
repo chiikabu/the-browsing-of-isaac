@@ -1469,8 +1469,9 @@ test('R36 #36: compilePortableWasm catches compileStreaming ReadableStream error
   assert.equal(elements.get('error').hidden, true, 'page recovers cleanly without showing error panel');
 });
 
-test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimination, zero ESC button, and pad/log fixes', async () => {
-  const { extractCoopCode, sanitizeJoinDraft, buildCoopMenuModel } = await import('../scripts/recomp/web/coop_menu.mjs');
+test('R38 #28/#37: coop_menu.mjs 2D arrow nav, save unlocks, 5s countdown, PLAY NOW launch, 1080p HD, and 0-frame Steam-error elimination', async () => {
+  const { extractCoopCode, sanitizeJoinDraft, buildCoopMenuModel, shouldAutoStartLobby } = await import('../scripts/recomp/web/coop_menu.mjs');
+  const { DEFAULT_UNLOCKED_MASK, buildUnlockMask } = await import('../scripts/recomp/web/coop.mjs');
 
   assert.equal(extractCoopCode('ab3k9p'), 'AB3K9P');
   assert.equal(extractCoopCode('AB3-K9P'), 'AB3K9P');
@@ -1479,7 +1480,7 @@ test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimi
   assert.equal(sanitizeJoinDraft('https://tboi.online/?coop=xy2345'), 'XY2345');
   assert.equal(sanitizeJoinDraft('ab-3!'), 'AB3');
 
-  const idle = buildCoopMenuModel({ snap: { hosting: false, connecting: false, fps: 60, peers: [] }, joinCode: 'AB3K' });
+  const idle = buildCoopMenuModel({ snap: { hosting: false, connecting: false, fps: 60, quality: '1080p60', peers: [] }, joinCode: 'AB3K' });
   assert.equal(idle.mode, 'idle');
   assert.equal(idle.title, 'MULTIPLAYER');
   assert.deepEqual(idle.rows.map((r) => r.id), ['host', 'join', 'back']);
@@ -1487,7 +1488,7 @@ test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimi
 
   const hosted = buildCoopMenuModel({
     snap: {
-      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60,
+      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60',
       peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 14.2 }],
     },
     slots: [
@@ -1496,19 +1497,53 @@ test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimi
       { idx: 0, tainted: false, ready: false },
       { idx: 0, tainted: false, ready: false },
     ],
+    unlockMask: buildUnlockMask((id) => id === 7),
+    difficulty: 1,
+    countdownSec: 5,
   });
   assert.equal(hosted.mode, 'lobby');
   assert.equal(hosted.codeBanner, 'PARTY  A B 3 K 9 P');
+  assert.equal(hosted.qualityLabel, '1080P 60');
+  assert.equal(hosted.difficulty, 1);
+  assert.equal(hosted.countdownSec, 5);
+  assert.equal(hosted.allReady, true);
   assert.equal(hosted.cards.length, 4);
   assert.equal(hosted.cards[0].host, true);
   assert.equal(hosted.cards[0].character.name, 'ISAAC');
+  assert.equal(hosted.cards[0].unlocked, true);
   assert.equal(hosted.cards[0].ready, true);
   assert.equal(hosted.cards[1].occupied, true);
   assert.equal(hosted.cards[1].character.name, 'AZAZEL');
+  assert.equal(hosted.cards[1].unlocked, true);
   assert.equal(hosted.cards[1].rttMs, 14);
   assert.equal(hosted.cards[1].ready, true);
   assert.equal(hosted.cards[2].occupied, false);
   assert.equal(hosted.cards[3].occupied, false);
+
+  // Fresh save blocks locked character (Azazel) from being ready or triggering auto-start
+  const lockedLobby = buildCoopMenuModel({
+    snap: {
+      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60',
+      peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 10 }],
+    },
+    slots: [
+      { idx: 0, tainted: false, ready: true },
+      { idx: 7, tainted: false, ready: true },
+      { idx: 0, tainted: false, ready: false },
+      { idx: 0, tainted: false, ready: false },
+    ],
+    unlockMask: DEFAULT_UNLOCKED_MASK,
+  });
+  assert.equal(lockedLobby.cards[1].unlocked, false);
+  assert.equal(lockedLobby.cards[1].ready, false);
+  assert.equal(shouldAutoStartLobby(lockedLobby.cards), false);
+
+  // Solo lobby (0 connected guests) never triggers 5s auto-start countdown
+  const soloLobby = buildCoopMenuModel({
+    snap: { hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60', peers: [] },
+    slots: [{ idx: 0, tainted: false, ready: true }, { idx: 0 }, { idx: 0 }, { idx: 0 }],
+  });
+  assert.equal(shouldAutoStartLobby(soloLobby.cards), false);
 
   // Structural invariants across play.mjs, play.html, boot_web.mjs
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
@@ -1520,7 +1555,9 @@ test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimi
   assert.ok(play.includes('coopMenu.preload()'), 'play.mjs preloads coopMenu art on gameReady');
   assert.ok(play.includes('coopHost.setOverlaySource('), 'play.mjs streams live 4P lobby canvas to guests');
   assert.ok(play.includes('_isaac_coop_queue_spawn') && play.includes('_isaac_coop_slot_active') && play.includes('_isaac_coop_in_run'),
-    'play.mjs wires native R37 real-player auto-spawn exports');
+    'play.mjs wires native real-player auto-spawn exports');
+  assert.ok(play.includes('_isaac_coop_char_unlocked') && play.includes('_isaac_coop_start_run'),
+    'play.mjs wires R38 native character unlock check and direct PLAY NOW run launch');
   assert.ok(play.includes('createCoopMenu({'), 'play.mjs uses Steam-style coop_menu.mjs');
   assert.ok(!play.includes('coopTag') && !play.includes('coop-dialog') && !play.includes('coop-badge'),
     'ZERO ESC pause menu co-op tag, ZERO dark HTML dialog, ZERO floating badge');

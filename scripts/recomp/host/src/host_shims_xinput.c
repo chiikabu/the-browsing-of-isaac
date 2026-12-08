@@ -125,22 +125,91 @@ void imp_xinput1_4__XInputSetState(CpuState *restrict cpu) {
  *   4. HUD::AssignPlayerHUDs(Game + 0x1da04) (0x009a8620).
  *   5. EntityPlayer post-spawn refresh (0x007bc740). */
 #define COOP_GAME_PTR_VA    0x00c71678u
+#define COOP_MGR_PTR_VA     0x00c7169cu
+#define COOP_MENU_MGR_VA    0x00c72a20u
 #define COOP_INPUT_MGR_VA   0x00c57b18u
 #define COOP_PAD_VTABLE_VA  0x00b82c80u
 #define COOP_PM_OFF         0x1baa8u
+#define COOP_ROOM_OFF       0x18300u
+#define COOP_CAM_OFF        0x11f8u
 #define COOP_HUD_OFF        0x1da04u
 #define COOP_FRAME_OFF      0x264f8u
 #define COOP_POS_X_OFF      0x33cu
 #define COOP_POS_Y_OFF      0x340u
 #define COOP_CTRL_OFF       0x1618u
+#define COOP_PGD_ACH_OFF    0x4cu           /* g_Manager + 0x14 (PGD) + 0x38 (achievements[]) */
+#define COOP_ACH_MAX        0x282u          /* PersistentGameData::Unlocked (0x00929aa0) */
+#define COOP_EC_PLAYERS_OFF 0x2a678u        /* g_Manager + 0x2a678: EntityConfig::Players vector */
+#define COOP_PLAYER_CFG_SZ  0x148u
+#define COOP_PLAYER_ACH_OFF 0xe8u
+#define COOP_MENU_SEEDS_OFF 0x178u          /* MenuManager::m_seeds (0x5c bytes) */
+#define COOP_MENU_SCR_OFF   0x40u           /* MenuManager::m_activeMenu (19 = ONLINE_SCREEN) */
+#define COOP_POPUP_MGR_OFF  0x4d070u        /* g_Manager + 0x4d070: PopupManager std::list<Popup*> */
 #define COOP_SPAWN_VA       0x009b9cd0u
 #define COOP_SET_CTRL_VA    0x007a6450u
 #define COOP_HUD_ASSIGN_VA  0x009a8620u
+#define COOP_CAM_UPDATE_VA  0x00943830u
 #define COOP_POST_SPAWN_VA  0x007bc740u
+#define COOP_SEEDS_COPY_VA  0x009e9320u
+#define COOP_START_GAME_VA  0x00958aa0u
+#define COOP_POPUP_STATE_VA 0x009c1260u
 
 static uint8_t  g_coop_spawn_pending[4];
 static int32_t  g_coop_spawn_type[4];
+static uint8_t  g_coop_start_pending;
+static uint8_t  g_coop_dismiss_ticks;
+static int32_t  g_coop_start_ptype;
+static int32_t  g_coop_start_diff;
 static int      g_coop_spawn_any;
+
+/* Dismiss any active PopupManager popups (e.g. "Lost connection to Steam" left
+ * over from ONLINE_SCREEN = 19) using the exact 0x0095bb84..0x0095bba2 path. */
+static void coop_dismiss_popups(CpuState *restrict cpu, uint32_t mgr) {
+    if (!mgr || !isaac_is_guest_range(mgr, COOP_POPUP_MGR_OFF + 4u)) return;
+    uint32_t head = isaac_r32(mgr + COOP_POPUP_MGR_OFF);
+    if (!head || !isaac_is_guest_range(head, 12u)) return;
+    uint32_t node = isaac_r32(head);
+    for (unsigned guard = 0; guard < 16u && node && node != head && isaac_is_guest_range(node, 12u); ++guard) {
+        uint32_t popup = isaac_r32(node + 8u);
+        uint32_t next  = isaac_r32(node);
+        if (popup && isaac_is_guest_range(popup, 0xc0u) && isaac_r32(popup + 4u) != 3u) {
+            isaac_w32(popup + 0x18u, 0xfefefefeu);
+            CpuState psub = *cpu;
+            psub.FS_OFFSET = ISAAC_TEB_VA;
+            psub.ECX = popup;
+            psub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+            psub.ESP -= 4u; isaac_w32(psub.ESP, 3u); /* CLOSED = 3 */
+            psub.ESP -= 4u; isaac_w32(psub.ESP, 0u);
+            isaac_guest_call(COOP_POPUP_STATE_VA, &psub);
+        }
+        node = next;
+    }
+}
+
+/* Query the active save slot's live PersistentGameData + EntityConfig::Players
+ * (exact match for Repentance+ PersistentGameData::Unlocked @ 0x00929aa0 and
+ * players.xml achievement attributes loaded at g_Manager + 0x2a678).
+ * Isaac (0) is always unlocked; unplayable sub-characters (ach == -2) return 0. */
+int isaac_coop_char_unlocked(int player_type) {
+    if (player_type == 0) return 1;
+    if (player_type < 0 || player_type > 255) return 0;
+    uint32_t mgr = isaac_r32(COOP_MGR_PTR_VA);
+    if (!mgr || !isaac_is_guest_range(mgr, COOP_EC_PLAYERS_OFF + 8u)) return 0;
+    uint32_t first = isaac_r32(mgr + COOP_EC_PLAYERS_OFF);
+    uint32_t last  = isaac_r32(mgr + COOP_EC_PLAYERS_OFF + 4u);
+    if (!first || last <= first) return 0;
+    uint32_t count = (last - first) / COOP_PLAYER_CFG_SZ;
+    if ((uint32_t)player_type >= count) return 0;
+    uint32_t at = first + (uint32_t)player_type * COOP_PLAYER_CFG_SZ;
+    if (!isaac_is_guest_range(at, COOP_PLAYER_CFG_SZ)) return 0;
+    if (isaac_r32(at) != (uint32_t)player_type) return 0;
+    int32_t ach = (int32_t)isaac_r32(at + COOP_PLAYER_ACH_OFF);
+    if (ach == -2) return 0;
+    if (ach <= 0) return 1;
+    if ((uint32_t)ach >= COOP_ACH_MAX) return 0;
+    if (!isaac_is_guest_range(mgr + COOP_PGD_ACH_OFF + (uint32_t)ach, 1u)) return 0;
+    return isaac_r8(mgr + COOP_PGD_ACH_OFF + (uint32_t)ach) != 0 ? 1 : 0;
+}
 
 /* Resolve XInput slot (0..3) -> InputManager's live InputDevice::controllerIndex
  * ([obj + 0x0c], verified at 0x004176f0) by matching InputDeviceGamepad's name
@@ -207,8 +276,21 @@ int isaac_coop_slot_active(int slot) {
 int isaac_coop_queue_spawn(int player_type, int controller_slot) {
     if (controller_slot < 1 || controller_slot > 3) return 0;
     if (player_type < 0 || player_type > 255) return 0;
+    if (player_type > 0 && !isaac_coop_char_unlocked(player_type)) return 0;
     g_coop_spawn_type[controller_slot] = (int32_t)player_type;
     g_coop_spawn_pending[controller_slot] = 1u;
+    g_coop_spawn_any = 1;
+    return 1;
+}
+
+/* Queue a direct native New Run launch straight from ONLINE_SCREEN = 19 (or any
+ * menu) via CharacterMenu's exact Manager::StartNewGame call (0x00958aa0). */
+int isaac_coop_start_run(int p1_player_type, int difficulty) {
+    if (p1_player_type < 0 || p1_player_type > 255 || !isaac_coop_char_unlocked(p1_player_type))
+        p1_player_type = 0;
+    g_coop_start_ptype = (int32_t)p1_player_type;
+    g_coop_start_diff = (difficulty == 1) ? 1 : 0;
+    g_coop_start_pending = 1u;
     g_coop_spawn_any = 1;
     return 1;
 }
@@ -218,10 +300,66 @@ int isaac_coop_queue_spawn(int player_type, int controller_slot) {
 void isaac_coop_drain_spawns(CpuState *restrict cpu) {
     static int in_drain;
     if (!g_coop_spawn_any || !cpu || in_drain) return;
+    in_drain = 1;
+
+    /* 0. Direct New Run launch from Multiplayer Lobby (CharacterMenu @ 0x00949f57..0x00949f72). */
+    if (g_coop_start_pending) {
+        uint32_t mgr = isaac_r32(COOP_MGR_PTR_VA);
+        uint32_t menu_mgr = isaac_r32(COOP_MENU_MGR_VA);
+        if (mgr && menu_mgr && isaac_is_guest_range(menu_mgr, COOP_MENU_SEEDS_OFF + 0x5cu)) {
+            int32_t ptype = g_coop_start_ptype;
+            int32_t diff  = g_coop_start_diff;
+            g_coop_start_pending = 0u;
+            g_coop_dismiss_ticks = 60u;
+            /* Clear ONLINE_SCREEN (19) & any active Steam disconnect popup. */
+            if (isaac_r32(menu_mgr + COOP_MENU_SCR_OFF) == 19u) {
+                isaac_w32(menu_mgr + COOP_MENU_SCR_OFF, 3u);
+                isaac_w32(menu_mgr + 4u, isaac_r32(menu_mgr));
+            }
+            coop_dismiss_popups(cpu, mgr);
+            /* Stack layout for Manager::StartNewGame(playerType, challenge=0, Seeds, difficulty)
+             * (__stdcall, ret 0x68): [ESP+4]=ptype, [ESP+8]=0, [ESP+0xc..0x67]=Seeds(0x5c), [ESP+0x68]=diff. */
+            uint32_t base_esp = (cpu->ESP - 0x1000u) & ~0xFu;
+            uint32_t diff_sp  = base_esp - 4u;
+            uint32_t seeds_sp = diff_sp - 0x5cu;
+            isaac_w32(diff_sp, (uint32_t)diff);
+
+            CpuState sub = *cpu;
+            sub.FS_OFFSET = ISAAC_TEB_VA;
+            sub.ECX = seeds_sp;
+            sub.ESP = seeds_sp - 8u;
+            isaac_w32(sub.ESP + 4u, menu_mgr + COOP_MENU_SEEDS_OFF);
+            isaac_w32(sub.ESP, 0u);
+            isaac_guest_call(COOP_SEEDS_COPY_VA, &sub);
+
+            sub = *cpu;
+            sub.FS_OFFSET = ISAAC_TEB_VA;
+            sub.ESP = seeds_sp - 12u;
+            isaac_w32(sub.ESP + 8u, 0u);               /* challenge = 0 */
+            isaac_w32(sub.ESP + 4u, (uint32_t)ptype);  /* P1 playerType */
+            isaac_w32(sub.ESP, 0u);                    /* return address */
+            isaac_guest_call(COOP_START_GAME_VA, &sub);
+            isaac_log("[isaac][coop] StartNewGame(p1=%d, diff=%d) queued directly from lobby",
+                      (int)ptype, (int)diff);
+        }
+        g_coop_spawn_any = (g_coop_start_pending | g_coop_dismiss_ticks | g_coop_spawn_pending[1] | g_coop_spawn_pending[2] | g_coop_spawn_pending[3]) ? 1 : 0;
+        in_drain = 0;
+        return;
+    }
+
+    if (g_coop_dismiss_ticks) {
+        --g_coop_dismiss_ticks;
+        uint32_t mgr = isaac_r32(COOP_MGR_PTR_VA);
+        coop_dismiss_popups(cpu, mgr);
+    }
+
     uint32_t pb = 0u, pe = 0u, p0 = 0u;
     uint32_t game = coop_live_game(&pb, &pe, &p0);
-    if (!game) return;
-    in_drain = 1;
+    if (!game) {
+        g_coop_spawn_any = (g_coop_start_pending | g_coop_dismiss_ticks | g_coop_spawn_pending[1] | g_coop_spawn_pending[2] | g_coop_spawn_pending[3]) ? 1 : 0;
+        in_drain = 0;
+        return;
+    }
     for (int slot = 1; slot <= 3; ++slot) {
         if (!g_coop_spawn_pending[slot]) continue;
         /* Wait until InputManager's hot-plug scan has registered "XInput Controller <slot+1>"
@@ -241,6 +379,10 @@ void isaac_coop_drain_spawns(CpuState *restrict cpu) {
         }
         int32_t ptype = g_coop_spawn_type[slot];
         g_coop_spawn_pending[slot] = 0u;
+        if (ptype > 0 && !isaac_coop_char_unlocked(ptype)) {
+            isaac_log("[isaac][coop] refusing locked character type=%d on slot %d", (int)ptype, slot);
+            continue;
+        }
 
         /* 1. PlayerManager::SpawnCoopPlayer(pm, playerType) -- __thiscall, ret 4 */
         CpuState sub = *cpu;
@@ -278,6 +420,20 @@ void isaac_coop_drain_spawns(CpuState *restrict cpu) {
         sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
         isaac_guest_call(COOP_HUD_ASSIGN_VA, &sub);
 
+        /* 4b. Room::Camera::Update (0x0042a7b7..0x0042a7c8) so multi-player camera tracks all players. */
+        uint32_t room = isaac_r32(game + COOP_ROOM_OFF);
+        if (room && isaac_is_guest_range(room, COOP_CAM_OFF + 4u)) {
+            uint32_t cam = isaac_r32(room + COOP_CAM_OFF);
+            if (cam && isaac_is_guest_range(cam, 0x90u)) {
+                sub = *cpu;
+                sub.FS_OFFSET = ISAAC_TEB_VA;
+                sub.ECX = cam;
+                sub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+                sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+                isaac_guest_call(COOP_CAM_UPDATE_VA, &sub);
+            }
+        }
+
         /* 5. EntityPlayer post-spawn cache refresh -- __thiscall, ret */
         sub = *cpu;
         sub.FS_OFFSET = ISAAC_TEB_VA;
@@ -291,6 +447,6 @@ void isaac_coop_drain_spawns(CpuState *restrict cpu) {
         isaac_log("[isaac][coop] spawned real EntityPlayer 0x%08x (type=%d) on slot %d (ctrl=%d, players=%u)",
                   ep, (int)ptype, slot, (int)dev_ctrl, after_n);
     }
-    g_coop_spawn_any = (g_coop_spawn_pending[1] | g_coop_spawn_pending[2] | g_coop_spawn_pending[3]) ? 1 : 0;
+    g_coop_spawn_any = (g_coop_start_pending | g_coop_dismiss_ticks | g_coop_spawn_pending[1] | g_coop_spawn_pending[2] | g_coop_spawn_pending[3]) ? 1 : 0;
     in_drain = 0;
 }

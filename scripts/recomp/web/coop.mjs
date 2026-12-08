@@ -196,15 +196,44 @@ export function decodePickPacket(raw) {
   return { charId: dv.getUint8(1), ready: !!(flags & 1), spawn: !!(flags & 2), flags };
 }
 
-// Host -> Guest session state packet:
+// Character unlock 64-bit mask helpers (PlayerTypes 0..63; Isaac = 0 is always unlocked).
+export const ALL_UNLOCKED_MASK = Object.freeze({ lo: 0xffffffff, hi: 0xffffffff });
+export const DEFAULT_UNLOCKED_MASK = Object.freeze({ lo: 1, hi: 0 });
+
+export function isCharUnlocked(mask, charId) {
+  const id = charId | 0;
+  if (id === 0) return true;
+  if (id < 0 || id >= 64) return false;
+  if (!mask) return true;
+  return id < 32 ? Boolean(((mask.lo >>> 0) >>> id) & 1) : Boolean(((mask.hi >>> 0) >>> (id - 32)) & 1);
+}
+
+export function buildUnlockMask(isUnlockedFn) {
+  let lo = 1, hi = 0; // bit 0 (Isaac) always unlocked
+  if (typeof isUnlockedFn === 'function') {
+    for (const ch of COOP_CHARACTERS) {
+      if (ch.id === 0) continue;
+      let ok = false;
+      try { ok = !!isUnlockedFn(ch.id); } catch { ok = false; }
+      if (!ok) continue;
+      if (ch.id < 32) lo = (lo | (1 << ch.id)) >>> 0;
+      else if (ch.id < 64) hi = (hi | (1 << (ch.id - 32))) >>> 0;
+    }
+  }
+  return { lo: lo >>> 0, hi: hi >>> 0 };
+}
+
+// Host -> Guest session state packet (12 bytes; decoder stays compatible with legacy 4-byte packets):
 // mode: 0 = menu/idle, 1 = 4P Steam-style lobby, 2 = active run
-export function encodeStatePacket(mode, slotActive, hostCharId = 0) {
-  const buf = new ArrayBuffer(4);
+export function encodeStatePacket(mode, slotActive, hostCharId = 0, unlockLo = 0xffffffff, unlockHi = 0xffffffff) {
+  const buf = new ArrayBuffer(12);
   const dv = new DataView(buf);
   dv.setUint8(0, PKT_STATE);
   dv.setUint8(1, (mode | 0) & 0xff);
   dv.setUint8(2, slotActive ? 1 : 0);
   dv.setUint8(3, (hostCharId | 0) & 0xff);
+  dv.setUint32(4, unlockLo >>> 0, true);
+  dv.setUint32(8, unlockHi >>> 0, true);
   return buf;
 }
 
@@ -213,13 +242,37 @@ export function decodeStatePacket(raw) {
   if (!buf || buf.byteLength < 4) return null;
   const dv = new DataView(buf);
   if (dv.getUint8(0) !== PKT_STATE) return null;
-  return { mode: dv.getUint8(1), slotActive: dv.getUint8(2) !== 0, hostCharId: dv.getUint8(3) };
+  const unlockLo = buf.byteLength >= 12 ? dv.getUint32(4, true) : 0xffffffff;
+  const unlockHi = buf.byteLength >= 12 ? dv.getUint32(8, true) : 0xffffffff;
+  return { mode: dv.getUint8(1), slotActive: dv.getUint8(2) !== 0, hostCharId: dv.getUint8(3), unlockLo, unlockHi };
 }
 
-// Adaptive per-peer video bitrate (bps) for crisp 960x540 pixel art across 1..3 guests.
-export function adaptiveVideoBitrate(peerCount = 1, fps = 60) {
+// Stream quality presets: exact integer multiples of Isaac's 480x270 internal resolution so
+// YUV 4:2:0 chroma subsampling stays razor-sharp (1080p = 4x -> full 960x540 chroma!).
+export const COOP_QUALITIES = Object.freeze([
+  Object.freeze({ id: '1080p60', label: '1080P 60', width: 1920, height: 1080, fps: 60, bitrates: [10000000, 7000000, 5000000], startKbps: 6000, minKbps: 2500 }),
+  Object.freeze({ id: '1080p30', label: '1080P 30', width: 1920, height: 1080, fps: 30, bitrates: [6000000, 4500000, 3500000], startKbps: 4000, minKbps: 1800 }),
+  Object.freeze({ id: '540p60', label: '540P 60', width: 960, height: 540, fps: 60, bitrates: [5500000, 4000000, 3000000], startKbps: 3500, minKbps: 1500 }),
+  Object.freeze({ id: '540p30', label: '540P 30', width: 960, height: 540, fps: 30, bitrates: [3500000, 2600000, 2000000], startKbps: 2500, minKbps: 1000 }),
+]);
+
+export function findCoopQuality(idOrFps) {
+  if (typeof idOrFps === 'string') {
+    const hit = COOP_QUALITIES.find((q) => q.id === idOrFps);
+    if (hit) return hit;
+  }
+  if (idOrFps === 30) return COOP_QUALITIES[3];
+  return COOP_QUALITIES[0];
+}
+
+// Adaptive per-peer video bitrate (bps) for crisp pixel art across 1..3 guests.
+export function adaptiveVideoBitrate(peerCount = 1, fpsOrQuality = 60) {
   const n = Math.max(1, peerCount | 0);
-  if (fps < 60) return n === 1 ? 3500000 : n === 2 ? 2600000 : 2000000;
+  if (typeof fpsOrQuality === 'string') {
+    const q = findCoopQuality(fpsOrQuality);
+    return q.bitrates[Math.min(q.bitrates.length - 1, n - 1)];
+  }
+  if (fpsOrQuality < 60) return n === 1 ? 3500000 : n === 2 ? 2600000 : 2000000;
   return n === 1 ? 5500000 : n === 2 ? 4000000 : 3000000;
 }
 
@@ -552,13 +605,14 @@ function preferCrispVideoCodecs(pc) {
   } catch { /* optional optimization */ }
 }
 
-function applyVideoSenderParams(sender, peerCount, fps) {
+function applyVideoSenderParams(sender, peerCount, qualityOrFps) {
   if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
   try {
     const params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = adaptiveVideoBitrate(peerCount, fps);
-    params.encodings[0].maxFramerate = fps;
+    const q = typeof qualityOrFps === 'string' ? findCoopQuality(qualityOrFps) : null;
+    params.encodings[0].maxBitrate = adaptiveVideoBitrate(peerCount, qualityOrFps);
+    params.encodings[0].maxFramerate = q ? q.fps : qualityOrFps;
     params.encodings[0].scaleResolutionDownBy = 1;
     try { params.encodings[0].priority = 'high'; params.encodings[0].networkPriority = 'high'; } catch { /* optional */ }
     params.degradationPreference = 'maintain-resolution';
@@ -592,10 +646,14 @@ export function createCoopHost(opts) {
   let roomCode = null;
   let statusText = 'Not hosting';
   let errorText = '';
-  let fps = 60;
+  const defaultMobileHost = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(String(navigator.userAgent || ''));
+  let qualityId = defaultMobileHost ? '540p60' : '1080p60';
+  let fps = findCoopQuality(qualityId).fps;
   let mediaStream = null;
   let videoTrack = null;
   let manualFrame = false;
+  let hdCanvas = null;
+  let hdCtx = null;
   let overlayStream = null;
   let overlayTrack = null;
   let overlayManual = false;
@@ -614,7 +672,10 @@ export function createCoopHost(opts) {
     for (const fn of [...listeners]) { try { fn(snap); } catch { /* listener error */ } }
   };
 
+  function currentQuality() { return findCoopQuality(qualityId); }
+
   function snapshot() {
+    const q = currentQuality();
     return {
       hosting: !!roomCode,
       connecting: !!ws && !roomCode && ws.readyState === WebSocket.CONNECTING,
@@ -622,7 +683,13 @@ export function createCoopHost(opts) {
       inviteUrl: roomCode ? coopInviteUrl(roomCode) : '',
       status: statusText,
       error: errorText,
-      fps,
+      fps: q.fps,
+      quality: q.id,
+      qualityLabel: q.label,
+      width: q.width,
+      height: q.height,
+      streamWidth: q.width,
+      streamHeight: q.height,
       peers: [...peers.values()].map((p) => ({
         id: p.id,
         slot: p.slot,
@@ -649,18 +716,28 @@ export function createCoopHost(opts) {
     }
   }
 
-  function ensureStream() {
-    if (mediaStream) return mediaStream;
-    if (!canvas || typeof canvas.captureStream !== 'function') {
-      throw new Error('This browser cannot capture the game canvas for WebRTC streaming.');
+  function useHdBlit() {
+    const q = currentQuality();
+    return q.width > 960 && typeof document !== 'undefined';
+  }
+
+  function blitHdFrame(src) {
+    if (!hdCanvas || !hdCtx || !src) return false;
+    try {
+      hdCtx.imageSmoothingEnabled = false;
+      hdCtx.drawImage(src, 0, 0, hdCanvas.width, hdCanvas.height);
+      return true;
+    } catch {
+      return false;
     }
-    // Prefer captureStream(0) + synchronous requestFrame() inside hooks.onPresent
-    // so every captured frame aligns 1:1 with WebGL2 present (preserveDrawingBuffer: false).
+  }
+
+  function captureSourceCanvas(srcEl) {
     let stream = null;
     let vt = null;
     let manual = false;
     try {
-      const s0 = canvas.captureStream(0);
+      const s0 = srcEl.captureStream(0);
       const t0 = s0.getVideoTracks()[0] || null;
       if (t0 && typeof t0.requestFrame === 'function') {
         stream = s0;
@@ -671,18 +748,44 @@ export function createCoopHost(opts) {
       }
     } catch { /* fall back to timed capture */ }
     if (!stream) {
-      stream = canvas.captureStream(fps);
+      stream = srcEl.captureStream(fps);
       vt = stream.getVideoTracks()[0] || null;
       manual = false;
     }
     if (vt) {
       try { vt.contentHint = 'detail'; } catch { /* optional */ }
     }
+    return { stream, vt, manual };
+  }
+
+  function ensureStream() {
+    if (mediaStream) return mediaStream;
+    if (!canvas || typeof canvas.captureStream !== 'function') {
+      throw new Error('This browser cannot capture the game canvas for WebRTC streaming.');
+    }
+    const q = currentQuality();
+    let captureTarget = canvas;
+    if (useHdBlit()) {
+      const c = document.createElement('canvas');
+      c.width = q.width;
+      c.height = q.height;
+      const ctx = c.getContext('2d', { alpha: false, desynchronized: true }) || c.getContext('2d');
+      if (ctx && typeof c.captureStream === 'function') {
+        ctx.imageSmoothingEnabled = false;
+        hdCanvas = c;
+        hdCtx = ctx;
+        blitHdFrame(overlayCanvas || canvas);
+        captureTarget = c;
+      }
+    }
+    // Prefer captureStream(0) + synchronous requestFrame() inside hooks.onPresent
+    // so every captured frame aligns 1:1 with WebGL2 present (preserveDrawingBuffer: false).
+    const cap = captureSourceCanvas(captureTarget);
     const audioTrack = attachAudioTrack();
-    if (audioTrack) stream.addTrack(audioTrack);
-    mediaStream = stream;
-    videoTrack = vt;
-    manualFrame = manual;
+    if (audioTrack) cap.stream.addTrack(audioTrack);
+    mediaStream = cap.stream;
+    videoTrack = cap.vt;
+    manualFrame = cap.manual;
     return mediaStream;
   }
 
@@ -701,8 +804,9 @@ export function createCoopHost(opts) {
     stopStreamTracks(old);
   }
 
-  // Swap peers' video sender to stream the live 960x540 Steam-style 4P Lobby canvas
-  // while in the lobby, then swap cleanly back to zero-copy WebGL2 #canvas during gameplay.
+  // Swap peers' video source to stream the live Steam-style 4P Lobby canvas while in
+  // the lobby, then swap cleanly back to gameplay. In HD (1080p/810p) mode both lobby
+  // and gameplay blit integer-nearest into the same HD canvas with zero replaceTrack hitch!
   let overlayTick = 0;
   function setOverlaySource(srcCanvas) {
     if (srcCanvas === overlayCanvas) return;
@@ -710,9 +814,21 @@ export function createCoopHost(opts) {
     overlayStream = null;
     overlayTrack = null;
     overlayManual = false;
-    overlayCanvas = null;
-    forceOverlayFrame = false;
+    overlayCanvas = srcCanvas || null;
+    forceOverlayFrame = !!srcCanvas;
     overlayTick = 0;
+
+    if (hdCanvas && hdCtx) {
+      stopStreamTracks(prevStream);
+      if (srcCanvas) {
+        if (blitHdFrame(srcCanvas) && videoTrack && typeof videoTrack.requestFrame === 'function') {
+          try { videoTrack.requestFrame(); } catch { /* not ready */ }
+        }
+      } else {
+        forceNextPresent = true;
+      }
+      return;
+    }
 
     if (!srcCanvas) {
       const swaps = [];
@@ -778,9 +894,15 @@ export function createCoopHost(opts) {
   }
 
   function notifyOverlayFrame() {
-    if (!overlayTrack || !peers.size) return;
+    if (!overlayCanvas || !peers.size) return;
     forceOverlayFrame = true;
-    if (typeof overlayTrack.requestFrame === 'function') {
+    if (hdCanvas && hdCtx) {
+      if (blitHdFrame(overlayCanvas) && videoTrack && typeof videoTrack.requestFrame === 'function') {
+        try { videoTrack.requestFrame(); } catch { /* ended */ }
+      }
+      return;
+    }
+    if (overlayTrack && typeof overlayTrack.requestFrame === 'function') {
       try { overlayTrack.requestFrame(); } catch { /* ended */ }
     }
   }
@@ -790,7 +912,9 @@ export function createCoopHost(opts) {
     try {
       const info = getPeerState(rec.slot, rec.id);
       if (!info) return;
-      rec.dc.send(encodeStatePacket(info.mode | 0, !!info.slotActive, info.hostCharId | 0));
+      const ul = info.unlockLo !== undefined ? info.unlockLo : 0xffffffff;
+      const uh = info.unlockHi !== undefined ? info.unlockHi : 0xffffffff;
+      rec.dc.send(encodeStatePacket(info.mode | 0, !!info.slotActive, info.hostCharId | 0, ul, uh));
     } catch { /* closing */ }
   }
 
@@ -801,6 +925,28 @@ export function createCoopHost(opts) {
   // Hot-path frame capture invoked synchronously by hooks.onPresent (zero-cost when idle).
   function onPresent() {
     if (!peers.size) return;
+    if (hdCanvas && hdCtx) {
+      if (overlayCanvas) {
+        if (forceOverlayFrame || ((overlayTick++ & 3) === 0)) {
+          forceOverlayFrame = false;
+          if (blitHdFrame(overlayCanvas) && manualFrame && videoTrack) {
+            try { videoTrack.requestFrame(); } catch { /* ended */ }
+          }
+        }
+        return;
+      }
+      if (forceNextPresent) {
+        forceNextPresent = false;
+        presentParity = false;
+      } else if (fps < 60) {
+        presentParity = !presentParity;
+        if (!presentParity) return;
+      }
+      if (blitHdFrame(canvas) && manualFrame && videoTrack) {
+        try { videoTrack.requestFrame(); } catch { /* track ended */ }
+      }
+      return;
+    }
     if (overlayTrack) {
       if (typeof overlayTrack.requestFrame === 'function' && (forceOverlayFrame || (overlayManual && ((overlayTick++ & 3) === 0)))) {
         forceOverlayFrame = false;
@@ -822,16 +968,99 @@ export function createCoopHost(opts) {
   function retuneAllPeers() {
     const count = Math.max(1, peers.size);
     for (const rec of peers.values()) {
-      if (rec.videoSender) applyVideoSenderParams(rec.videoSender, count, fps);
+      if (rec.videoSender) applyVideoSenderParams(rec.videoSender, count, qualityId);
     }
   }
 
-  function setFps(targetFps) {
-    const next = targetFps === 30 ? 30 : 60;
-    if (fps === next) return;
-    fps = next;
+  function rebuildVideoPipeline() {
+    if (!mediaStream) return;
+    const q = currentQuality();
+    const prevHd = !!hdCanvas;
+    const wantHd = useHdBlit();
+    if (prevHd && wantHd && hdCanvas) {
+      if (hdCanvas.width !== q.width || hdCanvas.height !== q.height) {
+        hdCanvas.width = q.width;
+        hdCanvas.height = q.height;
+        if (hdCtx) hdCtx.imageSmoothingEnabled = false;
+      }
+      blitHdFrame(overlayCanvas || canvas);
+      forceNextPresent = true;
+      forceOverlayFrame = true;
+      return;
+    }
+    const oldVideoTrack = videoTrack;
+    const oldOverlayStream = overlayStream;
+    overlayStream = null;
+    overlayTrack = null;
+    overlayManual = false;
+    let captureTarget = canvas;
+    if (wantHd) {
+      const c = document.createElement('canvas');
+      c.width = q.width;
+      c.height = q.height;
+      const ctx = c.getContext('2d', { alpha: false, desynchronized: true }) || c.getContext('2d');
+      if (ctx && typeof c.captureStream === 'function') {
+        ctx.imageSmoothingEnabled = false;
+        hdCanvas = c;
+        hdCtx = ctx;
+        blitHdFrame(overlayCanvas || canvas);
+        captureTarget = c;
+      }
+    } else {
+      hdCanvas = null;
+      hdCtx = null;
+    }
+    const cap = captureSourceCanvas(captureTarget);
+    const nextBaseTrack = cap.vt;
+    if (!nextBaseTrack) return;
+    for (const t of mediaStream.getVideoTracks()) { try { mediaStream.removeTrack(t); } catch { /* gone */ } }
+    mediaStream.addTrack(nextBaseTrack);
+    videoTrack = nextBaseTrack;
+    manualFrame = cap.manual;
+    let activeTrack = nextBaseTrack;
+    if (!wantHd && overlayCanvas && typeof overlayCanvas.captureStream === 'function') {
+      try {
+        const s = overlayCanvas.captureStream(15);
+        const t = s.getVideoTracks()[0] || null;
+        if (t) {
+          try { t.contentHint = 'detail'; } catch { /* optional */ }
+          overlayStream = s;
+          overlayTrack = t;
+          overlayManual = false;
+          activeTrack = t;
+        }
+      } catch { /* fallback to base */ }
+    }
+    const swaps = [];
+    for (const rec of peers.values()) {
+      if (rec.videoSender && typeof rec.videoSender.replaceTrack === 'function') {
+        swaps.push(rec.videoSender.replaceTrack(activeTrack).catch(() => {}));
+      }
+    }
+    forceNextPresent = true;
+    forceOverlayFrame = true;
+    Promise.all(swaps).finally(() => {
+      if (oldVideoTrack && oldVideoTrack !== nextBaseTrack) { try { oldVideoTrack.stop(); } catch { /* gone */ } }
+      stopStreamTracks(oldOverlayStream);
+      forceNextPresent = true;
+      forceOverlayFrame = true;
+    });
+  }
+
+  function setQuality(nextId) {
+    const q = findCoopQuality(nextId);
+    if (qualityId === q.id && fps === q.fps) return q;
+    qualityId = q.id;
+    fps = q.fps;
+    rebuildVideoPipeline();
     retuneAllPeers();
     notify();
+    return q;
+  }
+
+  function setFps(targetFps) {
+    const next = targetFps === 30 ? '540p30' : '540p60';
+    return setQuality(next);
   }
 
   async function sendOffer(rec, { iceRestart = false } = {}) {
@@ -840,13 +1069,14 @@ export function createCoopHost(opts) {
     try {
       preferCrispVideoCodecs(rec.pc);
       const offer = await rec.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-      const maxK = Math.round(adaptiveVideoBitrate(Math.max(1, peers.size), fps) / 1000);
+      const q = currentQuality();
+      const maxK = Math.round(adaptiveVideoBitrate(Math.max(1, peers.size), qualityId) / 1000);
       const munged = {
         type: offer.type,
         sdp: mungeSdp(offer.sdp, {
           maxBitrateKbps: maxK,
-          startBitrateKbps: Math.min(maxK, 3500),
-          minBitrateKbps: Math.min(maxK, 1500),
+          startBitrateKbps: Math.min(maxK, q.startKbps),
+          minBitrateKbps: Math.min(maxK, q.minKbps),
         }),
       };
       await rec.pc.setLocalDescription(munged);
@@ -937,7 +1167,7 @@ export function createCoopHost(opts) {
       // audio ontrack event never replaces the video MediaStream with an audio-only one.
       const sender = pc.addTrack(activeVideo, stream);
       rec.videoSender = sender;
-      applyVideoSenderParams(sender, peers.size, fps);
+      applyVideoSenderParams(sender, peers.size, qualityId);
     }
     for (const track of stream.getAudioTracks()) {
       pc.addTrack(track, stream);
@@ -1045,8 +1275,15 @@ export function createCoopHost(opts) {
     }
   }
 
-  function start(targetFps) {
-    if (targetFps === 30 || targetFps === 60) fps = targetFps;
+  function start(targetQualityOrFps) {
+    if (typeof targetQualityOrFps === 'string') {
+      const q = findCoopQuality(targetQualityOrFps);
+      qualityId = q.id;
+      fps = q.fps;
+    } else if (targetQualityOrFps === 30) {
+      qualityId = '540p30';
+      fps = 30;
+    }
     if (ws) stop();
     errorText = '';
     statusText = 'Connecting to co-op lobby...';
@@ -1152,6 +1389,8 @@ export function createCoopHost(opts) {
     for (const id of [...peers.keys()]) dropPeer(id);
     if (virtualPads) virtualPads.clear();
     stopOverlayStream();
+    hdCanvas = null;
+    hdCtx = null;
     if (mediaStream) {
       for (const t of mediaStream.getTracks()) { try { t.stop(); } catch { /* gone */ } }
       mediaStream = null;
@@ -1185,6 +1424,7 @@ export function createCoopHost(opts) {
     stop,
     kick,
     setFps,
+    setQuality,
     syncAudio,
     onPresent,
     setOverlaySource,
@@ -1319,9 +1559,16 @@ export function startCoopGuest(opts) {
   let ws = null, pc = null, dc = null;
   let peerId = null, slot = 1, rttMs = null, lastRumble = null, connected = false, destroyed = false;
   let hostMode = 0, slotActive = false, pickerOpen = false, pickIdx = 0, pickTainted = false, pickSubmitted = false;
+  let unlockMask = { lo: 0xffffffff, hi: 0xffffffff };
+  let audioBlocked = false;
   let appliedPlayoutDelay = null;
   let seq = 0, lastSentKey = '', lastSentAt = 0;
   let rafId = 0, pingTimer = 0, iceTimer = 0, hudFadeTimer = 0;
+
+  function syncSoundBanner() {
+    // Never overlap the Steam-style 4P lobby canvas footer with an HTML sound banner!
+    banner.hidden = !(audioBlocked && hostMode !== 1);
+  }
 
   function peekHud(ms = 3000) {
     hud.classList.remove('is-idle');
@@ -1341,10 +1588,15 @@ export function startCoopGuest(opts) {
     const list = pickerList();
     if (pickIdx < 0 || pickIdx >= list.length) pickIdx = 0;
     const ch = list[pickIdx] || COOP_CHARACTERS[0];
+    const unlocked = isCharUnlocked(unlockMask, ch.id);
     pickNameEl.textContent = ch.name;
-    pickKindEl.textContent = pickTainted ? 'TAINTED' : 'NORMAL';
+    pickKindEl.textContent = unlocked
+      ? (pickTainted ? 'TAINTED' : 'NORMAL')
+      : `${pickTainted ? 'TAINTED' : 'NORMAL'} · LOCKED`;
+    pickKindEl.classList.toggle('is-locked', !unlocked);
     pickTaintedBtn.textContent = pickTainted ? 'Normal (E)' : 'Tainted (E)';
-    pickGoBtn.textContent = `Join as ${ch.name}`;
+    pickGoBtn.disabled = !unlocked;
+    pickGoBtn.textContent = unlocked ? `Join as ${ch.name}` : 'Locked on Host Save';
   }
 
   function stepPicker(delta) {
@@ -1356,6 +1608,7 @@ export function startCoopGuest(opts) {
   function submitMidRunPick() {
     const list = pickerList();
     const ch = list[pickIdx] || COOP_CHARACTERS[0];
+    if (!isCharUnlocked(unlockMask, ch.id)) return;
     if (!dc || dc.readyState !== 'open') return;
     pickSubmitted = true;
     pickerOpen = false;
@@ -1368,7 +1621,12 @@ export function startCoopGuest(opts) {
   function applyHostState(st) {
     hostMode = st.mode;
     slotActive = st.slotActive;
-    lobbyHint.hidden = !(connected && hostMode === 1 && statusCard.hidden);
+    if (typeof st.unlockLo === 'number' && typeof st.unlockHi === 'number') {
+      unlockMask = { lo: st.unlockLo >>> 0, hi: st.unlockHi >>> 0 };
+    }
+    // Streamed lobby canvas renders its own native Isaac footer; never overlap it with HTML bars!
+    lobbyHint.hidden = true;
+    syncSoundBanner();
     if (connected && hostMode === 2 && !slotActive && !pickSubmitted && statusCard.hidden) {
       pickerOpen = true;
       renderPicker();
@@ -1416,9 +1674,10 @@ export function startCoopGuest(opts) {
   }
 
   function unlockMedia() {
+    audioBlocked = false;
     banner.hidden = true;
     video.muted = false;
-    video.play().catch(() => { video.muted = true; video.play().catch(() => {}); });
+    video.play().catch(() => { video.muted = true; audioBlocked = true; video.play().catch(() => {}); syncSoundBanner(); });
   }
 
   banner.addEventListener('click', unlockMedia);
@@ -1554,7 +1813,12 @@ export function startCoopGuest(opts) {
     if (pickerOpen) {
       if (ev.code === 'ArrowLeft' || ev.code === 'KeyA') { ev.preventDefault(); stepPicker(-1); return; }
       if (ev.code === 'ArrowRight' || ev.code === 'KeyD') { ev.preventDefault(); stepPicker(1); return; }
-      if (ev.code === 'KeyE' || ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') { ev.preventDefault(); pickTainted = !pickTainted; renderPicker(); return; }
+      if (ev.code === 'ArrowUp' || ev.code === 'ArrowDown' || ev.code === 'KeyW' || ev.code === 'KeyS' || ev.code === 'KeyE' || ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') {
+        ev.preventDefault();
+        pickTainted = !pickTainted;
+        renderPicker();
+        return;
+      }
       if (ev.code === 'Enter' || ev.code === 'Space' || ev.code === 'KeyZ' || ev.code === 'KeyJ') { ev.preventDefault(); submitMidRunPick(); return; }
       return;
     }
@@ -1699,12 +1963,15 @@ export function startCoopGuest(opts) {
       updatePill();
       emitState();
       video.muted = false;
+      audioBlocked = false;
+      syncSoundBanner();
       video.play().catch(() => {
         video.muted = true;
+        audioBlocked = true;
         video.play().catch(() => {});
-        banner.hidden = false;
+        syncSoundBanner();
       });
-      lobbyHint.hidden = !(hostMode === 1);
+      lobbyHint.hidden = true;
       peekHud(3000);
     };
     pc.ondatachannel = (ev) => {
@@ -1812,8 +2079,10 @@ export function startCoopGuest(opts) {
       hostMode,
       slotActive,
       pickerOpen,
+      unlockMask: { ...unlockMask },
     }),
     pickCharacter(charId) {
+      if (!isCharUnlocked(unlockMask, charId)) return false;
       if (!dc || dc.readyState !== 'open') return false;
       pickSubmitted = true;
       pickerOpen = false;

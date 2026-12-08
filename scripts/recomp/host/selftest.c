@@ -251,6 +251,9 @@ static uint32_t g_coop_mock_log[8];
 static unsigned g_coop_mock_n;
 static int32_t  g_coop_mock_spawn_type = -1;
 static int32_t  g_coop_mock_set_slot = -1;
+static int32_t  g_coop_mock_start_ptype = -1;
+static int32_t  g_coop_mock_start_diff = -1;
+static uint32_t g_coop_mock_start_chal = 0xFFFFFFFFu;
 void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
     ++g_vcalls;
     if (!cpu) return;
@@ -263,7 +266,7 @@ void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
         return;
     }
 #endif
-    if (g_coop_mock_ep && (va == 0x009b9cd0u || va == 0x007a6450u || va == 0x009a8620u || va == 0x007bc740u)) {
+    if (g_coop_mock_ep && (va == 0x009b9cd0u || va == 0x007a6450u || va == 0x009a8620u || va == 0x007bc740u || va == 0x009e9320u || va == 0x00958aa0u)) {
         if (g_coop_mock_n < 8u) g_coop_mock_log[g_coop_mock_n++] = va;
         if (va == 0x009b9cd0u) {
             g_coop_mock_spawn_type = (int32_t)isaac_r32(cpu->ESP + 4u);
@@ -276,6 +279,13 @@ void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
         if (va == 0x007a6450u) {
             g_coop_mock_set_slot = (int32_t)isaac_r32(cpu->ESP + 4u);
             isaac_w32(cpu->ECX + 0x1618u, (uint32_t)g_coop_mock_set_slot);
+            cpu->EAX = 0u;
+            return;
+        }
+        if (va == 0x00958aa0u) {
+            g_coop_mock_start_ptype = (int32_t)isaac_r32(cpu->ESP + 4u);
+            g_coop_mock_start_chal  = isaac_r32(cpu->ESP + 8u);
+            g_coop_mock_start_diff  = (int32_t)isaac_r32(cpu->ESP + 0x68u);
             cpu->EAX = 0u;
             return;
         }
@@ -8294,14 +8304,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Release 37 (#28): native real-EntityPlayer co-op auto-spawn queue & drain. */
+    /* Release 37/38 (#28): native real-EntityPlayer co-op auto-spawn, save unlocks, & direct StartNewGame. */
     {
         extern int isaac_coop_in_run(void);
         extern int isaac_coop_slot_active(int slot);
+        extern int isaac_coop_char_unlocked(int player_type);
         extern int isaac_coop_queue_spawn(int player_type, int controller_slot);
+        extern int isaac_coop_start_run(int p1_player_type, int difficulty);
         extern void isaac_coop_drain_spawns(CpuState *restrict cpu);
 
         uint32_t saved_game = isaac_r32(0x00c71678u);
+        uint32_t saved_mgr  = isaac_r32(0x00c7169cu);
+        uint32_t saved_mmgr = isaac_r32(0x00c72a20u);
         uint32_t saved_imb  = isaac_r32(0x00c57b18u + 8u);
         uint32_t saved_ime  = isaac_r32(0x00c57b18u + 0xcu);
         isaac_w32(0x00c71678u, 0u);
@@ -8309,10 +8323,10 @@ int main(int argc, char **argv) {
         isaac_w32(0x00c57b18u + 0xcu, 0u);
         check(!isaac_coop_in_run() && !isaac_coop_slot_active(0) && !isaac_coop_slot_active(1),
               "r37 coop spawn: reports not-in-run when Game* is null");
-        check(!isaac_coop_queue_spawn(7, 0) && !isaac_coop_queue_spawn(7, 4)
-              && !isaac_coop_queue_spawn(-1, 1) && isaac_coop_queue_spawn(7, 1),
-              "r37 coop spawn: validates slot (1..3) and playerType (0..255)");
 
+        uint32_t fake_mgr  = isaac_guest_alloc(0x2a800u);
+        uint32_t fake_mmgr = isaac_guest_alloc(0x400u);
+        uint32_t fake_pcfg = isaac_guest_alloc(10u * 0x148u);
         uint32_t fake_game = isaac_guest_alloc(0x26600u);
         uint32_t fake_vec  = isaac_guest_alloc(32u);
         uint32_t fake_p0   = isaac_guest_alloc(0x1800u);
@@ -8320,7 +8334,60 @@ int main(int argc, char **argv) {
         uint32_t fake_im   = isaac_guest_alloc(32u);
         uint32_t fake_pad  = isaac_guest_alloc(0x400u);
         uint32_t fake_name = isaac_guest_alloc(32u);
-        if (fake_game && fake_vec && fake_p0 && fake_p1 && fake_im && fake_pad && fake_name) {
+        if (fake_mgr && fake_mmgr && fake_pcfg && fake_game && fake_vec && fake_p0 && fake_p1 && fake_im && fake_pad && fake_name) {
+            memset(isaac_g(fake_mgr), 0, 0x2a800u);
+            memset(isaac_g(fake_mmgr), 0, 0x400u);
+            memset(isaac_g(fake_pcfg), 0, 10u * 0x148u);
+            for (uint32_t pt = 0; pt < 10u; ++pt) {
+                uint32_t at = fake_pcfg + pt * 0x148u;
+                isaac_w32(at, pt);
+                int32_t ach = (pt == 0u) ? -1 : (pt == 2u ? 2 : (pt == 7u ? 79 : -2));
+                isaac_w32(at + 0xe8u, (uint32_t)ach);
+            }
+            isaac_w32(fake_mgr + 0x2a678u, fake_pcfg);
+            isaac_w32(fake_mgr + 0x2a67cu, fake_pcfg + 10u * 0x148u);
+            isaac_w32(0x00c7169cu, fake_mgr);
+            isaac_w32(0x00c72a20u, fake_mmgr);
+
+            /* Fresh save: Isaac unlocked, Cain(2) & Azazel(7) locked, spawn refused for locked chars. */
+            check(isaac_coop_char_unlocked(0) == 1
+                  && isaac_coop_char_unlocked(2) == 0
+                  && isaac_coop_char_unlocked(7) == 0
+                  && isaac_coop_char_unlocked(3) == 0
+                  && !isaac_coop_queue_spawn(7, 1)
+                  && !isaac_coop_queue_spawn(7, 0)
+                  && !isaac_coop_queue_spawn(7, 4)
+                  && !isaac_coop_queue_spawn(-1, 1),
+                  "r38 coop unlocks: fresh save locks Cain/Azazel and refuses locked spawn");
+
+            /* Unlock Cain (ach 2) & Azazel (ach 79) in PersistentGameData (+0x4c). */
+            *(uint8_t *)isaac_g(fake_mgr + 0x4cu + 2u) = 1u;
+            *(uint8_t *)isaac_g(fake_mgr + 0x4cu + 79u) = 1u;
+            check(isaac_coop_char_unlocked(2) == 1 && isaac_coop_char_unlocked(7) == 1
+                  && isaac_coop_queue_spawn(7, 1) == 1,
+                  "r38 coop unlocks: unlocking achievements in PGD enables Cain/Azazel and allows spawn");
+
+            /* Direct lobby New Run launch (ONLINE_SCREEN 19 -> Manager::StartNewGame). */
+            isaac_w32(fake_mmgr + 0x40u, 19u);
+            g_coop_mock_game = fake_game;
+            g_coop_mock_ep = fake_p1;
+            g_coop_mock_n = 0u;
+            g_coop_mock_start_ptype = -1;
+            g_coop_mock_start_diff = -1;
+            g_coop_mock_start_chal = 0xFFFFFFFFu;
+            check(isaac_coop_start_run(2, 1) == 1, "r38 coop start_run: queues direct New Run launch");
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x2000u;
+            isaac_coop_drain_spawns(&cpu);
+            check(g_coop_mock_n == 2u
+                  && g_coop_mock_log[0] == 0x009e9320u
+                  && g_coop_mock_log[1] == 0x00958aa0u
+                  && g_coop_mock_start_ptype == 2
+                  && g_coop_mock_start_chal == 0u
+                  && g_coop_mock_start_diff == 1
+                  && isaac_r32(fake_mmgr + 0x40u) == 3u,
+                  "r38 coop start_run: clears ONLINE_SCREEN and invokes Seeds::copy->Manager::StartNewGame(2, 0, Seeds, 1)");
+
             memset(isaac_g(fake_game), 0, 0x26600u);
             memset(isaac_g(fake_p0), 0, 0x1800u);
             memset(isaac_g(fake_p1), 0, 0x1800u);
@@ -8337,21 +8404,15 @@ int main(int argc, char **argv) {
             check(isaac_coop_in_run() && isaac_coop_slot_active(0) && !isaac_coop_slot_active(1),
                   "r37 coop spawn: detects live run and P0 active / P1 inactive");
 
-            /* Before InputManager registers "XInput Controller 2", drain must defer
-             * (never trigger Repentance's "Controller Disconnected!" modal). */
-            g_coop_mock_game = fake_game;
-            g_coop_mock_ep = fake_p1;
+            /* Before InputManager registers "XInput Controller 2", drain must defer. */
             g_coop_mock_n = 0u;
             g_coop_mock_spawn_type = -1;
             g_coop_mock_set_slot = -1;
-            memset(&cpu, 0, sizeof cpu);
-            cpu.ESP = ISAAC_STACK_TOP_VA - 0x2000u;
             isaac_coop_drain_spawns(&cpu);
             check(g_coop_mock_n == 0u,
                   "r37 coop spawn: defers spawn until InputManager hot-plugs matching XInput controller");
 
-            /* Now register "XInput Controller 2" with InputDevice::controllerIndex = 2
-             * (simulating Host using a local gamepad on slot 0). */
+            /* Register "XInput Controller 2" with InputDevice::controllerIndex = 2. */
             memcpy(isaac_g(fake_name), "XInput Controller 2", 20u);
             isaac_w32(fake_pad + 0x000u, 0x00b82c80u); /* InputDeviceGamepad vtable */
             isaac_w32(fake_pad + 0x00cu, 2u);          /* InputDevice::controllerIndex */
@@ -8385,6 +8446,8 @@ int main(int argc, char **argv) {
         }
         isaac_w32(0x00c57b18u + 8u, saved_imb);
         isaac_w32(0x00c57b18u + 0xcu, saved_ime);
+        isaac_w32(0x00c72a20u, saved_mmgr);
+        isaac_w32(0x00c7169cu, saved_mgr);
         isaac_w32(0x00c71678u, saved_game);
         if (fake_name) isaac_guest_free(fake_name);
         if (fake_pad) isaac_guest_free(fake_pad);
@@ -8393,6 +8456,9 @@ int main(int argc, char **argv) {
         if (fake_p0) isaac_guest_free(fake_p0);
         if (fake_vec) isaac_guest_free(fake_vec);
         if (fake_game) isaac_guest_free(fake_game);
+        if (fake_pcfg) isaac_guest_free(fake_pcfg);
+        if (fake_mmgr) isaac_guest_free(fake_mmgr);
+        if (fake_mgr) isaac_guest_free(fake_mgr);
     }
 
     isaac_module_report();

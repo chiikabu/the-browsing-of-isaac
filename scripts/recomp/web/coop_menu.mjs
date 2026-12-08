@@ -1,4 +1,4 @@
-// coop_menu.mjs -- Steam-style 4-Player Character-Select Lobby & Multiplayer UI (R37 #28).
+// coop_menu.mjs -- Steam-style 4-Player Character-Select Lobby & Multiplayer UI (R38 #28).
 //
 // Drawn exclusively over the game's own ONLINE / Multiplayer tab (ONLINE_SCREEN = 19)
 // using Repentance+'s native online_lobby.png cards, OnlineLobbyCharacters.png portraits,
@@ -6,7 +6,10 @@
 // Covers the entire 960x540 stage with an opaque cellar backdrop so the dead Steam/EOS
 // "FAILED TO CONNECT TO STEAM" screen never flashes for even a single frame.
 import { acquireMenuAssets } from './menu_overlay.mjs';
-import { COOP_CHARACTERS, findCoopCharacter, normalizeCoopCode } from './coop.mjs';
+import {
+  COOP_CHARACTERS, COOP_QUALITIES, ALL_UNLOCKED_MASK,
+  findCoopCharacter, findCoopQuality, isCharUnlocked, normalizeCoopCode,
+} from './coop.mjs';
 
 const GAME_W = 480, GAME_H = 270, SCALE = 2;
 const IDLE_W = 356, IDLE_H = 204;
@@ -19,8 +22,15 @@ const NORMAL_CHARS = COOP_CHARACTERS.filter((c) => !c.tainted);
 const TAINTED_CHARS = COOP_CHARACTERS.filter((c) => c.tainted);
 
 // XInput bitmask constants (matching coop.mjs)
-const PAD_LEFT = 0x0004, PAD_RIGHT = 0x0008, PAD_START = 0x0010;
+const PAD_UP = 0x0001, PAD_DOWN = 0x0002, PAD_LEFT = 0x0004, PAD_RIGHT = 0x0008, PAD_START = 0x0010;
 const PAD_LB = 0x0100, PAD_RB = 0x0200, PAD_A = 0x1000, PAD_B = 0x2000, PAD_Y = 0x8000;
+
+// 2D keyboard navigation grid in the Steam-style 4P Lobby (Rows 0, 1, 2)
+const LOBBY_NAV = [
+  ['copy-link', 'difficulty', 'quality', 'stop'],
+  ['p1-card'],
+  ['swap-tainted', 'play-now', 'p1-ready'],
+];
 
 // Accept either a raw 6-character party code ("ab3k9p", "AB3-K9P") or a full
 // invite URL ("https://tboi.online/?coop=AB3K9P") and return the normalized code.
@@ -52,11 +62,32 @@ function charForSlotState(slotState) {
   return pool[(idx + pool.length) % pool.length];
 }
 
+// Pure predicate: 5-second auto-start countdown runs iff >= 1 guest is connected AND
+// P1 + every occupied guest are connected, unlocked, and READY.
+export function shouldAutoStartLobby(cards) {
+  if (!Array.isArray(cards) || cards.length < 4) return false;
+  const p1 = cards[0];
+  if (!p1 || !p1.ready || p1.unlocked === false) return false;
+  const guests = cards.slice(1).filter((c) => c && c.occupied);
+  if (!guests.length) return false;
+  return guests.every((c) => c.state === 'connected' && c.ready && c.unlocked !== false);
+}
+
 // Pure view-model builder for unit testing and deterministic canvas layout.
-export function buildCoopMenuModel({ snap, joinCode = '', feedback = '', touch = false, slots = null }) {
-  const s = snap || { hosting: false, connecting: false, code: null, inviteUrl: '', status: '', error: '', fps: 60, peers: [] };
+export function buildCoopMenuModel({
+  snap,
+  joinCode = '',
+  feedback = '',
+  touch = false,
+  slots = null,
+  unlockMask = ALL_UNLOCKED_MASK,
+  difficulty = 0,
+  countdownSec = 0,
+}) {
+  const s = snap || { hosting: false, connecting: false, code: null, inviteUrl: '', status: '', error: '', fps: 60, quality: '1080p60', peers: [] };
   const peers = Array.isArray(s.peers) ? s.peers : [];
-  const fps = s.fps === 30 ? 30 : 60;
+  const q = findCoopQuality(s.quality || s.fps || 60);
+  const fps = q.fps;
   const draft = sanitizeJoinDraft(joinCode);
   const readyCode = draft.length === 6 ? draft : null;
 
@@ -66,6 +97,7 @@ export function buildCoopMenuModel({ snap, joinCode = '', feedback = '', touch =
     for (let i = 0; i < 4; i++) {
       const slotSt = (Array.isArray(slots) && slots[i]) || { idx: 0, tainted: false, ready: false };
       const ch = charForSlotState(slotSt);
+      const unlocked = isCharUnlocked(unlockMask, ch.id);
       if (i === 0) {
         cards.push({
           slot: 0,
@@ -75,7 +107,8 @@ export function buildCoopMenuModel({ snap, joinCode = '', feedback = '', touch =
           state: 'connected',
           rttMs: null,
           character: ch,
-          ready: !!slotSt.ready,
+          unlocked,
+          ready: unlocked && !!slotSt.ready,
           label: 'HOST',
         });
       } else {
@@ -88,24 +121,31 @@ export function buildCoopMenuModel({ snap, joinCode = '', feedback = '', touch =
           state: peer ? (peer.state || 'joining') : 'open',
           rttMs: peer && Number.isFinite(peer.rttMs) ? Math.round(peer.rttMs) : null,
           character: ch,
-          ready: !!(peer && slotSt.ready),
+          unlocked,
+          ready: !!(peer && unlocked && slotSt.ready),
           label: peer ? (peer.state === 'connected' && Number.isFinite(peer.rttMs) ? `${Math.round(peer.rttMs)}MS` : String(peer.state || 'JOINING').toUpperCase()) : 'OPEN',
         });
       }
     }
+    const cd = Math.max(0, countdownSec | 0);
     return {
       mode: 'lobby',
       title: 'ONLINE LOBBY',
       code: s.code,
       codeBanner: `PARTY  ${spaced}`,
       fps,
+      quality: q.id,
+      qualityLabel: q.label,
+      difficulty: difficulty ? 1 : 0,
+      countdownSec: cd,
+      allReady: shouldAutoStartLobby(cards),
       cards,
       rows: [],
-      message: s.error || feedback || '',
+      message: s.error || feedback || (cd > 0 ? `ALL READY! STARTING IN ${cd}...` : ''),
       error: !!s.error,
       footer: touch
         ? 'TAP ARROWS TO PICK CHARACTER  -  TAP PLAY NOW TO START'
-        : 'LEFT/RIGHT PICK  -  E TAINTED  -  ENTER READY  -  PLAY NOW TO START',
+        : 'ARROWS NAVIGATE / PICK  -  E TAINTED  -  ENTER SELECT / READY',
     };
   }
 
@@ -140,6 +180,11 @@ export function buildCoopMenuModel({ snap, joinCode = '', feedback = '', touch =
     code: null,
     codeBanner: '',
     fps,
+    quality: q.id,
+    qualityLabel: q.label,
+    difficulty: difficulty ? 1 : 0,
+    countdownSec: 0,
+    allReady: false,
     cards: null,
     rows,
     message: s.error || feedback || (s.connecting ? 'CONNECTING TO MULTIPLAYER LOBBY...' : ''),
@@ -172,6 +217,7 @@ export function createCoopMenu(opts) {
     onJoinCode,
     onExitScreen,
     onPlayNow,
+    getUnlockMask = () => ALL_UNLOCKED_MASK,
     touch = () => false,
     log = () => {},
   } = opts;
@@ -184,11 +230,13 @@ export function createCoopMenu(opts) {
   let atlasCream = null;
   let atlasMuted = null;
   let atlasCrimson = null;
+  let atlasGold = null;
   function ensureTints() {
     if (!A.atlas) return;
     if (!atlasCream) atlasCream = tintCanvas(A.atlas, '#eee3cc');
     if (!atlasMuted) atlasMuted = tintCanvas(A.atlas, '#9f907c');
     if (!atlasCrimson) atlasCrimson = tintCanvas(A.atlas, '#d95443');
+    if (!atlasGold) atlasGold = tintCanvas(A.atlas, '#f0be5b');
   }
 
   function measureScaled(text, zoom = 1) { return measure(text) * zoom; }
@@ -239,6 +287,7 @@ export function createCoopMenu(opts) {
     peerId: null,
     flashDir: 0,
     flashUntil: 0,
+    lockFlashUntil: 0,
   }));
   const prevPadEdge = [0, 1, 2, 3].map(() => ({ left: false, right: false, swap: false, ready: false, unready: false }));
 
@@ -247,6 +296,12 @@ export function createCoopMenu(opts) {
     exiting: false,
     exitTimer: 0,
     cursor: 0,
+    focusRow: 1, // 0 = top bar, 1 = P1 card, 2 = bottom bar
+    focusCol: 0,
+    difficulty: 0, // 0 = Normal, 1 = Hard
+    countdownEndsAt: 0,
+    countdownSec: 0,
+    countdownTimer: 0,
     joinCode: '',
     feedback: '',
     feedbackTimer: 0,
@@ -258,6 +313,20 @@ export function createCoopMenu(opts) {
     hitZones: [],
     hoverId: '',
   };
+
+  function currentFocusId() {
+    const row = LOBBY_NAV[st.focusRow] || LOBBY_NAV[1];
+    return row[Math.max(0, Math.min(row.length - 1, st.focusCol))] || 'p1-card';
+  }
+
+  function currentUnlockMask() {
+    try { return (typeof getUnlockMask === 'function' && getUnlockMask()) || ALL_UNLOCKED_MASK; } catch { return ALL_UNLOCKED_MASK; }
+  }
+
+  function isSlotCharUnlocked(slot) {
+    const ch = charForSlotState(slots[slot]);
+    return isCharUnlocked(currentUnlockMask(), ch.id);
+  }
 
   function setFeedback(text, ms = 2400) {
     st.feedback = String(text || '').toUpperCase();
@@ -286,8 +355,51 @@ export function createCoopMenu(opts) {
     }
   }
 
+  function cancelCountdown() {
+    if (st.countdownTimer) { clearInterval(st.countdownTimer); st.countdownTimer = 0; }
+    const had = st.countdownEndsAt > 0 || st.countdownSec > 0;
+    st.countdownEndsAt = 0;
+    st.countdownSec = 0;
+    return had;
+  }
+
+  function syncCountdown() {
+    if (!st.open || !st.model || st.model.mode !== 'lobby') {
+      cancelCountdown();
+      return;
+    }
+    const readyAll = shouldAutoStartLobby(st.model.cards);
+    if (!readyAll) {
+      if (cancelCountdown()) st.model.countdownSec = 0;
+      return;
+    }
+    if (st.countdownEndsAt > 0) return;
+    st.countdownEndsAt = Date.now() + 5000;
+    st.countdownSec = 5;
+    st.model.countdownSec = 5;
+    if (st.countdownTimer) clearInterval(st.countdownTimer);
+    st.countdownTimer = setInterval(() => {
+      if (!st.open || !st.countdownEndsAt) { cancelCountdown(); return; }
+      const remMs = st.countdownEndsAt - Date.now();
+      if (remMs <= 0) {
+        cancelCountdown();
+        triggerPlayNow();
+        return;
+      }
+      const nextSec = Math.max(1, Math.ceil(remMs / 1000));
+      if (nextSec !== st.countdownSec) {
+        st.countdownSec = nextSec;
+        play('move');
+        redraw();
+      }
+    }, 100);
+  }
+
   function syncPeersToSlots(snap) {
     const peers = (snap && Array.isArray(snap.peers)) ? snap.peers : [];
+    const mask = currentUnlockMask();
+    // Ensure locked characters can never stay ready (e.g. after switching save slots)
+    if (slots[0].ready && !isCharUnlocked(mask, charForSlotState(slots[0]).id)) slots[0].ready = false;
     for (let i = 1; i < 4; i++) {
       const peer = peers.find((p) => (p.slot | 0) === i) || null;
       if (!peer) {
@@ -299,12 +411,17 @@ export function createCoopMenu(opts) {
           slots[i].hasPicked = false;
           prevPadEdge[i] = { left: false, right: false, swap: false, ready: false, unready: false };
         }
-      } else if (slots[i].peerId !== peer.id) {
-        slots[i].peerId = peer.id;
-        slots[i].idx = 0;
-        slots[i].tainted = false;
-        slots[i].ready = false;
-        slots[i].hasPicked = false;
+      } else {
+        if (slots[i].peerId !== peer.id) {
+          slots[i].peerId = peer.id;
+          slots[i].idx = 0;
+          slots[i].tainted = false;
+          slots[i].ready = false;
+          slots[i].hasPicked = false;
+        }
+        if (slots[i].ready && !isCharUnlocked(mask, charForSlotState(slots[i]).id)) {
+          slots[i].ready = false;
+        }
       }
     }
   }
@@ -318,8 +435,17 @@ export function createCoopMenu(opts) {
       feedback: st.feedback,
       touch: !!touch(),
       slots,
+      unlockMask: currentUnlockMask(),
+      difficulty: st.difficulty,
+      countdownSec: st.countdownSec,
     });
-    if (st.model.mode === 'idle') {
+    syncCountdown();
+    if (st.model.mode === 'lobby') {
+      st.model.countdownSec = st.countdownSec;
+      if (st.countdownSec > 0 && !st.model.error && !st.feedback) {
+        st.model.message = `ALL READY! STARTING IN ${st.countdownSec}...`;
+      }
+    } else {
       const n = st.model.rows.length;
       if (st.cursor >= n) st.cursor = Math.max(0, n - 1);
       if (st.cursor < 0) st.cursor = 0;
@@ -347,21 +473,54 @@ export function createCoopMenu(opts) {
     return true;
   }
 
-  function drawCharacterPortrait(charEntry, cx, cy, maxH = 54) {
+  // Hand-drawn pixel-crisp Isaac padlock icon centered at (cx, cy) in game pixels
+  function drawPadlock(cx, cy) {
+    const x = Math.round(cx - 8);
+    const y = Math.round(cy - 9);
+    g.save();
+    // Shackle arch (dark outline + bone highlight)
+    g.strokeStyle = '#e9dec8';
+    g.lineWidth = 4 * SCALE;
+    g.beginPath();
+    g.arc(cx * SCALE, (y + 6) * SCALE, 5 * SCALE, Math.PI, 0, false);
+    g.stroke();
+    g.strokeStyle = '#2b2421';
+    g.lineWidth = 2.2 * SCALE;
+    g.beginPath();
+    g.arc(cx * SCALE, (y + 6) * SCALE, 5 * SCALE, Math.PI, 0, false);
+    g.stroke();
+    // Padlock body
+    g.fillStyle = '#e9dec8';
+    g.fillRect((x - 1) * SCALE, (y + 6) * SCALE, 18 * SCALE, 13 * SCALE);
+    g.fillStyle = '#2b2421';
+    g.fillRect(x * SCALE, (y + 7) * SCALE, 16 * SCALE, 11 * SCALE);
+    // Keyhole
+    g.fillStyle = '#e9dec8';
+    g.fillRect((cx - 1.5) * SCALE, (y + 9.5) * SCALE, 3 * SCALE, 3 * SCALE);
+    g.fillRect((cx - 1) * SCALE, (y + 12) * SCALE, 2 * SCALE, 3.5 * SCALE);
+    g.restore();
+  }
+
+  function drawCharacterPortrait(charEntry, cx, cy, maxH = 54, unlocked = true) {
     const sheet = A.onlineChars;
     const frames = A.menu && A.menu.online && A.menu.online.charFrames;
     const fr = sheet && Array.isArray(frames) ? frames[charEntry.frame] : null;
     if (!fr || fr[2] <= 0 || fr[3] <= 0) {
-      // Clean fallback glyph if online_chars.png is absent (unit tests)
+      g.save();
+      if (!unlocked) g.globalAlpha = 0.3;
       const label = clipScaled(charEntry.name, 78, 0.72);
       drawScaled(g, label, cx - measureScaled(label, 0.72) / 2, cy - 8, A.atlas, 0.72);
+      g.restore();
+      if (!unlocked) drawPadlock(cx, cy);
       return;
     }
     const [xc, yc, w, h] = fr;
     const fit = Math.min(1.0, maxH / h);
     const dw = Math.round(w * fit);
     const dh = Math.round(h * fit);
+    g.save();
     g.imageSmoothingEnabled = false;
+    if (!unlocked) g.globalAlpha = 0.24;
     g.drawImage(
       sheet, xc, yc, w, h,
       Math.round((cx - dw / 2) * SCALE),
@@ -369,24 +528,35 @@ export function createCoopMenu(opts) {
       Math.round(dw * SCALE),
       Math.round(dh * SCALE),
     );
+    g.restore();
+    if (!unlocked) drawPadlock(cx, cy);
   }
 
   function drawPill(id, label, x, y, w, h, optsPill = {}) {
     const hovered = st.hoverId === id;
+    const focused = currentFocusId() === id;
+    const active = hovered || focused;
     const primary = !!optsPill.primary;
+    const countdown = !!optsPill.countdown;
     const danger = !!optsPill.danger;
-    const fill = primary
-      ? (hovered ? '#f3e7d0' : '#e6d8be')
-      : danger
-        ? (hovered ? '#5a241e' : '#3d1915')
-        : (hovered ? '#3b302a' : '#28201c');
-    const border = primary ? '#362f2d' : (danger ? '#a1483c' : '#6c5a4d');
-    const textAtlas = primary ? A.atlas : (danger ? atlasCream : atlasCream);
+    const fill = countdown
+      ? (active ? '#c94333' : '#a83427')
+      : primary
+        ? (active ? '#f7ecd8' : '#e6d8be')
+        : danger
+          ? (active ? '#6c2b24' : '#3d1915')
+          : (active ? '#463830' : '#28201c');
+    const border = focused
+      ? '#f5e8cc'
+      : primary
+        ? '#362f2d'
+        : (danger || countdown ? '#c45849' : '#6c5a4d');
+    const textAtlas = (primary && !countdown) ? A.atlas : atlasCream;
 
     g.fillStyle = fill;
     g.fillRect(Math.round(x * SCALE), Math.round(y * SCALE), Math.round(w * SCALE), Math.round(h * SCALE));
     g.strokeStyle = border;
-    g.lineWidth = SCALE;
+    g.lineWidth = (focused ? 2 : 1) * SCALE;
     g.strokeRect(Math.round(x * SCALE) + 0.5, Math.round(y * SCALE) + 0.5, Math.round(w * SCALE) - 1, Math.round(h * SCALE) - 1);
 
     const zoom = optsPill.zoom || 0.62;
@@ -394,6 +564,19 @@ export function createCoopMenu(opts) {
     const tx = x + (w - tw) / 2;
     const ty = y + (h - 14 * zoom) / 2 - 1;
     drawScaled(g, label, tx, ty, textAtlas || A.atlas, zoom);
+
+    // Subtle Isaac arrow indicator on keyboard-focused bottom/top buttons
+    if (focused && A.sheet && A.menu && A.menu.rects && A.menu.rects.cursor) {
+      const [cx, cy, cw, ch] = A.menu.rects.cursor;
+      const cz = 0.55, curW = Math.round(cw * cz), curH = Math.round(ch * cz);
+      g.drawImage(
+        A.sheet, cx, cy, cw, ch,
+        Math.round((x - curW - 1) * SCALE),
+        Math.round((y + (h - curH) / 2) * SCALE),
+        curW * SCALE, curH * SCALE,
+      );
+    }
+
     st.hitZones.push({ id, x, y, w, h, action: optsPill.action });
   }
 
@@ -453,6 +636,7 @@ export function createCoopMenu(opts) {
   function drawLobby(model) {
     ensureTints();
     const now = Date.now();
+    const focusId = currentFocusId();
 
     // ---- Top Header Strip (y = 8..34) ----
     g.fillStyle = 'rgba(26, 20, 17, 0.94)';
@@ -462,13 +646,14 @@ export function createCoopMenu(opts) {
     g.strokeRect(14 * SCALE + 0.5, 8 * SCALE + 0.5, 452 * SCALE - 1, 26 * SCALE - 1);
 
     // Party code hero on left
-    drawScaled(g, model.codeBanner, 24, 14, atlasCream || A.atlas, 0.80);
+    drawScaled(g, model.codeBanner, 22, 15, atlasCream || A.atlas, 0.74);
 
-    // Header right pills: COPY LINK, 60/30 FPS, END
+    // Header right pills: COPY LINK, NORMAL/HARD, QUALITY, END
     const copyLabel = now < st.copiedUntil ? 'COPIED!' : 'COPY LINK';
-    drawPill('copy-link', copyLabel, 286, 12, 76, 18, { zoom: 0.56, primary: now < st.copiedUntil, action: () => copyInviteLink() });
-    drawPill('fps', `${model.fps} FPS`, 368, 12, 48, 18, { zoom: 0.56, action: () => toggleQuality() });
-    drawPill('stop', 'END', 422, 12, 36, 18, { zoom: 0.56, danger: true, action: () => stopParty() });
+    drawPill('copy-link', copyLabel, 226, 12, 68, 18, { zoom: 0.52, primary: now < st.copiedUntil, action: () => copyInviteLink() });
+    drawPill('difficulty', model.difficulty ? 'HARD' : 'NORMAL', 298, 12, 54, 18, { zoom: 0.52, danger: !!model.difficulty, action: () => toggleDifficulty() });
+    drawPill('quality', model.qualityLabel, 356, 12, 64, 18, { zoom: 0.52, action: () => cycleQuality() });
+    drawPill('stop', 'END', 424, 12, 36, 18, { zoom: 0.52, danger: true, action: () => stopParty() });
 
     // ---- 4 Side-by-Side Taped Parchment Cards (y = 42..194) ----
     const cardW = 106, cardH = 152, gap = 8, startX = 16, cardY = 42;
@@ -477,6 +662,13 @@ export function createCoopMenu(opts) {
       const cx = startX + i * (cardW + gap);
       const cy = cardY;
       const slotSt = slots[i];
+
+      // Subtle warm focus outline around P1 card when keyboard focus is on Row 1
+      if (card.host && focusId === 'p1-card') {
+        g.strokeStyle = 'rgba(245, 232, 204, 0.75)';
+        g.lineWidth = 2 * SCALE;
+        g.strokeRect((cx - 2) * SCALE, (cy + 4) * SCALE, (cardW + 4) * SCALE, (cardH - 4) * SCALE);
+      }
 
       g.save();
       if (!card.occupied) g.globalAlpha = 0.42;
@@ -495,7 +687,6 @@ export function createCoopMenu(opts) {
       g.restore();
 
       if (!card.occupied) {
-        // Open slot: calm invitation, click copies invite link
         const openTxt = 'OPEN SLOT';
         drawScaled(g, openTxt, cx + (cardW - measureScaled(openTxt, 0.64)) / 2, cy + 68, atlasCream || A.atlasLight, 0.64);
         const shareTxt = 'CLICK TO INVITE';
@@ -509,7 +700,6 @@ export function createCoopMenu(opts) {
         const hTxt = 'HOST';
         drawScaled(g, hTxt, cx + (cardW - measureScaled(hTxt, 0.50)) / 2, cy + 29, A.atlasLight, 0.50);
       } else {
-        // Compact Kick X neatly tucked inside top-right parchment corner
         const kx = cx + cardW - 21, ky = cy + 13, kw = 12, kh = 12;
         const kHover = st.hoverId === `kick-${i}`;
         g.fillStyle = kHover ? '#b3382c' : 'rgba(54, 47, 45, 0.14)';
@@ -517,7 +707,6 @@ export function createCoopMenu(opts) {
         drawScaled(g, 'X', kx + 3, ky + 1, kHover ? (atlasCream || A.atlas) : A.atlas, 0.50);
         st.hitZones.push({ id: `kick-${i}`, x: kx - 2, y: ky - 2, w: kw + 4, h: kh + 4, action: () => kickSlot(card.peerId, i) });
 
-        // Signal bars + ping centered cleanly below the masking tape
         const barName = card.state !== 'connected' ? 'bar1'
           : (card.rttMs != null && card.rttMs < 60 ? 'bar3' : (card.rttMs != null && card.rttMs < 140 ? 'bar2' : 'bar1'));
         const pingTxt = card.rttMs != null ? `${card.rttMs}MS` : '...';
@@ -528,61 +717,72 @@ export function createCoopMenu(opts) {
         drawScaled(g, pingTxt, bx + 14, cy + 29, A.atlasLight, 0.48);
       }
 
-      // Portrait in card center
+      // Portrait in card center (silhouetted + padlock when locked on host save!)
       const portraitCenterY = cy + 72;
-      drawCharacterPortrait(card.character, cx + cardW / 2, portraitCenterY, 54);
+      drawCharacterPortrait(card.character, cx + cardW / 2, portraitCenterY, 54, card.unlocked);
 
       // Left/Right arrows (interactive on P1, subtle flash indicator on P2-P4)
       const arrowY = cy + 59;
       const flashing = now < slotSt.flashUntil;
       if (card.host) {
-        const lHover = st.hoverId === 'p1-prev';
-        const rHover = st.hoverId === 'p1-next';
+        const lHover = st.hoverId === 'p1-prev' || (flashing && slotSt.flashDir < 0);
+        const rHover = st.hoverId === 'p1-next' || (flashing && slotSt.flashDir > 0);
         g.save();
-        g.globalAlpha = lHover ? 1 : 0.82;
+        g.globalAlpha = lHover ? 1 : (focusId === 'p1-card' ? 0.92 : 0.72);
         if (!drawOnlineSprite('arrowL', cx + 8, arrowY, 12, 24)) drawScaled(g, '<', cx + 10, arrowY + 5, A.atlas, 0.8);
-        g.globalAlpha = rHover ? 1 : 0.82;
+        g.globalAlpha = rHover ? 1 : (focusId === 'p1-card' ? 0.92 : 0.72);
         if (!drawOnlineSprite('arrowR', cx + cardW - 20, arrowY, 12, 24)) drawScaled(g, '>', cx + cardW - 18, arrowY + 5, A.atlas, 0.8);
         g.restore();
-        st.hitZones.push({ id: 'p1-prev', x: cx + 4, y: arrowY - 4, w: 22, h: 32, action: () => stepSlotChar(0, -1, true) });
-        st.hitZones.push({ id: 'p1-next', x: cx + cardW - 26, y: arrowY - 4, w: 22, h: 32, action: () => stepSlotChar(0, 1, true) });
-        st.hitZones.push({ id: 'p1-card', x: cx + 26, y: cy + 36, w: cardW - 52, h: cardH - 44, action: () => toggleSlotReady(0, true) });
+        st.hitZones.push({ id: 'p1-prev', x: cx + 4, y: arrowY - 4, w: 22, h: 32, action: () => { st.focusRow = 1; st.focusCol = 0; stepSlotChar(0, -1, true); } });
+        st.hitZones.push({ id: 'p1-next', x: cx + cardW - 26, y: arrowY - 4, w: 22, h: 32, action: () => { st.focusRow = 1; st.focusCol = 0; stepSlotChar(0, 1, true); } });
+        st.hitZones.push({ id: 'p1-card', x: cx + 26, y: cy + 36, w: cardW - 52, h: cardH - 44, action: () => { st.focusRow = 1; st.focusCol = 0; toggleSlotReady(0, true); } });
       } else {
         g.save();
-        g.globalAlpha = (flashing && slotSt.flashDir < 0) ? 0.95 : 0.25;
+        g.globalAlpha = (flashing && slotSt.flashDir < 0) ? 0.95 : 0.30;
         drawOnlineSprite('arrowL', cx + 8, arrowY + 2, 10, 20);
-        g.globalAlpha = (flashing && slotSt.flashDir > 0) ? 0.95 : 0.25;
+        g.globalAlpha = (flashing && slotSt.flashDir > 0) ? 0.95 : 0.30;
         drawOnlineSprite('arrowR', cx + cardW - 18, arrowY + 2, 10, 20);
         g.restore();
       }
 
       // Character Name
       const charName = clipScaled(card.character.name, cardW - 18, 0.64);
-      drawScaled(g, charName, cx + (cardW - measureScaled(charName, 0.64)) / 2, cy + 104, A.atlas, 0.64);
+      drawScaled(g, charName, cx + (cardW - measureScaled(charName, 0.64)) / 2, cy + 104, card.unlocked ? A.atlas : A.atlasLight, 0.64);
 
-      // Ready blood-splatter accent + crisp crimson READY! text, or calm prompt
-      if (card.ready) {
+      // Locked badge, Ready blood-splatter stamp, or calm prompt
+      if (!card.unlocked) {
+        const lTxt = now < slotSt.lockFlashUntil ? 'LOCKED!' : 'LOCKED';
+        drawScaled(g, lTxt, cx + (cardW - measureScaled(lTxt, 0.62)) / 2, cy + 124, atlasCrimson || A.atlas, 0.62);
+      } else if (card.ready) {
         drawOnlineSprite('ready', cx + 8, cy + 108, cardW - 16, 42);
         const rTxt = 'READY!';
         drawScaled(g, rTxt, cx + (cardW - measureScaled(rTxt, 0.68)) / 2, cy + 125, atlasCrimson || A.atlas, 0.68);
       } else {
         const sub = card.host
           ? (touch() ? 'TAP TO READY' : 'ENTER READY')
-          : 'A/START READY';
-        drawScaled(g, sub, cx + (cardW - measureScaled(sub, 0.46)) / 2, cy + 126, A.atlasLight, 0.46);
+          : 'ENTER / A READY';
+        drawScaled(g, sub, cx + (cardW - measureScaled(sub, 0.44)) / 2, cy + 126, A.atlasLight, 0.44);
       }
     }
 
     // ---- Bottom Action Bar (y = 204..232) ----
     const p1Tainted = !!slots[0].tainted;
-    const p1Ready = !!slots[0].ready;
-    drawPill('swap-tainted', p1Tainted ? 'NORMAL (E)' : 'TAINTED (E)', 44, 205, 104, 24, { zoom: 0.62, action: () => toggleSlotTainted(0, true) });
-    drawPill('play-now', 'PLAY NOW', 164, 202, 152, 30, { zoom: 0.82, primary: true, action: () => triggerPlayNow() });
-    drawPill('p1-ready', p1Ready ? 'UNREADY' : 'READY (ENT)', 332, 205, 104, 24, { zoom: 0.62, action: () => toggleSlotReady(0, true) });
+    const p1Ready = !!(model.cards[0] && model.cards[0].ready);
+    const playLabel = model.countdownSec > 0 ? `STARTING IN ${model.countdownSec}` : 'PLAY NOW';
+    drawPill('swap-tainted', p1Tainted ? 'NORMAL (E)' : 'TAINTED (E)', 40, 205, 108, 24, { zoom: 0.60, action: () => toggleSlotTainted(0, true) });
+    drawPill('play-now', playLabel, 160, 202, 160, 30, {
+      zoom: model.countdownSec > 0 ? 0.72 : 0.82,
+      primary: true,
+      countdown: model.countdownSec > 0,
+      action: () => triggerPlayNow(),
+    });
+    drawPill('p1-ready', p1Ready ? 'UNREADY' : 'READY (ENT)', 332, 205, 108, 24, { zoom: 0.60, action: () => toggleSlotReady(0, true) });
 
-    // ---- Single Calm Footer / Feedback Line (y = 244) ----
+    // ---- Single Calm Footer / Feedback Line (y = 245) ----
     const footText = model.message || model.footer;
-    const footAtlas = model.error ? (atlasCrimson || atlasCream) : (model.message ? atlasCream : atlasMuted);
+    const footAtlas = model.error
+      ? (atlasCrimson || atlasCream)
+      : (model.countdownSec > 0 ? (atlasGold || atlasCream) : (model.message ? atlasCream : atlasMuted));
     const clipped = clipScaled(footText, 452, 0.56);
     drawScaled(g, clipped, Math.round((GAME_W - measureScaled(clipped, 0.56)) / 2), 245, footAtlas || A.atlas, 0.56);
 
@@ -619,6 +819,7 @@ export function createCoopMenu(opts) {
     s.hasPicked = true;
     s.flashDir = delta;
     s.flashUntil = Date.now() + 260;
+    cancelCountdown();
     if (sfx) play('move');
     redraw();
   }
@@ -631,6 +832,7 @@ export function createCoopMenu(opts) {
     if (s.idx >= pool.length) s.idx = 0;
     s.ready = false;
     s.hasPicked = true;
+    cancelCountdown();
     if (sfx) play('select');
     redraw();
   }
@@ -638,8 +840,15 @@ export function createCoopMenu(opts) {
   function toggleSlotReady(slot, sfx = true) {
     const s = slots[slot];
     if (!s) return;
+    if (!s.ready && !isSlotCharUnlocked(slot)) {
+      s.lockFlashUntil = Date.now() + 900;
+      if (sfx) play('back');
+      setFeedback('CHARACTER LOCKED ON THIS SAVE!', 1800);
+      return;
+    }
     s.ready = !s.ready;
     s.hasPicked = true;
+    if (!s.ready) cancelCountdown();
     if (sfx) play(s.ready ? 'select' : 'back');
     redraw();
   }
@@ -652,16 +861,26 @@ export function createCoopMenu(opts) {
     }
   }
 
-  function toggleQuality() {
+  function toggleDifficulty() {
+    st.difficulty = st.difficulty ? 0 : 1;
+    play('select');
+    setFeedback(st.difficulty ? 'DIFFICULTY: HARD MODE' : 'DIFFICULTY: NORMAL MODE', 1800);
+  }
+
+  function cycleQuality() {
     if (!coopHost) return;
     const snap = coopHost.snapshot();
-    const next = snap.fps === 30 ? 60 : 30;
-    if (typeof coopHost.setFps === 'function') coopHost.setFps(next);
+    const curId = snap.quality || (snap.fps === 30 ? '540p30' : '1080p60');
+    const idx = COOP_QUALITIES.findIndex((q) => q.id === curId);
+    const next = COOP_QUALITIES[(idx + 1) % COOP_QUALITIES.length];
+    if (typeof coopHost.setQuality === 'function') coopHost.setQuality(next.id);
+    else if (typeof coopHost.setFps === 'function') coopHost.setFps(next.fps);
     play('select');
-    setFeedback(`STREAM QUALITY: ${next} FPS`, 1800);
+    setFeedback(`STREAM: ${next.label} (${next.width}X${next.height})`, 1800);
   }
 
   function stopParty() {
+    cancelCountdown();
     if (coopHost) coopHost.stop();
     play('back');
     for (let i = 0; i < 4; i++) {
@@ -674,17 +893,29 @@ export function createCoopMenu(opts) {
 
   function kickSlot(peerId, slot) {
     if (!peerId || !coopHost) return;
+    cancelCountdown();
     coopHost.kick(peerId);
     play('back');
     setFeedback(`PLAYER ${slot + 1} REMOVED`, 2000);
   }
 
   function triggerPlayNow() {
-    if (typeof onPlayNow === 'function') {
-      const picks = [0, 1, 2, 3].map((i) => getSlotPick(i));
-      onPlayNow(picks);
+    if (!isSlotCharUnlocked(0)) {
+      slots[0].lockFlashUntil = Date.now() + 900;
+      play('back');
+      setFeedback('PICK AN UNLOCKED CHARACTER FIRST!', 2200);
+      return;
     }
-    beginExit('select');
+    cancelCountdown();
+    const mask = currentUnlockMask();
+    const picks = [0, 1, 2, 3].map((i) => {
+      const p = getSlotPick(i);
+      return isCharUnlocked(mask, p.charId) ? p : { ...p, charId: 0, name: 'ISAAC', tainted: false };
+    });
+    const launched = typeof onPlayNow === 'function'
+      ? onPlayNow({ p1CharId: picks[0].charId, difficulty: st.difficulty, picks })
+      : false;
+    beginExit('select', { launching: !!launched });
   }
 
   function triggerJoin() {
@@ -706,8 +937,10 @@ export function createCoopMenu(opts) {
     if (row.id === 'host') {
       if (!coopHost) return;
       const snap = coopHost.snapshot();
-      coopHost.start(snap.fps || 60).then(
+      coopHost.start(snap.quality || snap.fps || 60).then(
         (code) => {
+          st.focusRow = 1;
+          st.focusCol = 0;
           const cur = coopHost.snapshot();
           if (cur && cur.inviteUrl) copyToClipboard(cur.inviteUrl, `PARTY ${code} READY - LINK COPIED!`, true);
           else setFeedback(`PARTY ${code} READY!`, 2600);
@@ -720,17 +953,33 @@ export function createCoopMenu(opts) {
     if (row.id === 'back') { beginExit('back'); }
   }
 
-  // Live per-guest virtual gamepad browsing inside the Steam-style 4P lobby
+  function activateFocusedLobbyItem() {
+    const id = currentFocusId();
+    if (id === 'p1-card') { toggleSlotReady(0, true); return; }
+    if (id === 'copy-link') { copyInviteLink(); return; }
+    if (id === 'difficulty') { toggleDifficulty(); return; }
+    if (id === 'quality') { cycleQuality(); return; }
+    if (id === 'stop') { stopParty(); return; }
+    if (id === 'swap-tainted') { toggleSlotTainted(0, true); return; }
+    if (id === 'play-now') { triggerPlayNow(); return; }
+    if (id === 'p1-ready') { toggleSlotReady(0, true); }
+  }
+
+  // Live per-guest virtual gamepad browsing inside the Steam-style 4P lobby:
+  // Supports BOTH WASD (left stick) AND Arrow keys (right stick) + Gamepads + E/Enter/Z/Space!
   function handlePeerPad(slot, pad) {
     if (!st.open || !st.model || st.model.mode !== 'lobby') return false;
     if (slot < 1 || slot > 3 || !pad) return false;
     const prev = prevPadEdge[slot];
     const btns = pad.buttons | 0;
-    const lx = pad.lx | 0;
-    const left = !!(btns & PAD_LEFT) || lx < -16000;
-    const right = !!(btns & PAD_RIGHT) || lx > 16000;
-    const swap = !!(btns & (PAD_LB | PAD_RB | PAD_Y));
-    const ready = !!(btns & (PAD_A | PAD_START));
+    const lx = pad.lx | 0, ly = pad.ly | 0;
+    const rx = pad.rx | 0, ry = pad.ry | 0;
+    const lt = pad.lt | 0;
+    const left = !!(btns & PAD_LEFT) || lx < -16000 || rx < -16000;
+    const right = !!(btns & PAD_RIGHT) || lx > 16000 || rx > 16000;
+    const swap = !!(btns & (PAD_RB | PAD_Y | PAD_UP | PAD_DOWN)) || lt > 128
+      || ly > 16000 || ly < -16000 || ry > 16000 || ry < -16000;
+    const ready = !!(btns & (PAD_A | PAD_START | PAD_LB));
     const unready = !!(btns & PAD_B);
 
     if (left && !prev.left) stepSlotChar(slot, -1, true);
@@ -739,6 +988,7 @@ export function createCoopMenu(opts) {
     if (ready && !prev.ready) toggleSlotReady(slot, true);
     else if (unready && !prev.unready && slots[slot].ready) {
       slots[slot].ready = false;
+      cancelCountdown();
       play('back');
       redraw();
     }
@@ -754,20 +1004,31 @@ export function createCoopMenu(opts) {
   function handlePeerPick(slot, charId, pick) {
     if (slot < 1 || slot > 3) return;
     const ch = findCoopCharacter(charId);
+    const unlocked = isCharUnlocked(currentUnlockMask(), ch.id);
     const pool = ch.tainted ? TAINTED_CHARS : NORMAL_CHARS;
     const idx = Math.max(0, pool.findIndex((c) => c.id === ch.id));
     slots[slot].tainted = !!ch.tainted;
     slots[slot].idx = idx;
     slots[slot].hasPicked = true;
-    const ready = (pick && typeof pick === 'object') ? !!(pick.ready || pick.spawn) : !!(pick & 1);
-    slots[slot].ready = ready;
+    const wantReady = (pick && typeof pick === 'object') ? !!(pick.ready || pick.spawn) : !!(pick & 1);
+    slots[slot].ready = unlocked && wantReady;
+    if (!slots[slot].ready) cancelCountdown();
     if (st.open) redraw();
   }
 
   function getSlotPick(slot) {
     const s = slots[slot] || slots[0];
     const ch = charForSlotState(s);
-    return { slot, charId: ch.id, name: ch.name, tainted: !!ch.tainted, ready: !!s.ready, hasPicked: !!s.hasPicked };
+    const unlocked = isCharUnlocked(currentUnlockMask(), ch.id);
+    return {
+      slot,
+      charId: ch.id,
+      name: ch.name,
+      tainted: !!ch.tainted,
+      unlocked,
+      ready: unlocked && !!s.ready,
+      hasPicked: !!s.hasPicked,
+    };
   }
 
   function onPaste(ev) {
@@ -812,8 +1073,11 @@ export function createCoopMenu(opts) {
     st.exiting = false;
     st.open = true;
     st.cursor = 0;
+    st.focusRow = 1;
+    st.focusCol = 0;
     st.feedback = '';
     st.hoverId = '';
+    cancelCountdown();
     overlay.hidden = false;
     drawBackdrop();
     if (M.isReady()) {
@@ -835,10 +1099,11 @@ export function createCoopMenu(opts) {
     });
   }
 
-  // Smooth exit: keeps opaque cellar backdrop up while Isaac exits ONLINE_SCREEN = 19,
-  // preventing any 1-frame flash of "FAILED TO CONNECT TO STEAM".
-  function beginExit(sound = 'back') {
+  // Smooth exit: keeps opaque cellar backdrop up while Isaac exits ONLINE_SCREEN = 19
+  // or launches directly into Basement I, preventing any 1-frame Steam-error flash.
+  function beginExit(sound = 'back', { launching = false } = {}) {
     if (!st.open && !st.exiting) return;
+    cancelCountdown();
     st.open = false;
     st.exiting = true;
     if (st.caretTimer) { clearInterval(st.caretTimer); st.caretTimer = 0; }
@@ -848,8 +1113,8 @@ export function createCoopMenu(opts) {
     overlay.hidden = false;
     drawBackdrop();
     if (st.exitTimer) clearTimeout(st.exitTimer);
-    st.exitTimer = setTimeout(() => finishExit(), 450);
-    if (typeof onExitScreen === 'function') onExitScreen();
+    st.exitTimer = setTimeout(() => finishExit(), launching ? 3200 : 450);
+    if (!launching && typeof onExitScreen === 'function') onExitScreen();
   }
 
   function finishExit() {
@@ -861,6 +1126,7 @@ export function createCoopMenu(opts) {
 
   function close(sound = 'back', exitScreen = false) {
     if (exitScreen) { beginExit(sound); return; }
+    cancelCountdown();
     if (st.exitTimer) { clearTimeout(st.exitTimer); st.exitTimer = 0; }
     st.exiting = false;
     if (!st.open) { overlay.hidden = true; return; }
@@ -885,18 +1151,58 @@ export function createCoopMenu(opts) {
     }
 
     if (st.model.mode === 'lobby') {
-      if (code === 'ArrowLeft' || code === 'KeyA') { stepSlotChar(0, -1, true); return true; }
-      if (code === 'ArrowRight' || code === 'KeyD') { stepSlotChar(0, 1, true); return true; }
+      if (code === 'ArrowUp' || code === 'KeyW') {
+        if (st.focusRow > 0) {
+          st.focusRow -= 1;
+          st.focusCol = st.focusRow === 1 ? 0 : Math.min(st.focusCol, LOBBY_NAV[st.focusRow].length - 1);
+          play('move');
+          redraw();
+        }
+        return true;
+      }
+      if (code === 'ArrowDown' || code === 'KeyS') {
+        if (st.focusRow < LOBBY_NAV.length - 1) {
+          const prevRow = st.focusRow;
+          st.focusRow += 1;
+          // Moving down from P1 card lands squarely on PLAY NOW (col 1)!
+          st.focusCol = (prevRow === 1 && st.focusRow === 2) ? 1 : (st.focusRow === 1 ? 0 : Math.min(st.focusCol, LOBBY_NAV[st.focusRow].length - 1));
+          play('move');
+          redraw();
+        }
+        return true;
+      }
+      if (code === 'ArrowLeft' || code === 'KeyA') {
+        if (st.focusRow === 1) {
+          stepSlotChar(0, -1, true);
+        } else {
+          const len = LOBBY_NAV[st.focusRow].length;
+          st.focusCol = (st.focusCol + len - 1) % len;
+          play('move');
+          redraw();
+        }
+        return true;
+      }
+      if (code === 'ArrowRight' || code === 'KeyD') {
+        if (st.focusRow === 1) {
+          stepSlotChar(0, 1, true);
+        } else {
+          const len = LOBBY_NAV[st.focusRow].length;
+          st.focusCol = (st.focusCol + 1) % len;
+          play('move');
+          redraw();
+        }
+        return true;
+      }
       if (code === 'KeyE' || code === 'KeyT') { toggleSlotTainted(0, true); return true; }
       if (code === 'KeyC') { copyInviteLink(); return true; }
-      if (code === 'KeyQ') { toggleQuality(); return true; }
+      if (code === 'KeyH') { toggleDifficulty(); return true; }
+      if (code === 'KeyQ') { cycleQuality(); return true; }
       if (code === 'Enter' || code === 'Space') {
-        if (slots[0].ready) triggerPlayNow();
-        else toggleSlotReady(0, true);
+        activateFocusedLobbyItem();
         return true;
       }
       if (code === 'Escape' || code === 'Backspace') {
-        triggerPlayNow();
+        beginExit('back');
         return true;
       }
       return true;
@@ -1024,9 +1330,13 @@ export function createCoopMenu(opts) {
     handlePeerPad,
     handlePeerPick,
     getSlotPick,
+    triggerPlayNow,
     isOpen: () => st.open,
     isCovering: () => st.open || st.exiting,
     mode: () => (st.model ? st.model.mode : 'idle'),
+    focusId: () => currentFocusId(),
+    difficulty: () => st.difficulty,
+    countdownSec: () => st.countdownSec,
     cursor: () => st.cursor,
     joinCode: () => st.joinCode,
     setJoinCode: (v) => { st.joinCode = sanitizeJoinDraft(v); softInput.value = st.joinCode; redraw(); },

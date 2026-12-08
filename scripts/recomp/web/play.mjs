@@ -27,7 +27,7 @@ import { createPackStore, createPackDownloader, createModUpdater } from './mods.
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
 import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
-import { normalizeCoopCode, coopInviteUrl, resolveSignalUrl, createVirtualPadRegistry, createCoopHost, startCoopGuest } from './coop.mjs';
+import { normalizeCoopCode, coopInviteUrl, resolveSignalUrl, createVirtualPadRegistry, createCoopHost, startCoopGuest, ALL_UNLOCKED_MASK, isCharUnlocked, buildUnlockMask } from './coop.mjs';
 import { createCoopMenu } from './coop_menu.mjs';
 await (async () => {
 // The page's own folder. Relative to document.baseURI, not location.href: inside the
@@ -1393,12 +1393,14 @@ hooks.onModImport = () => { modsMenu.open(); };
 // paper like its PRESS TAB TO ENABLE MODS one, below it, opens it -- B, or a tap.
 const MODS_SCREEN = 16;
 const ONLINE_SCREEN = 19;
-// ---- Online Multiplayer inside the ONLINE tab (R37 #28; ZERO ESC pause button!) ----
+// ---- Online Multiplayer inside the ONLINE tab (R38 #28; ZERO ESC pause button!) ----
 const virtualPads = typeof createVirtualPadRegistry === 'function' ? createVirtualPadRegistry({ minSlot: 1, maxSlots: 4 }) : null;
 if (virtualPads) window.isaacVirtualPads = virtualPads;
-let coopOverlayActive = false, lastCoopMode = -1, lastCoopInRun = false;
+let coopOverlayActive = false, lastCoopMode = -1, lastCoopInRun = false, lastCoopUnlockKey = '';
+let coopLaunchingRun = false, coopLaunchTimer = 0;
 const coopSpawnedInRun = new Set();
 const coopLobbyPeers = new Set();
+const coopPendingLaunchPicks = new Map(); // slot -> unlocked charId queued by PLAY NOW
 const coopPeerLastActive = new Map();
 function coopInRun() {
   return !!(moduleRef && typeof moduleRef._isaac_coop_in_run === 'function' && moduleRef._isaac_coop_in_run());
@@ -1406,13 +1408,50 @@ function coopInRun() {
 function coopSlotActive(slot) {
   return !!(moduleRef && typeof moduleRef._isaac_coop_slot_active === 'function' && moduleRef._isaac_coop_slot_active(slot));
 }
+function readCoopUnlockMask() {
+  if (moduleRef && typeof moduleRef._isaac_coop_char_unlocked === 'function' && typeof buildUnlockMask === 'function') {
+    return buildUnlockMask((id) => !!moduleRef._isaac_coop_char_unlocked(id));
+  }
+  return ALL_UNLOCKED_MASK || { lo: 0xffffffff, hi: 0xffffffff };
+}
 function queueCoopSpawn(slot, charId) {
   if (!moduleRef || typeof moduleRef._isaac_coop_queue_spawn !== 'function') return false;
   const cid = Math.max(0, Math.min(255, charId | 0));
+  if (cid > 0 && typeof isCharUnlocked === 'function' && !isCharUnlocked(readCoopUnlockMask(), cid)) {
+    console.log(`[coop] blocked spawn of locked character playerType=${cid} on slot=${slot}`);
+    return false;
+  }
   const s = Math.max(1, Math.min(3, slot | 0));
   moduleRef._isaac_coop_queue_spawn(cid, s);
   coopSpawnedInRun.add(s);
   console.log(`[coop] queued native player spawn slot=${s} playerType=${cid}`);
+  return true;
+}
+function launchCoopRun({ p1CharId = 0, difficulty = 0, picks = [] } = {}) {
+  const mask = readCoopUnlockMask();
+  const safeP1 = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, p1CharId)) ? 0 : (p1CharId | 0);
+  coopPendingLaunchPicks.clear();
+  for (const p of picks) {
+    if (!p || p.slot < 1 || p.slot > 3) continue;
+    const cid = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, p.charId)) ? 0 : (p.charId | 0);
+    coopPendingLaunchPicks.set(p.slot | 0, cid);
+  }
+  if (!moduleRef || typeof moduleRef._isaac_coop_start_run !== 'function') {
+    return false;
+  }
+  coopDismissedOnOnline = true;
+  coopLaunchingRun = true;
+  coopSpawnedInRun.clear();
+  if (coopLaunchTimer) clearTimeout(coopLaunchTimer);
+  coopLaunchTimer = setTimeout(() => {
+    coopLaunchingRun = false;
+    coopLaunchTimer = 0;
+    if (coopMenu && typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+    syncCoopStreamSource();
+  }, 3500);
+  moduleRef._isaac_coop_start_run(safeP1, difficulty ? 1 : 0);
+  console.log(`[coop] launching run directly from lobby: p1=${safeP1} difficulty=${difficulty ? 1 : 0}`);
+  syncCoopStreamSource();
   return true;
 }
 function currentCoopMode() {
@@ -1421,7 +1460,8 @@ function currentCoopMode() {
 }
 function syncCoopStreamSource() {
   if (!coopHost || typeof coopHost.setOverlaySource !== 'function') return;
-  const wantOverlay = !!(coopMenu && coopMenu.isOpen() && coopHost.isHosting());
+  const covering = coopMenu && (typeof coopMenu.isCovering === 'function' ? coopMenu.isCovering() : coopMenu.isOpen());
+  const wantOverlay = !!(covering && coopHost.isHosting());
   if (wantOverlay !== coopOverlayActive) {
     coopOverlayActive = wantOverlay;
     coopHost.setOverlaySource(wantOverlay ? coopMenu.element() : null);
@@ -1431,6 +1471,16 @@ function syncCoopStreamSource() {
 }
 function syncOnlineMenu() {
   if (!coopMenu || !gameReady || errorShown) return;
+  if (coopLaunchingRun) {
+    if (coopInRun()) {
+      coopLaunchingRun = false;
+      if (coopLaunchTimer) { clearTimeout(coopLaunchTimer); coopLaunchTimer = 0; }
+      if (typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+      syncCoopStreamSource();
+      syncCoopRunState(true);
+    }
+    return;
+  }
   const screen = readMenuId();
   const onOnline = screen === ONLINE_SCREEN || pendingMenuContains(ONLINE_SCREEN);
   if (!onOnline) {
@@ -1447,17 +1497,22 @@ function syncCoopRunState(forceBroadcast = false) {
   if (!coopHost || !coopHost.isHosting()) {
     coopSpawnedInRun.clear();
     coopLobbyPeers.clear();
+    coopPendingLaunchPicks.clear();
     coopPeerLastActive.clear();
     lastCoopInRun = false;
     lastCoopMode = -1;
+    lastCoopUnlockKey = '';
     return;
   }
   const inRun = coopInRun();
   if (!inRun && lastCoopInRun) coopSpawnedInRun.clear();
   lastCoopInRun = inRun;
   const mode = currentCoopMode();
-  let changed = forceBroadcast || mode !== lastCoopMode;
+  const mask = readCoopUnlockMask();
+  const unlockKey = `${mask.lo}:${mask.hi}`;
+  let changed = forceBroadcast || mode !== lastCoopMode || unlockKey !== lastCoopUnlockKey;
   lastCoopMode = mode;
+  lastCoopUnlockKey = unlockKey;
   const snap = coopHost.snapshot();
   const peers = (snap && Array.isArray(snap.peers)) ? snap.peers : [];
   const liveIds = new Set();
@@ -1469,8 +1524,10 @@ function syncCoopRunState(forceBroadcast = false) {
     const active = inRun && coopSlotActive(slot) ? 1 : 0;
     if (inRun && !active && !coopSpawnedInRun.has(slot)) {
       const pick = coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(slot) : null;
-      if (coopLobbyPeers.has(p.id) || (pick && (pick.hasPicked || pick.ready))) {
-        queueCoopSpawn(slot, pick ? pick.charId : 0);
+      if (coopPendingLaunchPicks.has(slot) || coopLobbyPeers.has(p.id) || (pick && (pick.hasPicked || pick.ready))) {
+        const chosen = coopPendingLaunchPicks.has(slot) ? coopPendingLaunchPicks.get(slot) : (pick ? pick.charId : 0);
+        const safeChar = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, chosen)) ? 0 : chosen;
+        queueCoopSpawn(slot, safeChar);
       }
     }
     if (coopPeerLastActive.get(p.id) !== active) {
@@ -1478,6 +1535,7 @@ function syncCoopRunState(forceBroadcast = false) {
       changed = true;
     }
   }
+  if (inRun) coopPendingLaunchPicks.clear();
   for (const id of Array.from(coopPeerLastActive.keys())) {
     if (!liveIds.has(id)) { coopPeerLastActive.delete(id); coopLobbyPeers.delete(id); }
   }
@@ -1503,11 +1561,16 @@ if (typeof createCoopHost === 'function') {
       }
       syncCoopRunState(true);
     },
-    getPeerState: (slot) => ({
-      mode: currentCoopMode(),
-      slotActive: (coopInRun() && coopSlotActive(slot)) ? 1 : 0,
-      hostCharId: coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(0).charId : 0,
-    }),
+    getPeerState: (slot) => {
+      const mask = readCoopUnlockMask();
+      return {
+        mode: currentCoopMode(),
+        slotActive: (coopInRun() && coopSlotActive(slot)) ? 1 : 0,
+        hostCharId: coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(0).charId : 0,
+        unlockLo: mask.lo,
+        unlockHi: mask.hi,
+      };
+    },
     log: (line) => console.log(line),
   });
   coopHost.onChange(() => { syncCoopStreamSource(); syncCoopRunState(false); });
@@ -1521,6 +1584,8 @@ if (coopHost && typeof createCoopMenu === 'function') {
     readAsset: readPageAsset,
     audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
     coopHost,
+    getUnlockMask: readCoopUnlockMask,
+    onPlayNow: (args) => launchCoopRun(args),
     touch: () => touchLayer(),
     log: (line) => console.log(line),
     onJoinCode: (code) => {

@@ -66,6 +66,8 @@ EXPORTED_FUNCTIONS = [
     "_isaac_coop_queue_spawn",
     "_isaac_coop_slot_active",
     "_isaac_coop_in_run",
+    "_isaac_coop_char_unlocked",
+    "_isaac_coop_start_run",
 ]
 
 

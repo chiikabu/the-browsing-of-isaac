@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { createSignalServer, normalizeCode, generateCode, encodeWsFrame } from '../scripts/recomp/coop/signal_server.mjs';
 import {
   DEFAULT_SIGNAL_URL, normalizeCoopCode, coopInviteUrl, resolveSignalUrl, isNewerSeq,
-  COOP_CHARACTERS, findCoopCharacter,
+  COOP_CHARACTERS, COOP_QUALITIES, ALL_UNLOCKED_MASK, DEFAULT_UNLOCKED_MASK,
+  findCoopCharacter, findCoopQuality, isCharUnlocked, buildUnlockMask,
   encodePadPacket, decodePadPacket, encodeRumblePacket, decodeRumblePacket,
   encodePingPacket, decodePingPacket, encodePickPacket, decodePickPacket,
   encodeStatePacket, decodeStatePacket, NEUTRAL_PAD, keyboardToXInput, mergeXInput,
@@ -456,10 +457,36 @@ test('Release 37 character catalog and PKT_PICK / PKT_STATE DataChannel codecs r
   assert.deepEqual(decodePickPacket(pickBuf), { charId: 31, ready: true, spawn: true, flags: 3 });
   assert.equal(decodePickPacket(encodePadPacket(1, NEUTRAL_PAD)), null, 'rejects non-PKT_PICK packets');
 
-  const stateBuf = encodeStatePacket(2, 1, 7);
-  assert.equal(stateBuf.byteLength, 4);
-  assert.deepEqual(decodeStatePacket(stateBuf), { mode: 2, slotActive: true, hostCharId: 7 });
+  const stateBuf = encodeStatePacket(2, 1, 7, 0x00000085, 0x00000021);
+  assert.equal(stateBuf.byteLength, 12);
+  assert.deepEqual(decodeStatePacket(stateBuf), { mode: 2, slotActive: true, hostCharId: 7, unlockLo: 0x00000085, unlockHi: 0x00000021 });
   assert.equal(decodeStatePacket(pickBuf), null, 'rejects non-PKT_STATE packets');
+
+  // Legacy 4-byte PKT_STATE decodes cleanly with all-unlocked fallback
+  const legacyState = new Uint8Array([6, 1, 0, 0]).buffer;
+  assert.deepEqual(decodeStatePacket(legacyState), { mode: 1, slotActive: false, hostCharId: 0, unlockLo: 0xffffffff, unlockHi: 0xffffffff });
+
+  // R38 character unlock bitmask helpers (0..63 across lo/hi)
+  assert.equal(isCharUnlocked(DEFAULT_UNLOCKED_MASK, 0), true, 'Isaac always unlocked on fresh save');
+  assert.equal(isCharUnlocked(DEFAULT_UNLOCKED_MASK, 7), false, 'Azazel locked on fresh save');
+  assert.equal(isCharUnlocked(DEFAULT_UNLOCKED_MASK, 37), false, 'T. Jacob locked on fresh save');
+  const customMask = buildUnlockMask((id) => id === 2 || id === 7 || id === 31 || id === 37);
+  assert.equal(isCharUnlocked(customMask, 0), true);
+  assert.equal(isCharUnlocked(customMask, 2), true);
+  assert.equal(isCharUnlocked(customMask, 7), true);
+  assert.equal(isCharUnlocked(customMask, 31), true);
+  assert.equal(isCharUnlocked(customMask, 37), true);
+  assert.equal(isCharUnlocked(customMask, 10), false);
+  assert.equal(isCharUnlocked(ALL_UNLOCKED_MASK, 37), true);
+
+  // R38 exact-integer HD stream quality presets (1080p60 / 1080p30 / 540p60 / 540p30)
+  assert.deepEqual(COOP_QUALITIES.map((q) => q.id), ['1080p60', '1080p30', '540p60', '540p30']);
+  assert.equal(findCoopQuality('1080p60').width, 1920);
+  assert.equal(findCoopQuality('1080p60').height, 1080);
+  assert.equal(adaptiveVideoBitrate(1, '1080p60'), 10000000);
+  assert.equal(adaptiveVideoBitrate(2, '1080p60'), 7000000);
+  assert.equal(adaptiveVideoBitrate(3, '1080p60'), 5000000);
+  assert.equal(adaptiveVideoBitrate(1, '1080p30'), 6000000);
 
   const coop = webSrc('coop.mjs');
   const menu = webSrc('coop_menu.mjs');
@@ -468,4 +495,5 @@ test('Release 37 character catalog and PKT_PICK / PKT_STATE DataChannel codecs r
   assert.ok(coop.includes('pc.addTrack(activeVideo, stream)'), 'video and audio share one MediaStream so audio ontrack never blanks lobby video');
   assert.ok(coop.includes('srcCanvas.captureStream(15)'), '2D lobby canvas captures continuous 15 fps frames for instant keyframe delivery');
   assert.ok(coop.includes('Promise.all(swaps).finally('), 'old overlay stream tracks stop only after replaceTrack completes');
+  assert.ok(coop.includes('syncSoundBanner'), 'coop.mjs hides sound banner during lobby so 03_lobby_guest.png has zero bottom overlap');
 });
