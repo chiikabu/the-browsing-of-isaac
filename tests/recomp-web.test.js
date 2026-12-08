@@ -1542,8 +1542,21 @@ test('R38 #28/#37: coop_menu.mjs 2D arrow nav, save unlocks, 5s countdown, PLAY 
   const soloLobby = buildCoopMenuModel({
     snap: { hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60', peers: [] },
     slots: [{ idx: 0, tainted: false, ready: true }, { idx: 0 }, { idx: 0 }, { idx: 0 }],
+    baseHref: 'file:///C:/Users/Cain/Downloads/index.html',
   });
   assert.equal(shouldAutoStartLobby(soloLobby.cards), false);
+  assert.equal(soloLobby.shareMode, 'code', 'local file:// lobby switches to COPY CODE mode');
+  assert.equal(soloLobby.shareLabel, 'COPY CODE');
+  assert.equal(soloLobby.shareText, 'AB3K9P');
+
+  const httpLobby = buildCoopMenuModel({
+    snap: { hosting: true, code: 'AB3K9P', inviteUrl: 'https://chiikabu.github.io/boi-portable/?coop=AB3K9P', fps: 60, quality: '1080p60', peers: [] },
+    slots: [{ idx: 0 }, { idx: 0 }, { idx: 0 }, { idx: 0 }],
+    baseHref: 'https://chiikabu.github.io/boi-portable/',
+  });
+  assert.equal(httpLobby.shareMode, 'link', 'https:// lobby keeps COPY LINK mode');
+  assert.equal(httpLobby.shareLabel, 'COPY LINK');
+  assert.equal(httpLobby.shareText, 'https://chiikabu.github.io/boi-portable/?coop=AB3K9P');
 
   // Structural invariants across play.mjs, play.html, boot_web.mjs
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');

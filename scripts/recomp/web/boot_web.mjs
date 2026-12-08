@@ -104,11 +104,117 @@ const params = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries((hooks && hooks.params) || {})) {
   if (!params.has(k)) params.set(k, String(v));
 }
+const rawInstantiateWasm = hooks.instantiateWasm;
+let guestResumeWaiters = [];
+window.isaacGuestPaused = false;
+window.isaacSetGuestPaused = (paused) => {
+  const next = !!paused;
+  if (window.isaacGuestPaused === next) return;
+  window.isaacGuestPaused = next;
+  if (next) {
+    if (typeof releasePhysicalKeys === 'function') releasePhysicalKeys();
+  } else if (guestResumeWaiters.length) {
+    const waiters = guestResumeWaiters;
+    guestResumeWaiters = [];
+    for (const fn of waiters) { try { fn(); } catch { /* gone */ } }
+  }
+};
+function wrapYieldImport(info) {
+  const env = info && info.env;
+  if (!env || !env.__asyncjs__isaac_yield_js || typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function') return;
+  env.__asyncjs__isaac_yield_js = new WebAssembly.Suspending(async (work) => {
+    if (window.isaacGuestPaused) {
+      await new Promise((resolve) => {
+        if (!window.isaacGuestPaused) resolve();
+        else guestResumeWaiters.push(resolve);
+      });
+      return 1;
+    }
+    let waited = 1;
+    if (typeof document !== 'undefined' && document.hidden) {
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+    } else if (work < 15 && typeof requestAnimationFrame === 'function') {
+      const M = m || cfg;
+      let rafTs = 0, timedOut = false;
+      await new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          timedOut = true;
+          M.isaacYieldNoRaf = (M.isaacYieldNoRaf | 0) + 1;
+          if (typeof window !== 'undefined') window.isaacYieldNoRaf = M.isaacYieldNoRaf;
+          resolve();
+        }, 250);
+        requestAnimationFrame((ts) => { rafTs = ts; });
+        requestAnimationFrame(() => { if (done) return; done = true; clearTimeout(timer); resolve(); });
+      });
+      if (!timedOut && rafTs > 0) {
+        if (M.isaacRafLast > 0) {
+          const rdt = rafTs - M.isaacRafLast;
+          if (rdt >= 1.5 && rdt <= 25.0) {
+            M.isaacRafPeriod = M.isaacRafPeriod > 0 ? (M.isaacRafPeriod * 0.8 + rdt * 0.2) : rdt;
+            if (rdt < 14.0) M.isaacHighHz = (M.isaacHighHz | 0) + 1;
+            else if (rdt >= 14.5) M.isaacHighHz = 0;
+          }
+        }
+        M.isaacRafLast = rafTs;
+        let period = M.isaacRafPeriod || 0;
+        if ((M.isaacHighHz | 0) >= 4 && period > 0 && period < 14.0) {
+          const STEP = 1000.0 / 60.0;
+          if (!(M.isaacNextPresentTs > 0) || rafTs - M.isaacNextPresentTs > 60.0 || M.isaacNextPresentTs - rafTs > 60.0) {
+            M.isaacNextPresentTs = rafTs + STEP;
+          } else {
+            let guard = 0;
+            while (rafTs + period * 0.5 < M.isaacNextPresentTs && guard++ < 8) {
+              const prevTs = rafTs;
+              await new Promise((resolve) => {
+                let done2 = false;
+                const t2 = setTimeout(() => { if (done2) return; done2 = true; resolve(); }, 100);
+                requestAnimationFrame((ts2) => {
+                  if (done2) return;
+                  done2 = true;
+                  clearTimeout(t2);
+                  rafTs = ts2;
+                  const stepDt = ts2 - prevTs;
+                  if (stepDt >= 1.5 && stepDt <= 25.0) {
+                    M.isaacRafPeriod = M.isaacRafPeriod * 0.75 + stepDt * 0.25;
+                    period = M.isaacRafPeriod;
+                    if (stepDt >= 14.5) M.isaacHighHz = 0;
+                  }
+                  resolve();
+                });
+              });
+              if (rafTs <= prevTs) break;
+            }
+            M.isaacRafLast = rafTs;
+            M.isaacNextPresentTs += STEP;
+            if (rafTs - M.isaacNextPresentTs > STEP) M.isaacNextPresentTs = rafTs + STEP;
+          }
+        } else {
+          M.isaacNextPresentTs = 0;
+        }
+      }
+    } else {
+      waited = 0;
+      const M = m || cfg;
+      if (!M.isaacYieldChannel) M.isaacYieldChannel = new MessageChannel();
+      await new Promise((resolve) => {
+        M.isaacYieldChannel.port1.onmessage = () => { resolve(); };
+        M.isaacYieldChannel.port2.postMessage(0);
+      });
+    }
+    return waited;
+  });
+}
 const cfg = {
   canvas: document.getElementById('canvas'),
   print: log,
   printErr: log,
-  instantiateWasm: hooks.instantiateWasm,     // round 34: the shipping page streams the module with a progress bar
+  instantiateWasm: rawInstantiateWasm ? (info, receive) => {
+    wrapYieldImport(info);
+    return rawInstantiateWasm(info, receive);
+  } : undefined,     // round 34: the shipping page streams the module with a progress bar
   preRun: [() => {
     // a live page (ISAAC_YIELD=1) with no budget plays until it is closed
     cfg.ENV.ISAAC_MAX_FRAMES = params.get('frames') || (params.get('ISAAC_YIELD') === '1' ? '100000000' : '5');
@@ -1426,6 +1532,7 @@ function onKey(ev, down) {
     nativeKey(k, false, source);
     physicalKeys.delete(source);
   }
+  if (window.isaacGuestPaused) return;
   const target = ev.target;
   if (ev.defaultPrevented || (savesEl && savesEl.open) || (target && target !== canvasEl && (target.isContentEditable
     || (target.closest && target.closest('input, textarea, select, [data-touch-ui]'))))) return;
@@ -1450,6 +1557,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) relea
 // activation. The first key press (or click) is that activation; resume
 // right there so the title music is not waiting for the next play call.
 const resumeAudio = () => {
+  if (window.isaacGuestPaused) return;
   try { const A = m.isaacAudio; if (A && A.ctx && A.ctx.state === 'suspended') A.ctx.resume(); } catch (e) { /* audio never traps the page */ }
 };
 // Round 36: a level meter on the master output. The proof that music plays

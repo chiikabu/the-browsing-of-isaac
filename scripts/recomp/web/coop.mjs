@@ -79,6 +79,33 @@ export function normalizeCoopCode(raw) {
   return s.length === 6 ? s : null;
 }
 
+export function isHttpOrigin(baseHref = typeof document !== 'undefined' ? document.baseURI : FALLBACK_PUBLIC_ORIGIN) {
+  try {
+    const p = new URL(baseHref).protocol;
+    return p === 'http:' || p === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function extractJoinSignal(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    const sig = u.searchParams.get('signal');
+    if (sig && /^wss?:\/\//i.test(sig)) return sig;
+  } catch { /* not a URL */ }
+  const m = /[?&]signal=([^&#]+)/i.exec(s);
+  if (m) {
+    try {
+      const dec = decodeURIComponent(m[1]);
+      if (/^wss?:\/\//i.test(dec)) return dec;
+    } catch { /* malformed */ }
+  }
+  return null;
+}
+
 export function coopInviteUrl(code, baseHref = typeof document !== 'undefined' ? document.baseURI : FALLBACK_PUBLIC_ORIGIN) {
   const clean = normalizeCoopCode(code);
   if (!clean) return '';
@@ -93,6 +120,15 @@ export function coopInviteUrl(code, baseHref = typeof document !== 'undefined' ?
   url.hash = '';
   url.searchParams.set('coop', clean);
   return url.href;
+}
+
+export function coopSharePayload(code, baseHref = typeof document !== 'undefined' ? document.baseURI : FALLBACK_PUBLIC_ORIGIN) {
+  const clean = normalizeCoopCode(code);
+  if (!clean) return { mode: 'code', label: 'COPY CODE', text: '', copiedMsg: '' };
+  if (isHttpOrigin(baseHref)) {
+    return { mode: 'link', label: 'COPY LINK', text: coopInviteUrl(clean, baseHref), copiedMsg: 'INVITE LINK COPIED!' };
+  }
+  return { mode: 'code', label: 'COPY CODE', text: clean, copiedMsg: `CODE ${clean} COPIED!` };
 }
 
 export function resolveSignalUrl(params, fallback = DEFAULT_SIGNAL_URL) {
@@ -1310,7 +1346,7 @@ export function createCoopHost(opts) {
       const timeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          errorText = 'Co-op lobby server did not answer in time.';
+          errorText = `Lobby server unreachable (${signalUrl}). Tip: use ?signal=wss://... for a custom relay.`;
           statusText = 'Timed out';
           stop(true);
           reject(new Error(errorText));
@@ -1667,7 +1703,10 @@ export function startCoopGuest(opts) {
     destroy();
     if (onExitSolo) { onExitSolo(); return; }
     try {
-      const u = new URL(document.baseURI);
+      const base = (typeof location !== 'undefined' && location.protocol !== 'about:' && location.href)
+        ? location.href
+        : (typeof document !== 'undefined' ? document.baseURI : '');
+      const u = new URL(base);
       u.searchParams.delete('coop');
       location.replace(u.href);
     } catch { location.reload(); }
@@ -1930,7 +1969,10 @@ export function startCoopGuest(opts) {
 
     sock.onerror = () => {
       if (ws !== sock) return;
-      setStatus('Server Unreachable', `Could not reach the co-op signaling server (${signalUrl}).`, { retry: true });
+      setStatus('Server Unreachable', `Could not reach multiplayer relay (${signalUrl}).`, {
+        hint: 'If your network blocks the default relay, append ?signal=wss://your-relay/coop to the page URL or paste an invite link with ?signal=.',
+        retry: true,
+      });
     };
     sock.onclose = () => {
       if (ws !== sock) return;

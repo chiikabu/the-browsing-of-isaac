@@ -9,6 +9,7 @@ import { acquireMenuAssets } from './menu_overlay.mjs';
 import {
   COOP_CHARACTERS, COOP_QUALITIES, ALL_UNLOCKED_MASK,
   findCoopCharacter, findCoopQuality, isCharUnlocked, normalizeCoopCode,
+  isHttpOrigin, extractJoinSignal, coopSharePayload,
 } from './coop.mjs';
 
 const GAME_W = 480, GAME_H = 270, SCALE = 2;
@@ -83,6 +84,7 @@ export function buildCoopMenuModel({
   unlockMask = ALL_UNLOCKED_MASK,
   difficulty = 0,
   countdownSec = 0,
+  baseHref = typeof document !== 'undefined' ? document.baseURI : undefined,
 }) {
   const s = snap || { hosting: false, connecting: false, code: null, inviteUrl: '', status: '', error: '', fps: 60, quality: '1080p60', peers: [] };
   const peers = Array.isArray(s.peers) ? s.peers : [];
@@ -90,6 +92,7 @@ export function buildCoopMenuModel({
   const fps = q.fps;
   const draft = sanitizeJoinDraft(joinCode);
   const readyCode = draft.length === 6 ? draft : null;
+  const share = s.code ? coopSharePayload(s.code, baseHref) : { mode: isHttpOrigin(baseHref) ? 'link' : 'code', label: isHttpOrigin(baseHref) ? 'COPY LINK' : 'COPY CODE', text: '', copiedMsg: '' };
 
   if (s.hosting && s.code) {
     const spaced = String(s.code).split('').join(' ');
@@ -133,6 +136,9 @@ export function buildCoopMenuModel({
       title: 'ONLINE LOBBY',
       code: s.code,
       codeBanner: `PARTY  ${spaced}`,
+      shareMode: share.mode,
+      shareLabel: share.label,
+      shareText: share.text,
       fps,
       quality: q.id,
       qualityLabel: q.label,
@@ -303,6 +309,7 @@ export function createCoopMenu(opts) {
     countdownSec: 0,
     countdownTimer: 0,
     joinCode: '',
+    joinSignal: null,
     feedback: '',
     feedbackTimer: 0,
     copiedUntil: 0,
@@ -648,8 +655,8 @@ export function createCoopMenu(opts) {
     // Party code hero on left
     drawScaled(g, model.codeBanner, 22, 15, atlasCream || A.atlas, 0.74);
 
-    // Header right pills: COPY LINK, NORMAL/HARD, QUALITY, END
-    const copyLabel = now < st.copiedUntil ? 'COPIED!' : 'COPY LINK';
+    // Header right pills: COPY LINK / COPY CODE, NORMAL/HARD, QUALITY, END
+    const copyLabel = now < st.copiedUntil ? 'COPIED!' : (model.shareLabel || 'COPY LINK');
     drawPill('copy-link', copyLabel, 226, 12, 68, 18, { zoom: 0.52, primary: now < st.copiedUntil, action: () => copyInviteLink() });
     drawPill('difficulty', model.difficulty ? 'HARD' : 'NORMAL', 298, 12, 54, 18, { zoom: 0.52, danger: !!model.difficulty, action: () => toggleDifficulty() });
     drawPill('quality', model.qualityLabel, 356, 12, 64, 18, { zoom: 0.52, action: () => cycleQuality() });
@@ -855,9 +862,12 @@ export function createCoopMenu(opts) {
 
   function copyInviteLink() {
     const snap = coopHost && coopHost.snapshot();
-    if (snap && snap.inviteUrl) {
+    if (!snap || !snap.code) return;
+    const share = coopSharePayload(snap.code);
+    const text = share.mode === 'link' ? (snap.inviteUrl || share.text) : share.text;
+    if (text) {
       play('select');
-      copyToClipboard(snap.inviteUrl, 'INVITE LINK COPIED!', true);
+      copyToClipboard(text, share.copiedMsg || 'COPIED!', true);
     }
   }
 
@@ -928,8 +938,9 @@ export function createCoopMenu(opts) {
       setFeedback('ENTER A 6-CHAR PARTY CODE', 2200);
       return;
     }
+    const sig = st.joinSignal;
     close(null, false);
-    if (onJoinCode) onJoinCode(code);
+    if (onJoinCode) onJoinCode(code, sig);
   }
 
   function executeIdleRow(row) {
@@ -942,7 +953,10 @@ export function createCoopMenu(opts) {
           st.focusRow = 1;
           st.focusCol = 0;
           const cur = coopHost.snapshot();
-          if (cur && cur.inviteUrl) copyToClipboard(cur.inviteUrl, `PARTY ${code} READY - LINK COPIED!`, true);
+          const share = coopSharePayload(code);
+          const text = share.mode === 'link' ? ((cur && cur.inviteUrl) || share.text) : share.text;
+          const okMsg = share.mode === 'link' ? `PARTY ${code} READY - LINK COPIED!` : `PARTY ${code} READY - CODE COPIED!`;
+          if (text) copyToClipboard(text, okMsg, true);
           else setFeedback(`PARTY ${code} READY!`, 2600);
         },
         (err) => setFeedback((err && err.message) || 'COULD NOT START PARTY', 3500),
@@ -1040,6 +1054,7 @@ export function createCoopMenu(opts) {
     if (!code) return;
     ev.preventDefault();
     st.joinCode = code;
+    st.joinSignal = extractJoinSignal(text);
     softInput.value = code;
     refreshModel();
     const joinIdx = st.model.rows.findIndex((r) => r.id === 'join');
@@ -1216,6 +1231,7 @@ export function createCoopMenu(opts) {
     if (onJoinRow && !ev.ctrlKey && !ev.metaKey && !ev.altKey && /^[a-zA-Z0-9]$/.test(key)) {
       if (st.joinCode.length < 6) {
         st.joinCode += key.toUpperCase();
+        st.joinSignal = null;
         softInput.value = st.joinCode;
         play('move');
         redraw();
@@ -1224,6 +1240,7 @@ export function createCoopMenu(opts) {
     }
     if (onJoinRow && code === 'Backspace' && st.joinCode.length > 0) {
       st.joinCode = st.joinCode.slice(0, -1);
+      st.joinSignal = null;
       softInput.value = st.joinCode;
       play('move');
       redraw();

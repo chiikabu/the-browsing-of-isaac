@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createSignalServer, normalizeCode, generateCode, encodeWsFrame } from '../scripts/recomp/coop/signal_server.mjs';
 import {
   DEFAULT_SIGNAL_URL, normalizeCoopCode, coopInviteUrl, resolveSignalUrl, isNewerSeq,
+  isHttpOrigin, extractJoinSignal, coopSharePayload,
   COOP_CHARACTERS, COOP_QUALITIES, ALL_UNLOCKED_MASK, DEFAULT_UNLOCKED_MASK,
   findCoopCharacter, findCoopQuality, isCharUnlocked, buildUnlockMask,
   encodePadPacket, decodePadPacket, encodeRumblePacket, decodeRumblePacket,
@@ -496,4 +497,43 @@ test('Release 37 character catalog and PKT_PICK / PKT_STATE DataChannel codecs r
   assert.ok(coop.includes('srcCanvas.captureStream(15)'), '2D lobby canvas captures continuous 15 fps frames for instant keyframe delivery');
   assert.ok(coop.includes('Promise.all(swaps).finally('), 'old overlay stream tracks stop only after replaceTrack completes');
   assert.ok(coop.includes('syncSoundBanner'), 'coop.mjs hides sound banner during lobby so 03_lobby_guest.png has zero bottom overlap');
+});
+
+test('Release 38b local-file multiplayer: zero tboi.online redirects, COPY CODE on file://, signal override, and in-place Wasm pause', () => {
+  assert.equal(isHttpOrigin('https://tboi.online/'), true);
+  assert.equal(isHttpOrigin('http://127.0.0.1:8080/index.html'), true);
+  assert.equal(isHttpOrigin('file:///C:/Users/Cain/Downloads/index.html'), false);
+  assert.equal(isHttpOrigin('about:srcdoc'), false);
+  assert.equal(isHttpOrigin('blob:null/abc'), false);
+
+  const fileShare = coopSharePayload('v86fcq', 'file:///C:/Users/Cain/Downloads/index.html');
+  assert.equal(fileShare.mode, 'code');
+  assert.equal(fileShare.label, 'COPY CODE');
+  assert.equal(fileShare.text, 'V86FCQ');
+  assert.ok(!fileShare.text.includes('tboi.online'), 'local file:// never hands out a tboi.online link');
+
+  const webShare = coopSharePayload('v86fcq', 'https://chiikabu.github.io/boi-portable/');
+  assert.equal(webShare.mode, 'link');
+  assert.equal(webShare.label, 'COPY LINK');
+  assert.equal(webShare.text, 'https://chiikabu.github.io/boi-portable/?coop=V86FCQ');
+
+  assert.equal(extractJoinSignal('https://example.org/?coop=V86FCQ&signal=wss%3A%2F%2Frelay.example.org%2Fcoop'), 'wss://relay.example.org/coop');
+  assert.equal(extractJoinSignal('file:///C:/index.html?coop=V86FCQ&signal=ws://127.0.0.1:8082/coop'), 'ws://127.0.0.1:8082/coop');
+  assert.equal(extractJoinSignal('https://example.org/?coop=V86FCQ&signal=https://bad.invalid'), null);
+  assert.equal(extractJoinSignal('V86FCQ'), null);
+
+  const play = webSrc('play.mjs');
+  const boot = webSrc('boot_web.mjs');
+  const coop = webSrc('coop.mjs');
+  const joinBlock = play.slice(play.indexOf('onJoinCode:'), play.indexOf('onExitScreen:'));
+  assert.ok(!joinBlock.includes('location.href') && !joinBlock.includes('location.replace'),
+    'onJoinCode NEVER redirects or reloads the page on any protocol');
+  assert.ok(joinBlock.includes('startCoopGuest(') && joinBlock.includes('isaacSetGuestPaused(true)') && joinBlock.includes('isaacSetGuestPaused(false)'),
+    'onJoinCode joins in-place and cleanly pauses/resumes local Wasm');
+  assert.ok(joinBlock.includes('savedGuestAudioGain') && joinBlock.includes('onExitSolo:'),
+    'onJoinCode mutes local WebAudio while guest is active and restores cleanly on Leave');
+  assert.ok(boot.includes('window.isaacSetGuestPaused') && boot.includes('wrapYieldImport(info)') && boot.includes('if (window.isaacGuestPaused) return;'),
+    'boot_web.mjs suspends local Wasm yield loop and isolates keyboard/audio while in-place guest runs');
+  assert.ok(coop.includes("location.protocol !== 'about:' && location.href"),
+    'direct ?coop= leaveToSolo stays on local file:// URL without redirecting to tboi.online');
 });

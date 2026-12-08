@@ -73,15 +73,16 @@ const STATS = params.get('stats') === '1';
 if (STATS) { $('fps').hidden = false; $('stages').hidden = false; overlay.classList.add('stats'); }
 let moduleReady = false, bootReady = false, mainStarted = false, gameReady = false, audioOutput = null;
 let errorShown = false, lastError = null, lastEnabledMods = null;
-let coopHost = null, coopMenu = null, coopDismissedOnOnline = false;
+let coopHost = null, coopMenu = null, coopDismissedOnOnline = false, activeCoopGuest = null, savedGuestAudioGain = null;
 const coopOpen = () => !!(coopMenu && coopMenu.isOpen());
+const coopGuestActive = () => !!activeCoopGuest;
 let sticksTag = null, touchControls = null, lastStill = false;
 overlay.setAttribute('aria-busy', 'true');
 $('bar').setAttribute('aria-label', 'Startup progress');
 if (params.get('saves') === '1') $('saves-btn').hidden = false;
 const pageInputTarget = (target) => target && (target.isContentEditable
   || (target.closest && target.closest('input, textarea, select, [data-touch-ui]')));
-document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !pageInputTarget(ev.target)) canvas.focus(); });
+document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !coopGuestActive() && !pageInputTarget(ev.target)) canvas.focus(); });
 // Fullscreen contains the game and touch controls, including letterbox controls.
 const toggleFullscreen = async () => {
   if (document.fullscreenElement) { await document.exitFullscreen(); return false; }
@@ -116,10 +117,10 @@ window.isaacConsoleOpen = consoleOpen;                    // the drivers look at
 window.addEventListener('keydown', (ev) => {
   if (pageInputTarget(ev.target)) return;
   if ((ev.code === 'KeyF' || ev.code === 'KeyN') && consoleOpen()) return;
-  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
+  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !coopGuestActive() && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) toggleFullscreen().catch(() => {});
   // N flips the FPS readout (round 52c-e; unbound in the game's default keys); the key still reaches the game
-  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
+  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !coopGuestActive() && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) window.isaacEditFileMenu.toggleFps();
 });
 const mb = (n) => (n / 1048576).toFixed(1);
@@ -344,7 +345,7 @@ hooks.onModPackWait = (waiting) => {
 };
 hooks.onAudioReady = (A) => {
   audioOutput = A.outputGain;
-  audioOutput.gain.value = gameReady && !document.hidden ? 1 : 0;
+  audioOutput.gain.value = gameReady && !document.hidden && !coopGuestActive() ? 1 : 0;
   if (coopHost && typeof coopHost.syncAudio === 'function') coopHost.syncAudio();
 };
 // a single-file build answers with bytes, not URLs: the reader Worker would have
@@ -1155,7 +1156,7 @@ function readReadyState() {
 
 function readTouchState() {
   const ready = gameReady && !errorShown && !window.isaacDone;
-  const paper = modsMenu.isOpen() ? 'mods' : editMenu.isOpen() ? 'edit-file' : coopOpen() ? 'coop' : null;
+  const paper = coopGuestActive() ? 'coop-guest' : modsMenu.isOpen() ? 'mods' : editMenu.isOpen() ? 'edit-file' : coopOpen() ? 'coop' : null;
   const native = ready && !paper ? readReadyState() : null;
   const running = !!(native && native.run);
   let paused = false, twins = false, better = false, transit = false, cinematic = false;
@@ -1197,7 +1198,7 @@ function readTouchState() {
   // a cutscene playing (readReadyState's shell+8 == 3 with one loaded): a tap skips it
   const cutscene = !!(native && !native.run && typeof native.key === 'string' && native.key.startsWith('cutscene:'));
   return { ready, running, transit, cinematic, cutscene, paused, menu: paper || readMenuId(), twins, better,
-    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open };
+    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open || coopGuestActive() };
 }
 let readyCandidate = null;
 function checkReady() {
@@ -1470,7 +1471,7 @@ function syncCoopStreamSource() {
   }
 }
 function syncOnlineMenu() {
-  if (!coopMenu || !gameReady || errorShown) return;
+  if (!coopMenu || !gameReady || errorShown || coopGuestActive()) return;
   if (coopLaunchingRun) {
     if (coopInRun()) {
       coopLaunchingRun = false;
@@ -1588,19 +1589,46 @@ if (coopHost && typeof createCoopMenu === 'function') {
     onPlayNow: (args) => launchCoopRun(args),
     touch: () => touchLayer(),
     log: (line) => console.log(line),
-    onJoinCode: (code) => {
+    onJoinCode: (code, signalOverride = null) => {
+      if (typeof startCoopGuest !== 'function') return;
       if (coopHost) coopHost.stop();
-      const targetUrl = typeof coopInviteUrl === 'function' ? coopInviteUrl(code) : '';
-      if (location.protocol === 'about:' && typeof startCoopGuest === 'function') {
-        startCoopGuest({
-          code,
-          stage: $('stage'),
-          signalUrl: resolveSignalUrl(params),
-          touchPreferred: touchLayer(),
-        });
-      } else if (targetUrl) {
-        location.href = targetUrl;
+      if (activeCoopGuest) { try { activeCoopGuest.destroy(); } catch { /* gone */ } activeCoopGuest = null; }
+      if (coopMenu) coopMenu.close(null, false);
+      if (typeof window.isaacSetGuestPaused === 'function') window.isaacSetGuestPaused(true);
+      else window.isaacGuestPaused = true;
+      const amb = $('ambient');
+      if (amb) amb.hidden = true;
+      const A = moduleRef && moduleRef.isaacAudio;
+      if (A && A.master && A.master.gain) {
+        savedGuestAudioGain = A.master.gain.value;
+        A.master.gain.value = 0;
       }
+      if (audioOutput) audioOutput.gain.value = 0;
+      activeCoopGuest = startCoopGuest({
+        code,
+        stage: $('stage'),
+        signalUrl: (signalOverride && /^wss?:\/\//i.test(signalOverride)) ? signalOverride : resolveSignalUrl(params),
+        touchPreferred: touchLayer(),
+        onExitSolo: () => {
+          activeCoopGuest = null;
+          if (window.isaacCoopGuest) window.isaacCoopGuest = null;
+          if (canvas) canvas.hidden = false;
+          const A2 = moduleRef && moduleRef.isaacAudio;
+          if (A2 && A2.master && A2.master.gain && savedGuestAudioGain !== null) {
+            A2.master.gain.value = savedGuestAudioGain;
+            savedGuestAudioGain = null;
+          }
+          if (audioOutput) audioOutput.gain.value = gameReady && !document.hidden ? 1 : 0;
+          if (typeof window.isaacSetGuestPaused === 'function') window.isaacSetGuestPaused(false);
+          else window.isaacGuestPaused = false;
+          syncAmbient();
+          if (canvas) canvas.focus();
+          if (coopMenu && !errorShown) {
+            coopDismissedOnOnline = false;
+            coopMenu.open();
+          }
+        },
+      });
     },
     onExitScreen: () => {
       coopDismissedOnOnline = true;
@@ -1771,7 +1799,7 @@ window.isaacConsoleRow = { state: () => rowState, on: consoleOn, tend: tendConso
 // pad is theirs (the game is shown a resting pad), its d-pad or left stick, A and
 // B become the arrows, Enter and Escape. On the MODS screen, X opens the browser
 // (the game's own Y there turns a mod on or off).
-window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen() || coopOpen();
+window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen() || coopOpen() || coopGuestActive();
 const padKeys = typeof createPadKeys === 'function' ? createPadKeys() : null;
 let padSeen = false, padHadPaper = false, padWasMods = false;
 if (typeof window.addEventListener === 'function') {
@@ -1780,7 +1808,7 @@ if (typeof window.addEventListener === 'function') {
 const PAD_CODES = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', a: 'Enter', b: 'Escape' };
 setInterval(() => {
   const reader = window.isaacPadReader;
-  if (!padKeys || !reader || !gameReady || errorShown) return;
+  if (!padKeys || !reader || !gameReady || errorShown || coopGuestActive()) return;
   const paper = window.isaacPadCaptured();
   const onMods = !paper && readMenuId() === MODS_SCREEN && modsBrowsable();
   if (!paper && !padHadPaper && !onMods) {
@@ -1839,7 +1867,7 @@ window.isaacModsMenu = modsMenu;                          // the drivers look at
 // takes clicks and the wheel. (A touch layer, when there is one, routes its own.)
 const touchLayer = () => document.documentElement.classList.contains('isaac-touch');
 window.addEventListener('pointerdown', (ev) => {
-  if (ev.pointerType === 'touch' || ev.button !== 0 || touchLayer()) return;
+  if (coopGuestActive() || ev.pointerType === 'touch' || ev.button !== 0 || touchLayer()) return;
   if (modsMenu.inBrowser()) { modsMenu.tapClient(ev.clientX, ev.clientY); ev.preventDefault(); return; }
   const r = $('stage').getBoundingClientRect();
   if (!r.width) return;
@@ -2160,7 +2188,13 @@ window.isaacTouchSticks = {
   toggle: () => toggleTouchSticksLocked(),
   state: () => (touchControls && typeof touchControls.stickState === 'function' ? touchControls.stickState() : null),
 };
-window.addEventListener('pagehide', (ev) => { if (!ev.persisted) { touchControls.destroy(); if (coopHost) coopHost.stop(); } });
+window.addEventListener('pagehide', (ev) => {
+  if (!ev.persisted) {
+    touchControls.destroy();
+    if (coopHost) coopHost.stop();
+    if (activeCoopGuest) { try { activeCoopGuest.destroy(); } catch { /* gone */ } activeCoopGuest = null; }
+  }
+});
 
 // ---- another tab in front: the run waits on its pause paper -----------------------------
 // A hidden tab keeps the game on a slow tick (the yield's timer), so a run left
@@ -2183,8 +2217,8 @@ function pauseHiddenRun() {
   return true;
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) pauseHiddenRun();
-  if (audioOutput) audioOutput.gain.value = document.hidden || !gameReady ? 0 : 1;
+  if (document.hidden && !coopGuestActive()) pauseHiddenRun();
+  if (audioOutput) audioOutput.gain.value = document.hidden || !gameReady || coopGuestActive() ? 0 : 1;
 });
 
 // ---- a first visit starts at the title, not at two confirm screens (round 73).
