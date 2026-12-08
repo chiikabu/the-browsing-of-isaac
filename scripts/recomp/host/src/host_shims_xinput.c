@@ -112,3 +112,185 @@ void imp_xinput1_4__XInputSetState(CpuState *restrict cpu) {
     }
     cpu->EAX = XI_OK;
 }
+
+/* ---- Release 37: Native Real-Player Co-op Auto-Spawn (Issue #28) ---------
+ * Binary-verified sequence from Repentance's `addplayer` handler
+ * (0x0069205e..0x006920f5):
+ *   1. PlayerManager::SpawnCoopPlayer(Game + 0x1baa8, playerType) (0x009b9cd0)
+ *      -> returns a real full EntityPlayer* (NEVER a co-op baby ghost, works in
+ *      Room 1 AND mid-run drop-in, zero debug console / achievement penalty).
+ *   2. EntityPlayer::SetControllerIndex(ep, slot, 0) (0x007a6450)
+ *      -> binds directly to XInput controller slot 1..3.
+ *   3. Position ep at P0's safe walkable coordinates ([+0x33c/+0x340]).
+ *   4. HUD::AssignPlayerHUDs(Game + 0x1da04) (0x009a8620).
+ *   5. EntityPlayer post-spawn refresh (0x007bc740). */
+#define COOP_GAME_PTR_VA    0x00c71678u
+#define COOP_INPUT_MGR_VA   0x00c57b18u
+#define COOP_PAD_VTABLE_VA  0x00b82c80u
+#define COOP_PM_OFF         0x1baa8u
+#define COOP_HUD_OFF        0x1da04u
+#define COOP_FRAME_OFF      0x264f8u
+#define COOP_POS_X_OFF      0x33cu
+#define COOP_POS_Y_OFF      0x340u
+#define COOP_CTRL_OFF       0x1618u
+#define COOP_SPAWN_VA       0x009b9cd0u
+#define COOP_SET_CTRL_VA    0x007a6450u
+#define COOP_HUD_ASSIGN_VA  0x009a8620u
+#define COOP_POST_SPAWN_VA  0x007bc740u
+
+static uint8_t  g_coop_spawn_pending[4];
+static int32_t  g_coop_spawn_type[4];
+static int      g_coop_spawn_any;
+
+/* Resolve XInput slot (0..3) -> InputManager's live InputDevice::controllerIndex
+ * ([obj + 0x0c], verified at 0x004176f0) by matching InputDeviceGamepad's name
+ * ([obj + 0x378], verified at 0x00a224a0) == "XInput Controller <slot+1>".
+ * Returns -1 if InputManager's hot-plug scan has not yet registered that XInput
+ * controller (preventing Repentance's "Controller Disconnected!" pause modal AND
+ * handling both Keyboard Host [slot 1 -> ctrl 1] and Gamepad Host [slot 1 -> ctrl 2]). */
+static int32_t coop_resolve_controller_index(int xinput_slot) {
+    if (xinput_slot < 0 || xinput_slot > 3) return -1;
+    uint32_t b = isaac_r32(COOP_INPUT_MGR_VA + 8u);
+    uint32_t e = isaac_r32(COOP_INPUT_MGR_VA + 0xcu);
+    if (!b || e <= b || ((e - b) & 7u) || (e - b) > 32u * 8u) return -1;
+    if (!isaac_is_guest_range(b, e - b)) return -1;
+    char want[24];
+    memcpy(want, "XInput Controller 1", 20u);
+    want[18] = (char)('1' + xinput_slot);
+    for (uint32_t p = b; p < e; p += 8u) {
+        uint32_t obj = isaac_r32(p);
+        if (!obj || !isaac_is_guest_range(obj, 0x37cu)) continue;
+        if (isaac_r32(obj) != COOP_PAD_VTABLE_VA) continue;
+        uint32_t name_va = isaac_r32(obj + 0x378u);
+        if (!name_va || !isaac_is_guest_range(name_va, 20u)) continue;
+        if (memcmp(isaac_g(name_va), want, 20u) == 0)
+            return (int32_t)isaac_r32(obj + 0x0cu);
+    }
+    return -1;
+}
+
+static uint32_t coop_live_game(uint32_t *out_pb, uint32_t *out_pe, uint32_t *out_p0) {
+    uint32_t game = isaac_r32(COOP_GAME_PTR_VA);
+    if (!game || !isaac_is_guest_range(game, COOP_FRAME_OFF + 4u)) return 0u;
+    uint32_t frame = isaac_r32(game + COOP_FRAME_OFF);
+    if (frame < 2u) return 0u;
+    uint32_t pb = isaac_r32(game + COOP_PM_OFF);
+    uint32_t pe = isaac_r32(game + COOP_PM_OFF + 4u);
+    if (!pb || pe <= pb || ((pe - pb) & 3u) || (pe - pb) > 64u * 4u) return 0u;
+    if (!isaac_is_guest_range(pb, pe - pb)) return 0u;
+    uint32_t p0 = isaac_r32(pb);
+    if (!p0 || !isaac_is_guest_range(p0, COOP_CTRL_OFF + 4u)) return 0u;
+    if (out_pb) *out_pb = pb;
+    if (out_pe) *out_pe = pe;
+    if (out_p0) *out_p0 = p0;
+    return game;
+}
+
+int isaac_coop_in_run(void) {
+    return coop_live_game(NULL, NULL, NULL) != 0u ? 1 : 0;
+}
+
+int isaac_coop_slot_active(int slot) {
+    if (slot < 0 || slot > 3) return 0;
+    uint32_t pb = 0u, pe = 0u;
+    if (!coop_live_game(&pb, &pe, NULL)) return 0;
+    int32_t want_ctrl = (slot == 0) ? 0 : coop_resolve_controller_index(slot);
+    if (slot > 0 && want_ctrl < 0) return 0;
+    for (uint32_t p = pb; p < pe; p += 4u) {
+        uint32_t ep = isaac_r32(p);
+        if (!ep || !isaac_is_guest_range(ep, COOP_CTRL_OFF + 4u)) continue;
+        if ((int32_t)isaac_r32(ep + COOP_CTRL_OFF) == want_ctrl) return 1;
+    }
+    return 0;
+}
+
+int isaac_coop_queue_spawn(int player_type, int controller_slot) {
+    if (controller_slot < 1 || controller_slot > 3) return 0;
+    if (player_type < 0 || player_type > 255) return 0;
+    g_coop_spawn_type[controller_slot] = (int32_t)player_type;
+    g_coop_spawn_pending[controller_slot] = 1u;
+    g_coop_spawn_any = 1;
+    return 1;
+}
+
+/* Called once per presented frame from imp_gdi32__SwapBuffers; 1-branch no-op
+ * when nothing is queued (zero solo overhead). */
+void isaac_coop_drain_spawns(CpuState *restrict cpu) {
+    static int in_drain;
+    if (!g_coop_spawn_any || !cpu || in_drain) return;
+    uint32_t pb = 0u, pe = 0u, p0 = 0u;
+    uint32_t game = coop_live_game(&pb, &pe, &p0);
+    if (!game) return;
+    in_drain = 1;
+    for (int slot = 1; slot <= 3; ++slot) {
+        if (!g_coop_spawn_pending[slot]) continue;
+        /* Wait until InputManager's hot-plug scan has registered "XInput Controller <slot+1>"
+         * so Repentance never triggers the "Controller Disconnected!" pause modal. */
+        int32_t dev_ctrl = coop_resolve_controller_index(slot);
+        if (dev_ctrl < 0) continue;
+        if (isaac_coop_slot_active(slot)) {
+            g_coop_spawn_pending[slot] = 0u;
+            continue;
+        }
+        if (!coop_live_game(&pb, &pe, &p0)) break;
+        uint32_t nplayers = (pe - pb) >> 2;
+        if (nplayers >= 4u) {
+            g_coop_spawn_pending[slot] = 0u;
+            isaac_log("[isaac][coop] skipping spawn for slot %d: already at %u players", slot, nplayers);
+            continue;
+        }
+        int32_t ptype = g_coop_spawn_type[slot];
+        g_coop_spawn_pending[slot] = 0u;
+
+        /* 1. PlayerManager::SpawnCoopPlayer(pm, playerType) -- __thiscall, ret 4 */
+        CpuState sub = *cpu;
+        sub.FS_OFFSET = ISAAC_TEB_VA;
+        sub.ECX = game + COOP_PM_OFF;
+        sub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+        sub.ESP -= 4u; isaac_w32(sub.ESP, (uint32_t)ptype);
+        sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+        isaac_guest_call(COOP_SPAWN_VA, &sub);
+        uint32_t ep = sub.EAX;
+        if (!ep || !isaac_is_guest_range(ep, COOP_CTRL_OFF + 4u)) {
+            isaac_log("[isaac][coop] SpawnCoopPlayer(type=%d, slot=%d) returned 0x%08x", (int)ptype, slot, ep);
+            continue;
+        }
+
+        /* 2. EntityPlayer::SetControllerIndex(ep, dev_ctrl, 0) -- __thiscall, ret 8 */
+        sub = *cpu;
+        sub.FS_OFFSET = ISAAC_TEB_VA;
+        sub.ECX = ep;
+        sub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+        sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+        sub.ESP -= 4u; isaac_w32(sub.ESP, (uint32_t)dev_ctrl);
+        sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+        isaac_guest_call(COOP_SET_CTRL_VA, &sub);
+
+        /* 3. Place new player at P0's safe standing coordinates (never clips walls/pits). */
+        isaac_w32(ep + COOP_POS_X_OFF, isaac_r32(p0 + COOP_POS_X_OFF));
+        isaac_w32(ep + COOP_POS_Y_OFF, isaac_r32(p0 + COOP_POS_Y_OFF));
+
+        /* 4. HUD::AssignPlayerHUDs(Game + 0x1da04) -- __thiscall, ret */
+        sub = *cpu;
+        sub.FS_OFFSET = ISAAC_TEB_VA;
+        sub.ECX = game + COOP_HUD_OFF;
+        sub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+        sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+        isaac_guest_call(COOP_HUD_ASSIGN_VA, &sub);
+
+        /* 5. EntityPlayer post-spawn cache refresh -- __thiscall, ret */
+        sub = *cpu;
+        sub.FS_OFFSET = ISAAC_TEB_VA;
+        sub.ECX = ep;
+        sub.ESP = (cpu->ESP - 0x1000u) & ~0xFu;
+        sub.ESP -= 4u; isaac_w32(sub.ESP, 0u);
+        isaac_guest_call(COOP_POST_SPAWN_VA, &sub);
+
+        uint32_t after_n = nplayers + 1u;
+        if (coop_live_game(&pb, &pe, NULL)) after_n = (pe - pb) >> 2;
+        isaac_log("[isaac][coop] spawned real EntityPlayer 0x%08x (type=%d) on slot %d (ctrl=%d, players=%u)",
+                  ep, (int)ptype, slot, (int)dev_ctrl, after_n);
+    }
+    g_coop_spawn_any = (g_coop_spawn_pending[1] | g_coop_spawn_pending[2] | g_coop_spawn_pending[3]) ? 1 : 0;
+    in_drain = 0;
+}

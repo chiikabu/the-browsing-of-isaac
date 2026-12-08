@@ -10,8 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { createSignalServer, normalizeCode, generateCode, encodeWsFrame } from '../scripts/recomp/coop/signal_server.mjs';
 import {
   DEFAULT_SIGNAL_URL, normalizeCoopCode, coopInviteUrl, resolveSignalUrl, isNewerSeq,
+  COOP_CHARACTERS, findCoopCharacter,
   encodePadPacket, decodePadPacket, encodeRumblePacket, decodeRumblePacket,
-  encodePingPacket, decodePingPacket, NEUTRAL_PAD, keyboardToXInput, mergeXInput,
+  encodePingPacket, decodePingPacket, encodePickPacket, decodePickPacket,
+  encodeStatePacket, decodeStatePacket, NEUTRAL_PAD, keyboardToXInput, mergeXInput,
   createVirtualPadRegistry, adaptiveVideoBitrate, mungeSdp,
 } from '../scripts/recomp/web/coop.mjs';
 import { XI } from '../scripts/recomp/web/gamepad.mjs';
@@ -437,4 +439,33 @@ test('Release 36 co-op engine & web contracts: no HTML dialog/badge, crisp low-l
 
   assert.ok(html.includes('id="clearrun-btn"'), 'play.html provides Clear saved run recovery button');
   assert.ok(play.includes('offerClearRun()') && play.includes('window.isaacClearSavedRuns = clearSavedRuns'), 'play.mjs exposes Issue #31 clear-run safeguard');
+});
+
+test('Release 37 character catalog and PKT_PICK / PKT_STATE DataChannel codecs round-trip cleanly', () => {
+  assert.equal(COOP_CHARACTERS.length, 34, '17 normal + 17 tainted playable characters');
+  assert.equal(COOP_CHARACTERS.filter((c) => !c.tainted).length, 17);
+  assert.equal(COOP_CHARACTERS.filter((c) => c.tainted).length, 17);
+  assert.equal(findCoopCharacter(0).name, 'ISAAC');
+  assert.equal(findCoopCharacter(7).name, 'AZAZEL');
+  assert.equal(findCoopCharacter(31).name, 'T. LOST');
+  assert.equal(findCoopCharacter(31).tainted, true);
+  assert.equal(findCoopCharacter(999).id, 0, 'unknown PlayerType falls back to Isaac');
+
+  const pickBuf = encodePickPacket(31, 3);
+  assert.equal(pickBuf.byteLength, 3);
+  assert.deepEqual(decodePickPacket(pickBuf), { charId: 31, ready: true, spawn: true, flags: 3 });
+  assert.equal(decodePickPacket(encodePadPacket(1, NEUTRAL_PAD)), null, 'rejects non-PKT_PICK packets');
+
+  const stateBuf = encodeStatePacket(2, 1, 7);
+  assert.equal(stateBuf.byteLength, 4);
+  assert.deepEqual(decodeStatePacket(stateBuf), { mode: 2, slotActive: true, hostCharId: 7 });
+  assert.equal(decodeStatePacket(pickBuf), null, 'rejects non-PKT_STATE packets');
+
+  const coop = webSrc('coop.mjs');
+  const menu = webSrc('coop_menu.mjs');
+  assert.ok(!menu.includes(']]>'), 'coop_menu.mjs has no CDATA terminator for SVG embedding');
+  assert.ok(coop.includes('setOverlaySource') && coop.includes('replaceTrack'), 'coop.mjs swaps overlay track live during lobby');
+  assert.ok(coop.includes('pc.addTrack(activeVideo, stream)'), 'video and audio share one MediaStream so audio ontrack never blanks lobby video');
+  assert.ok(coop.includes('srcCanvas.captureStream(15)'), '2D lobby canvas captures continuous 15 fps frames for instant keyframe delivery');
+  assert.ok(coop.includes('Promise.all(swaps).finally('), 'old overlay stream tracks stop only after replaceTrack completes');
 });

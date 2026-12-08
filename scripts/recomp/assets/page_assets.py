@@ -513,6 +513,91 @@ def build_browser(bundle_dir: str, out_dir: str) -> tuple[dict[str, bytes], dict
             ar.close()
 
 
+ONLINE_ANM2 = "gfx/ui/main menu/onlinelobby.anm2"
+ONLINE_LOBBY_PNG = "gfx/ui/main menu/online_lobby.png"
+ONLINE_CHARS_PNG = "gfx/ui/main menu/OnlineLobbyCharacters.png"
+# Compact sprite atlas cropped from Repentance+'s native online_lobby.png:
+# (dest_x, dest_y, src_x, src_y, w, h)
+ONLINE_CROPS = {
+    "card": (0, 0, 0, 208, 96, 96),
+    "ready": (96, 0, 96, 240, 96, 64),
+    "p1": (192, 0, 96, 208, 32, 16),
+    "p2": (192, 16, 96, 224, 32, 16),
+    "p3": (192, 32, 128, 208, 32, 16),
+    "p4": (192, 48, 128, 224, 32, 16),
+    "arrowL": (96, 64, 288, 32, 16, 32),
+    "arrowR": (112, 64, 304, 32, 16, 32),
+    "swap": (128, 64, 384, 32, 32, 32),
+    "bar1": (160, 64, 320, 64, 16, 16),
+    "bar2": (176, 64, 336, 64, 16, 16),
+    "bar3": (192, 64, 352, 64, 16, 16),
+    "readyBig": (0, 96, 192, 256, 176, 48),
+    "back": (176, 96, 208, 424, 64, 64),
+}
+
+
+def build_online(bundle_dir: str, out_dir: str) -> tuple[dict[str, bytes], dict | None]:
+    """Repentance+ Steam Online Lobby sprites & all 36 character portraits (R37 #28)."""
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+    read, opened = _hud_reader(bundle_dir)
+    try:
+        anm2 = read(ONLINE_ANM2)
+        lobby_raw = read(ONLINE_LOBBY_PNG)
+        chars_raw = read(ONLINE_CHARS_PNG)
+        if not (anm2 and lobby_raw and chars_raw):
+            return {}, None
+        src_lobby = Image.open(io.BytesIO(lobby_raw)).convert("RGBA")
+        atlas = Image.new("RGBA", (240, 160), (0, 0, 0, 0))
+        rects: dict[str, list[int]] = {}
+        for name, (dx, dy, sx, sy, w, h) in ONLINE_CROPS.items():
+            if sx + w <= src_lobby.width and sy + h <= src_lobby.height:
+                atlas.alpha_composite(src_lobby.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+                rects[name] = [dx, dy, w, h]
+        buf_lobby = io.BytesIO()
+        atlas.save(buf_lobby, format="PNG", optimize=True)
+        # Re-save character portraits sheet cleanly optimized (lossless)
+        chars_im = Image.open(io.BytesIO(chars_raw)).convert("RGBA")
+        buf_chars = io.BytesIO()
+        chars_im.save(buf_chars, format="PNG", optimize=True)
+        chars_bytes = buf_chars.getvalue() if len(buf_chars.getvalue()) < len(chars_raw) else chars_raw
+
+        # Parse exact 36 character frame crops + pivots from onlinelobby.anm2 PlayerInfo
+        root = ET.fromstring(anm2)
+        char_frames: list[list[int]] = []
+        layers = {l.get("Id"): l.get("Name") for l in root.findall(".//Layer")}
+        for anim in root.findall(".//Animation"):
+            if anim.get("Name") != "PlayerInfo":
+                continue
+            for la in anim.findall(".//LayerAnimation"):
+                if layers.get(la.get("LayerId")) != "Player_Character":
+                    continue
+                for fr in la.findall("Frame"):
+                    char_frames.append([
+                        int(fr.get("XCrop") or 0), int(fr.get("YCrop") or 0),
+                        int(fr.get("Width") or 0), int(fr.get("Height") or 0),
+                        int(fr.get("XPivot") or 0), int(fr.get("YPivot") or 0),
+                    ])
+        written = {
+            "online_lobby.png": buf_lobby.getvalue(),
+            "online_chars.png": chars_bytes,
+        }
+        os.makedirs(out_dir, exist_ok=True)
+        for fname, data in written.items():
+            with open(os.path.join(out_dir, fname), "wb") as f:
+                f.write(data)
+        meta = {
+            "sheet": "online_lobby.png",
+            "chars": "online_chars.png",
+            "rects": rects,
+            "charFrames": char_frames,
+        }
+        return written, meta
+    finally:
+        for ar in opened:
+            ar.close()
+
+
 def entry_bytes(ar: A.Archive, path: str) -> bytes:
     e = ar.by_key.get(A.key_of(A.resource_key(path)))
     if e is None:
@@ -641,6 +726,8 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
     written.update(build_hud(bundle_dir, out_dir))
     browser_files, browser = build_browser(bundle_dir, out_dir)
     written.update(browser_files)
+    online_files, online = build_online(bundle_dir, out_dir)
+    written.update(online_files)
     snd = lambda wav_name: sound_files.get(wav_name, wav_name)
     menu = {
         "format": "isaac-page-assets-1",
@@ -660,6 +747,8 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
     }
     if browser:
         menu["browser"] = browser
+    if online:
+        menu["online"] = online
     mj = (json.dumps(menu, indent=1) + "\n").encode()
     with open(os.path.join(out_dir, "menu.json"), "wb") as f:
         f.write(mj)

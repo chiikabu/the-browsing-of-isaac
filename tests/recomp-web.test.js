@@ -1469,7 +1469,7 @@ test('R36 #36: compilePortableWasm catches compileStreaming ReadableStream error
   assert.equal(elements.get('error').hidden, true, 'page recovers cleanly without showing error panel');
 });
 
-test('R36 #28/#37: coop_menu.mjs Isaac parchment Multiplayer Tab, zero ESC button, and pad/log fixes', async () => {
+test('R37 #28/#37: coop_menu.mjs Steam-style 4P lobby, 0-frame Steam-error elimination, zero ESC button, and pad/log fixes', async () => {
   const { extractCoopCode, sanitizeJoinDraft, buildCoopMenuModel } = await import('../scripts/recomp/web/coop_menu.mjs');
 
   assert.equal(extractCoopCode('ab3k9p'), 'AB3K9P');
@@ -1480,31 +1480,53 @@ test('R36 #28/#37: coop_menu.mjs Isaac parchment Multiplayer Tab, zero ESC butto
   assert.equal(sanitizeJoinDraft('ab-3!'), 'AB3');
 
   const idle = buildCoopMenuModel({ snap: { hosting: false, connecting: false, fps: 60, peers: [] }, joinCode: 'AB3K' });
-  assert.equal(idle.title, 'ONLINE MULTIPLAYER');
-  assert.deepEqual(idle.rows.map((r) => r.id), ['host', 'join', 'quality', 'back']);
-  assert.equal(idle.rows[1].label, 'JOIN CODE: AB3K');
-  assert.equal(idle.rows[2].note, '60 FPS');
+  assert.equal(idle.mode, 'idle');
+  assert.equal(idle.title, 'MULTIPLAYER');
+  assert.deepEqual(idle.rows.map((r) => r.id), ['host', 'join', 'back']);
+  assert.equal(idle.rows[1].label, 'JOIN: AB3K');
 
   const hosted = buildCoopMenuModel({
     snap: {
       hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60,
       peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 14.2 }],
     },
+    slots: [
+      { idx: 0, tainted: false, ready: true },
+      { idx: 7, tainted: false, ready: true },
+      { idx: 0, tainted: false, ready: false },
+      { idx: 0, tainted: false, ready: false },
+    ],
   });
-  assert.equal(hosted.codeBanner, 'CODE:  A B 3 K 9 P');
-  assert.deepEqual(hosted.roster, ['P1 HOST', 'P2 14MS', 'P3 OPEN', 'P4 OPEN']);
-  assert.deepEqual(hosted.rows.map((r) => r.id), ['copy-link', 'copy-code', 'quality', 'kick:p2', 'stop', 'back']);
+  assert.equal(hosted.mode, 'lobby');
+  assert.equal(hosted.codeBanner, 'PARTY  A B 3 K 9 P');
+  assert.equal(hosted.cards.length, 4);
+  assert.equal(hosted.cards[0].host, true);
+  assert.equal(hosted.cards[0].character.name, 'ISAAC');
+  assert.equal(hosted.cards[0].ready, true);
+  assert.equal(hosted.cards[1].occupied, true);
+  assert.equal(hosted.cards[1].character.name, 'AZAZEL');
+  assert.equal(hosted.cards[1].rttMs, 14);
+  assert.equal(hosted.cards[1].ready, true);
+  assert.equal(hosted.cards[2].occupied, false);
+  assert.equal(hosted.cards[3].occupied, false);
 
   // Structural invariants across play.mjs, play.html, boot_web.mjs
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
   const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
   const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
   assert.ok(play.includes('const ONLINE_SCREEN = 19;'), 'Multiplayer tab binds to ONLINE_SCREEN = 19');
-  assert.ok(play.includes('createCoopMenu({'), 'play.mjs uses Isaac parchment coop_menu.mjs');
+  assert.ok(play.includes('pendingMenuContains(ONLINE_SCREEN)'), 'play.mjs intercepts pending ONLINE_SCREEN=19 before first OnlineMenu paint');
+  assert.ok(play.includes('syncOnlineMenu();'), 'play.mjs runs syncOnlineMenu synchronously inside hooks.onPresent');
+  assert.ok(play.includes('coopMenu.preload()'), 'play.mjs preloads coopMenu art on gameReady');
+  assert.ok(play.includes('coopHost.setOverlaySource('), 'play.mjs streams live 4P lobby canvas to guests');
+  assert.ok(play.includes('_isaac_coop_queue_spawn') && play.includes('_isaac_coop_slot_active') && play.includes('_isaac_coop_in_run'),
+    'play.mjs wires native R37 real-player auto-spawn exports');
+  assert.ok(play.includes('createCoopMenu({'), 'play.mjs uses Steam-style coop_menu.mjs');
   assert.ok(!play.includes('coopTag') && !play.includes('coop-dialog') && !play.includes('coop-badge'),
     'ZERO ESC pause menu co-op tag, ZERO dark HTML dialog, ZERO floating badge');
   assert.ok(!html.includes('#coop-dialog') && !html.includes('#coop-badge'), 'play.html has zero dark dialog or floating badge CSS');
   assert.ok(html.includes('#coop-video') && html.includes('image-rendering: pixelated'), 'play.html styles guest video pixel-crisp');
+  assert.ok(html.includes('#coop-guest-hud.is-idle') && html.includes('#coop-guest-picker'), 'play.html styles auto-hiding top-center guest pill and mid-run picker');
   assert.ok(play.includes('if (coopHost && typeof coopHost.onPresent === \'function\') coopHost.onPresent();'),
     'play.mjs wires coopHost.onPresent() synchronously inside hooks.onPresent');
   assert.ok(boot.includes('if (hasRemote) padIdleFrame = -1;'), 'boot_web.mjs bypasses padIdleFrame when remote guests are attached');

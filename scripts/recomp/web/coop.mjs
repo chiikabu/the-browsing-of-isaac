@@ -25,6 +25,52 @@ const PKT_PAD = 1;
 const PKT_RUMBLE = 2;
 const PKT_PING = 3;
 const PKT_PONG = 4;
+const PKT_PICK = 5;
+const PKT_STATE = 6;
+
+// All 34 playable Repentance+ characters mapped to native PlayerType IDs and
+// OnlineLobbyCharacters.png frame indices (1..17 Normal, 19..35 Tainted).
+export const COOP_CHARACTERS = Object.freeze([
+  { id: 0,  name: 'ISAAC',         frame: 1,  tainted: false },
+  { id: 1,  name: 'MAGDALENE',     frame: 2,  tainted: false },
+  { id: 2,  name: 'CAIN',          frame: 3,  tainted: false },
+  { id: 3,  name: 'JUDAS',         frame: 4,  tainted: false },
+  { id: 4,  name: '???',           frame: 5,  tainted: false },
+  { id: 5,  name: 'EVE',           frame: 6,  tainted: false },
+  { id: 6,  name: 'SAMSON',        frame: 7,  tainted: false },
+  { id: 7,  name: 'AZAZEL',        frame: 8,  tainted: false },
+  { id: 8,  name: 'LAZARUS',       frame: 9,  tainted: false },
+  { id: 9,  name: 'EDEN',          frame: 10, tainted: false },
+  { id: 10, name: 'THE LOST',      frame: 11, tainted: false },
+  { id: 13, name: 'LILITH',        frame: 12, tainted: false },
+  { id: 14, name: 'KEEPER',        frame: 13, tainted: false },
+  { id: 15, name: 'APOLLYON',      frame: 14, tainted: false },
+  { id: 16, name: 'THE FORGOTTEN', frame: 15, tainted: false },
+  { id: 18, name: 'BETHANY',       frame: 16, tainted: false },
+  { id: 19, name: 'JACOB & ESAU',  frame: 17, tainted: false },
+  { id: 21, name: 'T. ISAAC',      frame: 19, tainted: true },
+  { id: 22, name: 'T. MAGDALENE',  frame: 20, tainted: true },
+  { id: 23, name: 'T. CAIN',       frame: 21, tainted: true },
+  { id: 24, name: 'T. JUDAS',      frame: 22, tainted: true },
+  { id: 25, name: 'T. ???',        frame: 23, tainted: true },
+  { id: 26, name: 'T. EVE',        frame: 24, tainted: true },
+  { id: 27, name: 'T. SAMSON',     frame: 25, tainted: true },
+  { id: 28, name: 'T. AZAZEL',     frame: 26, tainted: true },
+  { id: 29, name: 'T. LAZARUS',    frame: 27, tainted: true },
+  { id: 30, name: 'T. EDEN',       frame: 28, tainted: true },
+  { id: 31, name: 'T. LOST',       frame: 29, tainted: true },
+  { id: 32, name: 'T. LILITH',     frame: 30, tainted: true },
+  { id: 33, name: 'T. KEEPER',     frame: 31, tainted: true },
+  { id: 34, name: 'T. APOLLYON',   frame: 32, tainted: true },
+  { id: 35, name: 'T. FORGOTTEN',  frame: 33, tainted: true },
+  { id: 36, name: 'T. BETHANY',    frame: 34, tainted: true },
+  { id: 37, name: 'T. JACOB',      frame: 35, tainted: true },
+]);
+
+export function findCoopCharacter(id) {
+  const n = Number(id);
+  return COOP_CHARACTERS.find((c) => c.id === n) || COOP_CHARACTERS[0];
+}
 
 // ---- pure helpers (unit-testable without DOM / WebRTC) -------------------------
 
@@ -130,6 +176,44 @@ export function decodePingPacket(raw) {
   const kind = dv.getUint8(0);
   if (kind !== PKT_PING && kind !== PKT_PONG) return null;
   return { pong: kind === PKT_PONG, ts: dv.getFloat64(1, true) };
+}
+
+export function encodePickPacket(charId, flags = 0) {
+  const buf = new ArrayBuffer(3);
+  const dv = new DataView(buf);
+  dv.setUint8(0, PKT_PICK);
+  dv.setUint8(1, (charId | 0) & 0xff);
+  dv.setUint8(2, (flags | 0) & 0xff);
+  return buf;
+}
+
+export function decodePickPacket(raw) {
+  const buf = raw instanceof ArrayBuffer ? raw : (ArrayBuffer.isView(raw) ? raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) : null);
+  if (!buf || buf.byteLength < 3) return null;
+  const dv = new DataView(buf);
+  if (dv.getUint8(0) !== PKT_PICK) return null;
+  const flags = dv.getUint8(2);
+  return { charId: dv.getUint8(1), ready: !!(flags & 1), spawn: !!(flags & 2), flags };
+}
+
+// Host -> Guest session state packet:
+// mode: 0 = menu/idle, 1 = 4P Steam-style lobby, 2 = active run
+export function encodeStatePacket(mode, slotActive, hostCharId = 0) {
+  const buf = new ArrayBuffer(4);
+  const dv = new DataView(buf);
+  dv.setUint8(0, PKT_STATE);
+  dv.setUint8(1, (mode | 0) & 0xff);
+  dv.setUint8(2, slotActive ? 1 : 0);
+  dv.setUint8(3, (hostCharId | 0) & 0xff);
+  return buf;
+}
+
+export function decodeStatePacket(raw) {
+  const buf = raw instanceof ArrayBuffer ? raw : (ArrayBuffer.isView(raw) ? raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) : null);
+  if (!buf || buf.byteLength < 4) return null;
+  const dv = new DataView(buf);
+  if (dv.getUint8(0) !== PKT_STATE) return null;
+  return { mode: dv.getUint8(1), slotActive: dv.getUint8(2) !== 0, hostCharId: dv.getUint8(3) };
 }
 
 // Adaptive per-peer video bitrate (bps) for crisp 960x540 pixel art across 1..3 guests.
@@ -498,6 +582,9 @@ export function createCoopHost(opts) {
     getAudio = () => null,
     virtualPads,
     onWakePads = () => {},
+    onPeerPad = null,
+    onPeerPick = null,
+    getPeerState = null,
     log = (line) => console.log(line),
   } = opts;
 
@@ -509,6 +596,11 @@ export function createCoopHost(opts) {
   let mediaStream = null;
   let videoTrack = null;
   let manualFrame = false;
+  let overlayStream = null;
+  let overlayTrack = null;
+  let overlayManual = false;
+  let overlayCanvas = null;
+  let forceOverlayFrame = false;
   let presentParity = false;
   let forceNextPresent = false;
   let audioDest = null;
@@ -594,9 +686,129 @@ export function createCoopHost(opts) {
     return mediaStream;
   }
 
+  function stopStreamTracks(s) {
+    if (!s) return;
+    for (const t of s.getTracks()) { try { t.stop(); } catch { /* gone */ } }
+  }
+
+  function stopOverlayStream() {
+    const old = overlayStream;
+    overlayStream = null;
+    overlayTrack = null;
+    overlayManual = false;
+    overlayCanvas = null;
+    forceOverlayFrame = false;
+    stopStreamTracks(old);
+  }
+
+  // Swap peers' video sender to stream the live 960x540 Steam-style 4P Lobby canvas
+  // while in the lobby, then swap cleanly back to zero-copy WebGL2 #canvas during gameplay.
+  let overlayTick = 0;
+  function setOverlaySource(srcCanvas) {
+    if (srcCanvas === overlayCanvas) return;
+    const prevStream = overlayStream;
+    overlayStream = null;
+    overlayTrack = null;
+    overlayManual = false;
+    overlayCanvas = null;
+    forceOverlayFrame = false;
+    overlayTick = 0;
+
+    if (!srcCanvas) {
+      const swaps = [];
+      for (const rec of peers.values()) {
+        if (rec.videoSender && videoTrack && typeof rec.videoSender.replaceTrack === 'function') {
+          swaps.push(rec.videoSender.replaceTrack(videoTrack).catch(() => {}));
+        }
+      }
+      forceNextPresent = true;
+      Promise.all(swaps).finally(() => {
+        stopStreamTracks(prevStream);
+        forceNextPresent = true;
+      });
+      return;
+    }
+    if (typeof srcCanvas.captureStream !== 'function') {
+      stopStreamTracks(prevStream);
+      return;
+    }
+    // 2D lobby canvas has no WebGL preserveDrawingBuffer hazard: prefer continuous 15 fps
+    // capture so WebRTC always receives a fresh keyframe as soon as ICE/DTLS connects.
+    let s = null, t = null, man = false;
+    try {
+      s = srcCanvas.captureStream(15);
+      t = s.getVideoTracks()[0] || null;
+      man = false;
+    } catch { /* fallback to manual */ }
+    if (!t) {
+      stopStreamTracks(s);
+      s = null;
+      try {
+        const s0 = srcCanvas.captureStream(0);
+        const t0 = s0.getVideoTracks()[0] || null;
+        if (t0 && typeof t0.requestFrame === 'function') { s = s0; t = t0; man = true; }
+        else stopStreamTracks(s0);
+      } catch { /* unavailable */ }
+    }
+    if (!t) {
+      stopStreamTracks(prevStream);
+      return;
+    }
+    try { t.contentHint = 'detail'; } catch { /* optional */ }
+    overlayStream = s;
+    overlayTrack = t;
+    overlayManual = man;
+    overlayCanvas = srcCanvas;
+    forceOverlayFrame = true;
+    const swaps = [];
+    for (const rec of peers.values()) {
+      if (rec.videoSender && typeof rec.videoSender.replaceTrack === 'function') {
+        swaps.push(rec.videoSender.replaceTrack(t).catch(() => {}));
+      }
+    }
+    Promise.all(swaps).finally(() => {
+      stopStreamTracks(prevStream);
+      if (overlayTrack === t && typeof t.requestFrame === 'function') {
+        try { t.requestFrame(); } catch { /* not ready */ }
+      }
+    });
+    if (typeof t.requestFrame === 'function') {
+      try { t.requestFrame(); } catch { /* not ready */ }
+    }
+  }
+
+  function notifyOverlayFrame() {
+    if (!overlayTrack || !peers.size) return;
+    forceOverlayFrame = true;
+    if (typeof overlayTrack.requestFrame === 'function') {
+      try { overlayTrack.requestFrame(); } catch { /* ended */ }
+    }
+  }
+
+  function sendPeerState(rec) {
+    if (!rec || !rec.dc || rec.dc.readyState !== 'open' || typeof getPeerState !== 'function') return;
+    try {
+      const info = getPeerState(rec.slot, rec.id);
+      if (!info) return;
+      rec.dc.send(encodeStatePacket(info.mode | 0, !!info.slotActive, info.hostCharId | 0));
+    } catch { /* closing */ }
+  }
+
+  function broadcastState() {
+    for (const rec of peers.values()) sendPeerState(rec);
+  }
+
   // Hot-path frame capture invoked synchronously by hooks.onPresent (zero-cost when idle).
   function onPresent() {
-    if (!manualFrame || !videoTrack || !peers.size) return;
+    if (!peers.size) return;
+    if (overlayTrack) {
+      if (typeof overlayTrack.requestFrame === 'function' && (forceOverlayFrame || (overlayManual && ((overlayTick++ & 3) === 0)))) {
+        forceOverlayFrame = false;
+        try { overlayTrack.requestFrame(); } catch { /* ended */ }
+      }
+      return;
+    }
+    if (!manualFrame || !videoTrack) return;
     if (forceNextPresent) {
       forceNextPresent = false;
       presentParity = false;
@@ -719,12 +931,16 @@ export function createCoopHost(opts) {
     onWakePads();
     notify();
 
-    for (const track of stream.getTracks()) {
-      const sender = pc.addTrack(track, stream);
-      if (track.kind === 'video') {
-        rec.videoSender = sender;
-        applyVideoSenderParams(sender, peers.size, fps);
-      }
+    const activeVideo = overlayTrack || videoTrack;
+    if (activeVideo) {
+      // Always bind video and audio to the same MediaStream (`stream`) so the Guest's
+      // audio ontrack event never replaces the video MediaStream with an audio-only one.
+      const sender = pc.addTrack(activeVideo, stream);
+      rec.videoSender = sender;
+      applyVideoSenderParams(sender, peers.size, fps);
+    }
+    for (const track of stream.getAudioTracks()) {
+      pc.addTrack(track, stream);
     }
     retuneAllPeers();
 
@@ -739,6 +955,8 @@ export function createCoopHost(opts) {
       log(`[coop] ${rec.name} (${id}) connected on XInput slot ${rec.slot}`);
       // Schedule an immediate synchronous capture on the next WebGL2 present (never async with preserveDrawingBuffer: false).
       forceNextPresent = true;
+      forceOverlayFrame = true;
+      sendPeerState(rec);
       onWakePads();
       notify();
     };
@@ -750,6 +968,16 @@ export function createCoopHost(opts) {
       const pad = decodePadPacket(raw);
       if (pad) {
         if (virtualPads) virtualPads.update(id, pad.seq, pad.state);
+        if (typeof onPeerPad === 'function') {
+          try { onPeerPad(rec.slot, pad.state, id); } catch { /* listener error */ }
+        }
+        return;
+      }
+      const pick = decodePickPacket(raw);
+      if (pick) {
+        if (typeof onPeerPick === 'function') {
+          try { onPeerPick(rec.slot, pick.charId, pick, id); } catch { /* listener error */ }
+        }
         return;
       }
       const ping = decodePingPacket(raw);
@@ -923,6 +1151,7 @@ export function createCoopHost(opts) {
     }
     for (const id of [...peers.keys()]) dropPeer(id);
     if (virtualPads) virtualPads.clear();
+    stopOverlayStream();
     if (mediaStream) {
       for (const t of mediaStream.getTracks()) { try { t.stop(); } catch { /* gone */ } }
       mediaStream = null;
@@ -958,6 +1187,9 @@ export function createCoopHost(opts) {
     setFps,
     syncAudio,
     onPresent,
+    setOverlaySource,
+    notifyOverlayFrame,
+    broadcastState,
     forwardRumble,
     snapshot,
     getState: snapshot,
@@ -992,15 +1224,42 @@ export function startCoopGuest(opts) {
   root.id = 'coop-guest';
   root.innerHTML = `
     <video id="coop-video" autoplay playsinline muted></video>
-    <div id="coop-guest-banner" hidden>Click or tap to enable sound &amp; controls</div>
+    <div id="coop-guest-banner" hidden>Click or press any key for sound</div>
     <div id="coop-guest-hud">
-      <span id="coop-guest-pill">CO-OP ${code || ''}</span>
-      <button id="coop-guest-help-btn" type="button">Controls</button>
-      <button id="coop-guest-leave-btn" type="button">Leave</button>
+      <span id="coop-guest-pill">P2</span>
+      <button id="coop-guest-help-btn" type="button" title="Controls (F1)">?</button>
+      <button id="coop-guest-leave-btn" type="button" title="Leave Party">&times;</button>
     </div>
-    <div id="coop-guest-controls">WASD Move · Arrows Shoot · Enter Join/Start · Z Confirm (A) · X Back (B) · Space Item · E Bomb · Q Card · Ctrl Drop · Tab Map · Gamepad supported</div>
+    <div id="coop-guest-lobby-hint" hidden>A / D OR ARROWS: CHOOSE CHARACTER &middot; E: TAINTED &middot; ENTER / Z: READY</div>
+    <div id="coop-guest-controls" hidden>
+      <div class="coop-help-title">CONTROLS <span class="coop-help-sub">(F1 / ? TO CLOSE)</span></div>
+      <div class="coop-help-grid">
+        <span><b>WASD</b> Move</span><span><b>Arrows</b> Shoot</span>
+        <span><b>Enter</b> Join / Pause</span><span><b>Z / J</b> Confirm (A)</span>
+        <span><b>X / K</b> Back (B)</span><span><b>Space</b> Active Item</span>
+        <span><b>E / Shift</b> Bomb</span><span><b>Q</b> Card / Pill</span>
+        <span><b>Ctrl</b> Drop / Swap</span><span><b>Tab</b> Map</span>
+      </div>
+      <div class="coop-help-foot">Xbox / PlayStation / Switch controllers supported automatically</div>
+    </div>
+    <div id="coop-guest-picker" hidden>
+      <h3>CHOOSE YOUR CHARACTER</h3>
+      <div class="coop-pick-row">
+        <button id="coop-pick-prev" type="button" aria-label="Previous character">&lsaquo;</button>
+        <div class="coop-pick-center">
+          <div id="coop-pick-name">ISAAC</div>
+          <div id="coop-pick-kind" class="note">NORMAL</div>
+        </div>
+        <button id="coop-pick-next" type="button" aria-label="Next character">&rsaquo;</button>
+      </div>
+      <div class="row coop-pick-actions">
+        <button id="coop-pick-tainted" type="button">Tainted (E)</button>
+        <button id="coop-pick-go" type="button">Join as Isaac</button>
+      </div>
+      <div class="note coop-pick-hint">A / D or Arrows to browse &middot; E for Tainted &middot; Enter to drop in</div>
+    </div>
     <div id="coop-guest-status">
-      <h3 id="coop-gs-title">Joining Online Co-op</h3>
+      <h3 id="coop-gs-title">Joining Party</h3>
       <div id="coop-gs-text" class="note">Connecting to party ${code || ''}...</div>
       <div id="coop-gs-hint" class="note" hidden></div>
       <div class="row">
@@ -1013,10 +1272,19 @@ export function startCoopGuest(opts) {
   const video = root.querySelector('#coop-video');
   video.style.imageRendering = 'pixelated';
   const banner = root.querySelector('#coop-guest-banner');
+  const hud = root.querySelector('#coop-guest-hud');
   const pill = root.querySelector('#coop-guest-pill');
   const helpBtn = root.querySelector('#coop-guest-help-btn');
   const leaveBtn = root.querySelector('#coop-guest-leave-btn');
+  const lobbyHint = root.querySelector('#coop-guest-lobby-hint');
   const controlsBar = root.querySelector('#coop-guest-controls');
+  const pickerCard = root.querySelector('#coop-guest-picker');
+  const pickPrevBtn = root.querySelector('#coop-pick-prev');
+  const pickNextBtn = root.querySelector('#coop-pick-next');
+  const pickNameEl = root.querySelector('#coop-pick-name');
+  const pickKindEl = root.querySelector('#coop-pick-kind');
+  const pickTaintedBtn = root.querySelector('#coop-pick-tainted');
+  const pickGoBtn = root.querySelector('#coop-pick-go');
   const statusCard = root.querySelector('#coop-guest-status');
   const statusTitle = root.querySelector('#coop-gs-title');
   const statusText = root.querySelector('#coop-gs-text');
@@ -1050,9 +1318,76 @@ export function startCoopGuest(opts) {
   const stickDrag = new Map();
   let ws = null, pc = null, dc = null;
   let peerId = null, slot = 1, rttMs = null, lastRumble = null, connected = false, destroyed = false;
+  let hostMode = 0, slotActive = false, pickerOpen = false, pickIdx = 0, pickTainted = false, pickSubmitted = false;
   let appliedPlayoutDelay = null;
   let seq = 0, lastSentKey = '', lastSentAt = 0;
-  let rafId = 0, pingTimer = 0, iceTimer = 0, helpTimer = 0;
+  let rafId = 0, pingTimer = 0, iceTimer = 0, hudFadeTimer = 0;
+
+  function peekHud(ms = 3000) {
+    hud.classList.remove('is-idle');
+    if (hudFadeTimer) clearTimeout(hudFadeTimer);
+    if (connected && statusCard.hidden && controlsBar.hidden && !pickerOpen) {
+      hudFadeTimer = setTimeout(() => {
+        if (connected && statusCard.hidden && controlsBar.hidden && !pickerOpen) hud.classList.add('is-idle');
+      }, ms);
+    }
+  }
+
+  function pickerList() {
+    return COOP_CHARACTERS.filter((c) => c.tainted === pickTainted);
+  }
+
+  function renderPicker() {
+    const list = pickerList();
+    if (pickIdx < 0 || pickIdx >= list.length) pickIdx = 0;
+    const ch = list[pickIdx] || COOP_CHARACTERS[0];
+    pickNameEl.textContent = ch.name;
+    pickKindEl.textContent = pickTainted ? 'TAINTED' : 'NORMAL';
+    pickTaintedBtn.textContent = pickTainted ? 'Normal (E)' : 'Tainted (E)';
+    pickGoBtn.textContent = `Join as ${ch.name}`;
+  }
+
+  function stepPicker(delta) {
+    const list = pickerList();
+    pickIdx = (pickIdx + delta + list.length) % list.length;
+    renderPicker();
+  }
+
+  function submitMidRunPick() {
+    const list = pickerList();
+    const ch = list[pickIdx] || COOP_CHARACTERS[0];
+    if (!dc || dc.readyState !== 'open') return;
+    pickSubmitted = true;
+    pickerOpen = false;
+    pickerCard.hidden = true;
+    try { dc.send(encodePickPacket(ch.id, 3)); } catch { /* closing */ }
+    peekHud(2500);
+    emitState();
+  }
+
+  function applyHostState(st) {
+    hostMode = st.mode;
+    slotActive = st.slotActive;
+    lobbyHint.hidden = !(connected && hostMode === 1 && statusCard.hidden);
+    if (connected && hostMode === 2 && !slotActive && !pickSubmitted && statusCard.hidden) {
+      pickerOpen = true;
+      renderPicker();
+      pickerCard.hidden = false;
+      hud.classList.remove('is-idle');
+    } else if (slotActive || hostMode !== 2) {
+      if (slotActive) pickSubmitted = false;
+      pickerOpen = false;
+      pickerCard.hidden = true;
+      if (hostMode === 2 && slotActive) peekHud(3000);
+    }
+    emitState();
+  }
+
+  pickPrevBtn.addEventListener('click', () => stepPicker(-1));
+  pickNextBtn.addEventListener('click', () => stepPicker(1));
+  pickTaintedBtn.addEventListener('click', () => { pickTainted = !pickTainted; renderPicker(); });
+  pickGoBtn.addEventListener('click', submitMidRunPick);
+  renderPicker();
 
   function emitState() {
     if (typeof onStateChange === 'function') {
@@ -1087,8 +1422,20 @@ export function startCoopGuest(opts) {
   }
 
   banner.addEventListener('click', unlockMedia);
-  root.addEventListener('pointerdown', () => { if (!banner.hidden) unlockMedia(); });
-  helpBtn.addEventListener('click', () => { controlsBar.hidden = !controlsBar.hidden; });
+  root.addEventListener('pointerdown', () => { if (!banner.hidden || video.muted) unlockMedia(); });
+  root.addEventListener('pointermove', (ev) => {
+    if (!connected || !statusCard.hidden) return;
+    const r = root.getBoundingClientRect();
+    if (!r.width) return;
+    const y = ev.clientY - r.top;
+    const dx = Math.abs((ev.clientX - r.left) - r.width / 2);
+    if (y <= 54 && dx <= 180) peekHud(3000);
+  }, { passive: true });
+  helpBtn.addEventListener('click', () => {
+    controlsBar.hidden = !controlsBar.hidden;
+    if (!controlsBar.hidden) hud.classList.remove('is-idle');
+    else peekHud(2500);
+  });
   leaveBtn.addEventListener('click', leaveToSolo);
   soloBtn.addEventListener('click', leaveToSolo);
   retryBtn.addEventListener('click', () => connect());
@@ -1190,7 +1537,27 @@ export function startCoopGuest(opts) {
     'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
   ]);
   const onKeyDown = (ev) => {
-    if (!banner.hidden) unlockMedia();
+    if (!banner.hidden || video.muted) unlockMedia();
+    if (ev.code === 'F1') {
+      ev.preventDefault();
+      controlsBar.hidden = !controlsBar.hidden;
+      if (!controlsBar.hidden) hud.classList.remove('is-idle');
+      else peekHud(2500);
+      return;
+    }
+    if (!controlsBar.hidden && ev.code === 'Escape') {
+      ev.preventDefault();
+      controlsBar.hidden = true;
+      peekHud(2500);
+      return;
+    }
+    if (pickerOpen) {
+      if (ev.code === 'ArrowLeft' || ev.code === 'KeyA') { ev.preventDefault(); stepPicker(-1); return; }
+      if (ev.code === 'ArrowRight' || ev.code === 'KeyD') { ev.preventDefault(); stepPicker(1); return; }
+      if (ev.code === 'KeyE' || ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') { ev.preventDefault(); pickTainted = !pickTainted; renderPicker(); return; }
+      if (ev.code === 'Enter' || ev.code === 'Space' || ev.code === 'KeyZ' || ev.code === 'KeyJ') { ev.preventDefault(); submitMidRunPick(); return; }
+      return;
+    }
     if (!GAME_CODES.has(ev.code)) return;
     ev.preventDefault();
     if (!heldKeys.has(ev.code)) {
@@ -1224,7 +1591,7 @@ export function startCoopGuest(opts) {
 
   function updatePill() {
     const rtt = rttMs != null ? ` · ${Math.round(rttMs)}ms` : '';
-    pill.textContent = `CO-OP ${code || ''} · P${slot + 1}${rtt}`;
+    pill.textContent = `P${slot + 1}${rtt}`;
   }
 
   function cleanupConn() {
@@ -1315,11 +1682,18 @@ export function startCoopGuest(opts) {
     pc.onicecandidate = (ev) => {
       if (ev.candidate) sendSig({ type: 'signal', to: 'host', data: { candidate: ev.candidate } });
     };
+    let remoteStream = null;
     pc.ontrack = (ev) => {
       applyLowLatencyReceiver(ev.receiver);
       if (ev.receiver && 'playoutDelayHint' in ev.receiver) appliedPlayoutDelay = ev.receiver.playoutDelayHint;
-      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-      if (video.srcObject !== stream) video.srcObject = stream;
+      if (typeof MediaStream === 'function') {
+        if (!remoteStream) remoteStream = new MediaStream();
+        if (ev.track && !remoteStream.getTrackById(ev.track.id)) remoteStream.addTrack(ev.track);
+        if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+      } else {
+        const stream = (ev.streams && ev.streams[0]) || null;
+        if (stream && video.srcObject !== stream) video.srcObject = stream;
+      }
       statusCard.hidden = true;
       connected = true;
       updatePill();
@@ -1330,7 +1704,8 @@ export function startCoopGuest(opts) {
         video.play().catch(() => {});
         banner.hidden = false;
       });
-      if (!helpTimer) helpTimer = setTimeout(() => { controlsBar.hidden = true; }, 9000);
+      lobbyHint.hidden = !(hostMode === 1);
+      peekHud(3000);
     };
     pc.ondatachannel = (ev) => {
       dc = ev.channel;
@@ -1348,6 +1723,11 @@ export function startCoopGuest(opts) {
         emitState();
       };
       dc.onmessage = (mev) => {
+        const st = decodeStatePacket(mev.data);
+        if (st) {
+          applyHostState(st);
+          return;
+        }
         const ping = decodePingPacket(mev.data);
         if (ping) {
           if (!ping.pong && dc && dc.readyState === 'open') {
@@ -1400,7 +1780,7 @@ export function startCoopGuest(opts) {
     if (destroyed) return;
     destroyed = true;
     cancelAnimationFrame(rafId);
-    if (helpTimer) clearTimeout(helpTimer);
+    if (hudFadeTimer) clearTimeout(hudFadeTimer);
     cleanupConn();
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
@@ -1429,7 +1809,18 @@ export function startCoopGuest(opts) {
       videoWidth: video ? video.videoWidth : 0,
       videoHeight: video ? video.videoHeight : 0,
       playoutDelayHint: appliedPlayoutDelay,
+      hostMode,
+      slotActive,
+      pickerOpen,
     }),
+    pickCharacter(charId) {
+      if (!dc || dc.readyState !== 'open') return false;
+      pickSubmitted = true;
+      pickerOpen = false;
+      pickerCard.hidden = true;
+      dc.send(encodePickPacket(charId, 3));
+      return true;
+    },
     // Allow automated tests to send a synthetic pad snapshot directly over the DataChannel
     sendPad(padState) {
       if (!dc || dc.readyState !== 'open') return false;

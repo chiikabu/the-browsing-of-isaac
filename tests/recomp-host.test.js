@@ -868,3 +868,21 @@ test('Release 36 (#37): overflow-VA range helpers guard all guest memory shims a
   assert.match(out, /r36 overflow-va: memset\/memcpy refuse cross-region arena->overflow spans safely/);
   assert.equal(b.run.failures, 0);
 });
+
+test('Release 37 (#28): native real-EntityPlayer co-op auto-spawn is wired, exported, and verified by selftest', (t) => {
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /isaac_coop_queue_spawn\(/);
+  assert.match(xi, /isaac_coop_slot_active\(/);
+  assert.match(xi, /isaac_coop_in_run\(/);
+  assert.match(xi, /isaac_coop_drain_spawns\(/);
+  const bb = readFileSync(join(root, 'scripts', 'recomp', 'lift', 'build_boot.py'), 'utf8');
+  assert.match(bb, /"_isaac_coop_queue_spawn"/);
+  assert.match(bb, /"_isaac_coop_slot_active"/);
+  assert.match(bb, /"_isaac_coop_in_run"/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r37 coop spawn: drain invokes SpawnCoopPlayer->SetControllerIndex->AssignPlayerHUDs->PostSpawn/);
+  assert.match(out, /r37 coop spawn: skips duplicate spawn when slot already owns a live EntityPlayer/);
+  assert.equal(b.run.failures, 0);
+});

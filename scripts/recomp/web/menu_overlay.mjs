@@ -132,6 +132,15 @@ function createMenuAssetPool(assetsUrl, readAsset) {
         A.atlasWhite = tintAtlas(A.atlasImg, [255, 255, 255]);
         // the hint papers' blank sheet (a build without it simply has no tags)
         if (A.menu.widget) { try { A.widget = await fetchAsset(A.menu.widget, 'image'); } catch (e) { log(`[menu] ${e.message}`); } }
+        // Repentance+ Steam Online Lobby cards & 36 character portraits (R37 #28)
+        if (A.menu.online && A.menu.online.sheet && A.menu.online.chars) {
+          try {
+            [A.onlineSheet, A.onlineChars] = await Promise.all([
+              fetchAsset(A.menu.online.sheet, 'image'),
+              fetchAsset(A.menu.online.chars, 'image'),
+            ]);
+          } catch (e) { log(`[menu] online art: ${e.message}`); }
+        }
         st.ready = true;
       })().catch((e) => { log(`[menu] assets: ${e.message}`); st.loading = null; throw e; });
     }

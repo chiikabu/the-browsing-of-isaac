@@ -63,6 +63,9 @@ EXPORTED_FUNCTIONS = [
     "_isaac_dump_va_ring",
     "_isaac_heap_report",
     "_isaac_module_report",
+    "_isaac_coop_queue_spawn",
+    "_isaac_coop_slot_active",
+    "_isaac_coop_in_run",
 ]
 
 

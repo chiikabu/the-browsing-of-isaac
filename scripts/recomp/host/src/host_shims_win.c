@@ -1202,6 +1202,8 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
     { extern void isaac_audio_pump(const CpuState *cpu); isaac_audio_pump(cpu); }
     /* every adopted thread job gets one slice per frame (round 24) */
     { extern void isaac_threads_slice(CpuState *restrict cpu); isaac_threads_slice(cpu); }
+    /* Release 37 (#28): drain any queued online co-op real-EntityPlayer spawns (1-branch no-op in solo) */
+    { extern void isaac_coop_drain_spawns(CpuState *restrict cpu); isaac_coop_drain_spawns(cpu); }
     /* ISAAC_CUTSCENE=<frame>:<id> (round 26): at that presented frame, call
      * Manager::ShowCutscene(id, cleanup=1, 0) (0x00958e60, thiscall on the
      * Manager at [0x00c7169c]) on a scratch frame. Nothing in the scripted

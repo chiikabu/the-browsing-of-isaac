@@ -868,6 +868,7 @@ let syncAmbient = () => {};
       if (el.hidden === on) el.hidden = !on;
     };
     hooks.onPresent = (n) => {
+      if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
       if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
       if (!on) return;
       if (dirty || (n & 7) === 0) {
@@ -882,7 +883,10 @@ let syncAmbient = () => {};
     syncAmbient();
   } catch { /* decoration */ }
 })();
-if (!hooks.onPresent) hooks.onPresent = () => { if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent(); };
+if (!hooks.onPresent) hooks.onPresent = () => {
+  if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
+  if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
+};
 // a page whose markup was built before round 101 has no such button: made here
 if (!$('nomods-btn')) {
   const b = document.createElement('button');
@@ -1002,6 +1006,23 @@ const readMenuId = () => {
     return mgr ? (G.u32(mgr + MENU_SCREEN_OFF) | 0) : -1;
   } catch (e) { return -1; }
 };
+// MenuManager's pending menu-transition queue std::vector<int> sits at [mgr+0x00..+0x04).
+// Detecting ONLINE_SCREEN (19) here intercepts the click BEFORE OnlineMenu paints a
+// single frame, guaranteeing 0 frames of "FAILED TO CONNECT TO STEAM" (R37 #28).
+const pendingMenuContains = (id) => {
+  const G = window.isaacGuest;
+  if (!G) return false;
+  try {
+    const mgr = G.u32(MENU_MGR_PTR);
+    if (!mgr) return false;
+    const begin = G.u32(mgr), end = G.u32(mgr + 4);
+    if (begin < 0x10000 || end < begin || (end - begin) > 64 || ((end - begin) & 3) !== 0) return false;
+    for (let p = begin; p < end; p += 4) {
+      if ((G.u32(p) | 0) === id) return true;
+    }
+  } catch { /* guest memory not ready */ }
+  return false;
+};
 // four bytes every 200 ms: the credit appears within a frame or two of the
 // paper and is gone the moment a run starts
 // The menu camera's position: the tag waits for the MODS screen to stop sliding in.
@@ -1026,14 +1047,8 @@ const watchScreen = () => setInterval(() => {
   lastView = view;
   editMenu.setScreen(screen);
   modsTag.setShown(screen === MODS_SCREEN && still && !modsMenu.isOpen() && gameReady && modsBrowsable());
-  if (coopMenu) {
-    if (screen !== ONLINE_SCREEN) {
-      coopDismissedOnOnline = false;
-      if (coopMenu.isOpen()) coopMenu.close(null, false);
-    } else if (still && gameReady && !errorShown && !coopDismissedOnOnline && !coopMenu.isOpen() && !modsMenu.isOpen() && !editMenu.isOpen() && !$('saves').open) {
-      coopMenu.open();
-    }
-  }
+  syncOnlineMenu();
+  syncCoopRunState(false);
   refreshPageTags(screen, still);
   tendConsoleRow();
   if (screen === MODS_SCREEN && gameReady) syncGameMods();
@@ -1201,6 +1216,7 @@ function checkReady() {
   if (f < readyCandidate.frame + 2) return;
   gameReady = true;
   syncAmbient();
+  if (coopMenu && typeof coopMenu.preload === 'function') coopMenu.preload().catch(() => {});
   try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
   readyCandidate = null;
   renderProgress();
@@ -1377,9 +1393,96 @@ hooks.onModImport = () => { modsMenu.open(); };
 // paper like its PRESS TAB TO ENABLE MODS one, below it, opens it -- B, or a tap.
 const MODS_SCREEN = 16;
 const ONLINE_SCREEN = 19;
-// ---- Online Multiplayer inside the ONLINE tab (issue #28; ZERO ESC pause button!) ----
+// ---- Online Multiplayer inside the ONLINE tab (R37 #28; ZERO ESC pause button!) ----
 const virtualPads = typeof createVirtualPadRegistry === 'function' ? createVirtualPadRegistry({ minSlot: 1, maxSlots: 4 }) : null;
 if (virtualPads) window.isaacVirtualPads = virtualPads;
+let coopOverlayActive = false, lastCoopMode = -1, lastCoopInRun = false;
+const coopSpawnedInRun = new Set();
+const coopLobbyPeers = new Set();
+const coopPeerLastActive = new Map();
+function coopInRun() {
+  return !!(moduleRef && typeof moduleRef._isaac_coop_in_run === 'function' && moduleRef._isaac_coop_in_run());
+}
+function coopSlotActive(slot) {
+  return !!(moduleRef && typeof moduleRef._isaac_coop_slot_active === 'function' && moduleRef._isaac_coop_slot_active(slot));
+}
+function queueCoopSpawn(slot, charId) {
+  if (!moduleRef || typeof moduleRef._isaac_coop_queue_spawn !== 'function') return false;
+  const cid = Math.max(0, Math.min(255, charId | 0));
+  const s = Math.max(1, Math.min(3, slot | 0));
+  moduleRef._isaac_coop_queue_spawn(cid, s);
+  coopSpawnedInRun.add(s);
+  console.log(`[coop] queued native player spawn slot=${s} playerType=${cid}`);
+  return true;
+}
+function currentCoopMode() {
+  if (coopMenu && coopMenu.isOpen()) return 1;
+  return coopInRun() ? 2 : 0;
+}
+function syncCoopStreamSource() {
+  if (!coopHost || typeof coopHost.setOverlaySource !== 'function') return;
+  const wantOverlay = !!(coopMenu && coopMenu.isOpen() && coopHost.isHosting());
+  if (wantOverlay !== coopOverlayActive) {
+    coopOverlayActive = wantOverlay;
+    coopHost.setOverlaySource(wantOverlay ? coopMenu.element() : null);
+    if (wantOverlay && coopMenu) coopMenu.redraw();
+    syncCoopRunState(true);
+  }
+}
+function syncOnlineMenu() {
+  if (!coopMenu || !gameReady || errorShown) return;
+  const screen = readMenuId();
+  const onOnline = screen === ONLINE_SCREEN || pendingMenuContains(ONLINE_SCREEN);
+  if (!onOnline) {
+    coopDismissedOnOnline = false;
+    if (typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+    if (coopMenu.isOpen()) coopMenu.close(null, false);
+  } else if (!coopDismissedOnOnline && !(typeof coopMenu.isCovering === 'function' ? coopMenu.isCovering() : coopMenu.isOpen())
+    && !modsMenu.isOpen() && !editMenu.isOpen() && !$('saves').open) {
+    coopMenu.open();
+  }
+  syncCoopStreamSource();
+}
+function syncCoopRunState(forceBroadcast = false) {
+  if (!coopHost || !coopHost.isHosting()) {
+    coopSpawnedInRun.clear();
+    coopLobbyPeers.clear();
+    coopPeerLastActive.clear();
+    lastCoopInRun = false;
+    lastCoopMode = -1;
+    return;
+  }
+  const inRun = coopInRun();
+  if (!inRun && lastCoopInRun) coopSpawnedInRun.clear();
+  lastCoopInRun = inRun;
+  const mode = currentCoopMode();
+  let changed = forceBroadcast || mode !== lastCoopMode;
+  lastCoopMode = mode;
+  const snap = coopHost.snapshot();
+  const peers = (snap && Array.isArray(snap.peers)) ? snap.peers : [];
+  const liveIds = new Set();
+  for (const p of peers) {
+    liveIds.add(p.id);
+    if (p.state !== 'connected') continue;
+    const slot = p.slot | 0;
+    if (mode === 1) coopLobbyPeers.add(p.id);
+    const active = inRun && coopSlotActive(slot) ? 1 : 0;
+    if (inRun && !active && !coopSpawnedInRun.has(slot)) {
+      const pick = coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(slot) : null;
+      if (coopLobbyPeers.has(p.id) || (pick && (pick.hasPicked || pick.ready))) {
+        queueCoopSpawn(slot, pick ? pick.charId : 0);
+      }
+    }
+    if (coopPeerLastActive.get(p.id) !== active) {
+      coopPeerLastActive.set(p.id, active);
+      changed = true;
+    }
+  }
+  for (const id of Array.from(coopPeerLastActive.keys())) {
+    if (!liveIds.has(id)) { coopPeerLastActive.delete(id); coopLobbyPeers.delete(id); }
+  }
+  if (changed && typeof coopHost.broadcastState === 'function') coopHost.broadcastState();
+}
 if (typeof createCoopHost === 'function') {
   coopHost = createCoopHost({
     canvas,
@@ -1387,8 +1490,27 @@ if (typeof createCoopHost === 'function') {
     getAudio: () => (moduleRef && moduleRef.isaacAudio) || null,
     virtualPads,
     onWakePads: () => { if (typeof window.isaacPadWake === 'function') window.isaacPadWake(); },
+    onPeerPad: (slot, pad) => {
+      if (coopMenu && coopMenu.isOpen() && typeof coopMenu.handlePeerPad === 'function') {
+        coopMenu.handlePeerPad(slot, pad);
+      }
+    },
+    onPeerPick: (slot, charId, pick) => {
+      if (coopMenu && typeof coopMenu.handlePeerPick === 'function') coopMenu.handlePeerPick(slot, charId, pick);
+      const wantSpawn = (pick && typeof pick === 'object') ? !!pick.spawn : !!(pick & 2);
+      if (wantSpawn && coopInRun() && !coopSlotActive(slot)) {
+        queueCoopSpawn(slot, charId);
+      }
+      syncCoopRunState(true);
+    },
+    getPeerState: (slot) => ({
+      mode: currentCoopMode(),
+      slotActive: (coopInRun() && coopSlotActive(slot)) ? 1 : 0,
+      hostCharId: coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(0).charId : 0,
+    }),
     log: (line) => console.log(line),
   });
+  coopHost.onChange(() => { syncCoopStreamSource(); syncCoopRunState(false); });
   window.isaacCoopHost = coopHost;
   window.isaacVirtualPadRumble = (peerId, left, right) => { if (coopHost) coopHost.forwardRumble(peerId, left, right); };
 }
@@ -1417,10 +1539,16 @@ if (coopHost && typeof createCoopMenu === 'function') {
     },
     onExitScreen: () => {
       coopDismissedOnOnline = true;
-      if (typeof window.isaacInjectKey === 'function') {
+      syncCoopStreamSource();
+      const pulseEsc = () => {
+        if (typeof window.isaacInjectKey !== 'function') return;
         window.isaacInjectKey('Escape', true);
         setTimeout(() => { try { window.isaacInjectKey('Escape', false); } catch { /* gone */ } }, 60);
-      }
+      };
+      pulseEsc();
+      setTimeout(() => {
+        if (readMenuId() === ONLINE_SCREEN) pulseEsc();
+      }, 170);
     },
   });
   window.isaacCoopMenu = coopMenu;
@@ -1617,6 +1745,7 @@ function pageMenuTap(gx, gy, cx, cy) {
     const at = coopMenu.hit(gx, gy);
     if (!at) return false;
     if (at.outside) { coopMenu.close('back', true); return true; }
+    if (at.zone) { coopMenu.tapZone(at.zone); return true; }
     if (at.row !== undefined) coopMenu.tapRow(at.row);
     return true;
   }
@@ -1653,6 +1782,7 @@ window.addEventListener('pointerdown', (ev) => {
   if (coopMenu && coopMenu.isOpen()) {
     const at = coopMenu.hit(gx, gy);
     if (at && at.outside) { coopMenu.close('back', true); ev.preventDefault(); }
+    else if (at && at.zone) { coopMenu.tapZone(at.zone); ev.preventDefault(); }
     else if (at && typeof at.row === 'number') { coopMenu.tapRow(at.row); ev.preventDefault(); }
     return;
   }
