@@ -230,6 +230,70 @@ const persistOn = params.get('persist') !== '0';
 const modsOn = params.get('mods') !== '0';
 let modDb = null;
 const SAVE_DB = 'isaac-saves', SAVE_STORE = 'files';
+const SAVE_BAK_PREFIX = '__backup__:';
+const SAVE_LS_PREFIX = 'isaac-save-bak-';
+const SAVE_LS_MAX = 65536;
+const SAVE_MAGIC = 'ISAACNGSAVE0';
+const PERSIST_SAVE_RE = /(?:^|\/)(?:rep\+?|rep_)?persistentgamedata([123])\.dat$/i;
+function persistentSaveSlot(key, src) {
+  const name = String(src || key || '').replace(/\\/g, '/');
+  if (/(?:^|\/)save_backups\//i.test(name)) return null;
+  const match = PERSIST_SAVE_RE.exec(name);
+  return match ? match[1] : null;
+}
+function isValidPersistentSave(bytes) {
+  if (!bytes || !ArrayBuffer.isView(bytes) || bytes.byteLength < 16) return false;
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < SAVE_MAGIC.length; i++) if (u[i] !== SAVE_MAGIC.charCodeAt(i)) return false;
+  return true;
+}
+function b64encSave(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+function b64decSave(str) {
+  const bin = atob(str), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+let storagePersistAsked = false;
+function requestPersistentStorage() {
+  if (storagePersistAsked) return;
+  storagePersistAsked = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch (e) { /* best effort */ }
+}
+function mirrorSaveToLocalStorage(slot, key, src, bytes) {
+  if (!slot || !bytes || bytes.byteLength > SAVE_LS_MAX) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(SAVE_LS_PREFIX + slot, JSON.stringify({ key, src: src || '', b64: b64encSave(bytes), ts: Date.now() }));
+  } catch (e) { /* quota or private mode */ }
+}
+function clearSaveMirror(slot) {
+  if (!slot) return;
+  try { if (typeof localStorage !== 'undefined') localStorage.removeItem(SAVE_LS_PREFIX + slot); } catch (e) { /* no storage */ }
+}
+function readSaveMirrors() {
+  const out = [];
+  if (typeof localStorage === 'undefined') return out;
+  for (const slot of ['1', '2', '3']) {
+    try {
+      const raw = localStorage.getItem(SAVE_LS_PREFIX + slot);
+      if (!raw) continue;
+      const doc = JSON.parse(raw);
+      if (!doc || typeof doc.key !== 'string' || typeof doc.b64 !== 'string') continue;
+      const bytes = b64decSave(doc.b64);
+      if (!isValidPersistentSave(bytes)) continue;
+      out.push({ slot, key: doc.key, src: doc.src || '', bytes });
+    } catch (e) { /* ignore malformed mirror */ }
+  }
+  return out;
+}
 // Round 86c: a database can exist at this version without the store in it --
 // `indexedDB.open(name)` with no version makes an empty one, and an interrupted
 // upgrade can leave one behind. After that `open(name, 1)` never fires
@@ -243,7 +307,11 @@ function openSaveDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains(SAVE_STORE)) db.createObjectStore(SAVE_STORE);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { try { db.close(); } catch (e) {} if (saveDb === db) saveDb = null; };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return new Promise((resolve, reject) => {
@@ -300,27 +368,71 @@ function modKeyTaken(key, take) {
 }
 function flushSaves() {
   if (!saveDb || !persistPending.length) return;
-  const tx = saveDb.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+  let tx, st;
+  try {
+    tx = saveDb.transaction(SAVE_STORE, 'readwrite');
+    st = tx.objectStore(SAVE_STORE);
+  } catch (e) {
+    log(`  save store transaction FAILED: ${e.message}`);
+    return;
+  }
   for (const p of persistPending.splice(0)) {
+    const slot = persistentSaveSlot(p.key, p.src);
+    if (slot) {
+      if (p.bytes) {
+        if (!isValidPersistentSave(p.bytes)) {
+          log(`  [saves] REFUSED corrupt/truncated write to ${p.key} (${p.bytes.byteLength} bytes)`);
+          continue;
+        }
+        // Issue #38: atomically preserve previous valid save in rolling backup before overwrite
+        const prevReq = st.get(p.key);
+        prevReq.onsuccess = () => {
+          const prev = prevReq.result;
+          if (prev && prev.bytes && isValidPersistentSave(prev.bytes)) {
+            st.put({ src: prev.src || '', bytes: prev.bytes }, SAVE_BAK_PREFIX + p.key);
+          }
+          st.put({ src: p.src, bytes: p.bytes }, p.key);
+        };
+        prevReq.onerror = () => { st.put({ src: p.src, bytes: p.bytes }, p.key); };
+        mirrorSaveToLocalStorage(slot, p.key, p.src, p.bytes);
+        requestPersistentStorage();
+      } else {
+        st.delete(p.key);
+        st.delete(SAVE_BAK_PREFIX + p.key);
+        clearSaveMirror(slot);
+      }
+      continue;
+    }
     if (p.bytes) st.put({ src: p.src, bytes: p.bytes }, p.key); else st.delete(p.key);
   }
   tx.onerror = () => log(`  save store write FAILED: ${tx.error}`);
 }
 function readSaves() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (!saveDb) { resolve([]); return; }
     const out = [];
-    const req = saveDb.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).openCursor();
+    const tx = saveDb.transaction(SAVE_STORE, 'readonly');
+    const req = tx.objectStore(SAVE_STORE).openCursor();
     req.onsuccess = () => {
       const c = req.result;
       if (!c) { resolve(out); return; }
-      out.push({ key: c.key, src: c.value.src, bytes: c.value.bytes });
+      out.push({ key: String(c.key), src: c.value && c.value.src, bytes: c.value && c.value.bytes });
       c.continue();
     };
-    req.onerror = () => resolve(out);
+    req.onerror = () => reject(req.error || new Error('save cursor error'));
+    tx.onerror = () => reject(tx.error || new Error('save read transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('save read transaction aborted'));
   });
 }
 window.isaacSaveStats = () => ({ persisted, unlinked, pending: persistPending.length });
+window.isaacSaveGuard = {
+  isValidPersistentSave,
+  persistentSaveSlot,
+  readSaveMirrors,
+  flushSaves,
+  saveDbActive: () => !!saveDb,
+  storagePersistAsked: () => storagePersistAsked,
+};
 let preads = 0, preadBytes = 0;
 // Round 41: a fetched body is copied into the wasm heap and then DETACHED
 // (ArrayBuffer.prototype.transfer(0) frees the backing store at once). A run
@@ -1084,7 +1196,7 @@ window.isaacPreloadStats = () => {
   };
 };
 startReader();
-window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+window.addEventListener('pagehide', () => { flushSaves(); writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
 cfg.isaacLazyPread = (src, dst, off, len) => {
   // round 107: a packed mod's file -- the header blob or a pack at hand answers
   // now, anything else suspends the read until its pack is here
@@ -1630,21 +1742,96 @@ try {
     log(`  registered ${files} files lazily (${(bytes / 1048576).toFixed(1)} MB)`);
     return files;
   });
-  // --- round 31: the saves of earlier loads come back from IndexedDB (after
-  // the instance tree, so a saved file wins over a seeded one)
+  // --- round 31 + Issue #38: the saves of earlier loads come back from IndexedDB (after
+  // the instance tree, so a saved file wins over a seeded one). Fail closed on any read or
+  // seed error so a broken boot can NEVER overwrite existing saves with a blank file, and
+  // auto-recover corrupt/missing persistentgamedata*.dat from rolling IDB/localStorage backups.
   await stageOk('restore saves', async () => {
     if (!persistOn) { log('  persist=0: the save store is off'); return 0; }
-    try { saveDb = await openSaveDb(); } catch (e) { log(`  save store unavailable: ${e.message}`); return 0; }
-    if (!saveDb) { log('  no IndexedDB here: saves live for this load only'); return 0; }
-    const saved = await readSaves();
+    let saved;
+    try {
+      saveDb = await openSaveDb();
+      if (!saveDb) { log('  no IndexedDB here: saves live for this load only'); return 0; }
+      saved = await readSaves();
+    } catch (e) {
+      log(`  [saves] restore FAILED (${e.message}); disabling save writes this session to protect existing progress`);
+      try { if (saveDb) saveDb.close(); } catch (e2) { /* gone */ }
+      saveDb = null;
+      return 0;
+    }
+    const primaries = new Map();
+    const backups = new Map();
+    for (const item of saved) {
+      if (item.key.startsWith(SAVE_BAK_PREFIX)) backups.set(item.key.slice(SAVE_BAK_PREFIX.length), item);
+      else primaries.set(item.key, item);
+    }
+    const heal = [];
+    const validSlots = new Set();
+    // 1. Recover corrupt or missing primaries from rolling IDB backups
+    for (const [k, item] of primaries) {
+      const slot = persistentSaveSlot(k, item.src);
+      if (!slot) continue;
+      if (isValidPersistentSave(item.bytes)) {
+        validSlots.add(slot);
+        mirrorSaveToLocalStorage(slot, k, item.src, item.bytes);
+      } else {
+        const bak = backups.get(k);
+        if (bak && isValidPersistentSave(bak.bytes)) {
+          log(`  [saves] recovered corrupt ${k} (${item.bytes ? item.bytes.byteLength : 0} B) from rolling backup (${bak.bytes.byteLength} B)`);
+          const fixed = { key: k, src: bak.src || item.src || '', bytes: bak.bytes.slice() };
+          primaries.set(k, fixed);
+          validSlots.add(slot);
+          heal.push(fixed);
+          mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+        } else {
+          log(`  [saves] skipping corrupt ${k} (${item.bytes ? item.bytes.byteLength : 0} B) with no valid rolling backup`);
+          primaries.delete(k);
+        }
+      }
+    }
+    for (const [origKey, bak] of backups) {
+      if (primaries.has(origKey)) continue;
+      const slot = persistentSaveSlot(origKey, bak.src);
+      if (!slot || !isValidPersistentSave(bak.bytes)) continue;
+      log(`  [saves] recovered missing ${origKey} from rolling backup (${bak.bytes.byteLength} B)`);
+      const fixed = { key: origKey, src: bak.src || '', bytes: bak.bytes.slice() };
+      primaries.set(origKey, fixed);
+      validSlots.add(slot);
+      heal.push(fixed);
+      mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+    }
+    // 2. Recover missing slots from localStorage mirror (protects against origin IDB wipe)
+    for (const mir of readSaveMirrors()) {
+      if (validSlots.has(mir.slot)) continue;
+      log(`  [saves] recovered slot ${mir.slot} (${mir.key}, ${mir.bytes.byteLength} B) from localStorage backup`);
+      const fixed = { key: mir.key, src: mir.src || '', bytes: mir.bytes };
+      primaries.set(mir.key, fixed);
+      validSlots.add(mir.slot);
+      heal.push(fixed);
+    }
+    if (heal.length && saveDb) {
+      try {
+        const tx = saveDb.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+        for (const h of heal) st.put({ src: h.src, bytes: h.bytes.slice() }, h.key);
+      } catch (e) { log(`  [saves] heal write failed: ${e.message}`); }
+    }
     let n = 0;
-    for (const { key, src, bytes } of saved) {
+    let criticalFail = false;
+    for (const { key, src, bytes } of primaries.values()) {
       const rel = src || key;
-      const size = bytes.length;
-      let ok;
-      try { ok = seedFile(rel, bytes); } finally { dropBody(bytes); }
+      const size = bytes ? bytes.length : 0;
+      let ok = false;
+      try { ok = !!(bytes && seedFile(rel, bytes)); } finally { if (bytes) dropBody(bytes); }
       if (ok) n += 1;
+      else if (persistentSaveSlot(key, src)) criticalFail = true;
       log(`  restored ${rel} (${size} bytes) -> ${ok ? 'ok' : 'FAIL'}`);
+    }
+    if (criticalFail) {
+      log('  [saves] critical persistent save failed to seed; disabling save writes this session to protect existing progress');
+      try { if (saveDb) saveDb.close(); } catch (e2) { /* gone */ }
+      saveDb = null;
+    } else if (validSlots.size > 0) {
+      requestPersistentStorage();
     }
     log(`  ${n} saved file(s) restored from the store`);
     return n;

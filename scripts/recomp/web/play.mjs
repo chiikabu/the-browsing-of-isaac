@@ -1807,7 +1807,11 @@ function openStore() {
       const db = req.result;
       if (!db.objectStoreNames.contains(SAVE_STORE)) db.createObjectStore(SAVE_STORE);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { try { db.close(); } catch { /* gone */ } };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return new Promise((resolve, reject) => {
@@ -1824,7 +1828,13 @@ function readAllSaves(db) {
   return new Promise((resolve, reject) => {
     const out = [];
     const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).openCursor();
-    req.onsuccess = () => { const c = req.result; if (!c) { resolve(out); return; } out.push({ key: String(c.key), src: c.value.src || '', bytes: c.value.bytes }); c.continue(); };
+    req.onsuccess = () => {
+      const c = req.result;
+      if (!c) { resolve(out); return; }
+      const key = String(c.key);
+      if (!key.startsWith('__backup__:')) out.push({ key, src: (c.value && c.value.src) || '', bytes: c.value && c.value.bytes });
+      c.continue();
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -1925,6 +1935,9 @@ $('reset-saves').addEventListener('click', async () => {
   try {
     const db = await openStore();
     if (db) { try { await writeSaves(db, [], true); } finally { try { db.close(); } catch { /* gone */ } } }
+    for (const slot of ['1', '2', '3']) {
+      try { localStorage.removeItem(`isaac-save-bak-${slot}`); } catch { /* no storage */ }
+    }
     await refreshSaves();
     $('saves-status').textContent = 'the store is empty; the game starts fresh at the next boot';
     $('saves-reload').hidden = false;

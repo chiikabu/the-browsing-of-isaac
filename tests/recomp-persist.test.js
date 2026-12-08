@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const rd = (...p) => readFileSync(join(root, ...p), 'utf8');
@@ -83,4 +84,196 @@ test('the browser page keeps saves in IndexedDB and restores them before main', 
   const main = w.indexOf('_isaac_run_main');
   assert.ok(seed > 0 && restore > seed && main > restore, 'restored after the instance tree, before main');
   assert.ok(w.includes('const rel = src || key;'), 'a save is seeded under its seed path, else its key');
+});
+
+function makeFakeIdb({ initial = new Map(), failRead = false } = {}) {
+  const store = new Map(initial);
+  let closed = false;
+  let versionChanged = false;
+  const db = {
+    version: 1,
+    objectStoreNames: { contains: (n) => n === 'files' },
+    close() { closed = true; },
+    onversionchange: null,
+    triggerVersionChange() { versionChanged = true; if (this.onversionchange) this.onversionchange(); },
+    transaction(_name, _mode) {
+      if (closed) throw new Error('database is closed');
+      const tx = { onerror: null, onabort: null, oncomplete: null };
+      tx.objectStore = () => ({
+        get(key) {
+          const req = { result: store.get(key), onsuccess: null, onerror: null };
+          queueMicrotask(() => { if (req.onsuccess) req.onsuccess(); });
+          return req;
+        },
+        put(val, key) { store.set(key, val); },
+        delete(key) { store.delete(key); },
+        openCursor() {
+          const req = { result: null, onsuccess: null, onerror: null, error: null };
+          queueMicrotask(() => {
+            if (failRead) {
+              req.error = new Error('simulated IDB cursor abort');
+              if (req.onerror) req.onerror();
+              return;
+            }
+            const entries = [...store.entries()];
+            let idx = 0;
+            const step = () => {
+              if (idx >= entries.length) { req.result = null; if (req.onsuccess) req.onsuccess(); return; }
+              const [k, v] = entries[idx++];
+              req.result = { key: k, value: v, continue: () => queueMicrotask(step) };
+              if (req.onsuccess) req.onsuccess();
+            };
+            step();
+          });
+          return req;
+        },
+      });
+      return tx;
+    },
+  };
+  const indexedDB = {
+    open() {
+      const req = { result: db, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => { if (req.onsuccess) req.onsuccess(); });
+      return req;
+    },
+  };
+  return { indexedDB, store, db, isClosed: () => closed, versionChanged: () => versionChanged };
+}
+
+function makeValidSave(tag) {
+  const bytes = new Uint8Array(32);
+  const head = `ISAACNGSAVE09R  ${tag}`;
+  for (let i = 0; i < Math.min(head.length, bytes.length); i++) bytes[i] = head.charCodeAt(i);
+  return bytes;
+}
+
+function runSaveSlice({ idb, lsMap, persistCalls, seedFn = () => 1 }) {
+  const src = rd('scripts', 'recomp', 'web', 'boot_web.mjs');
+  const start = src.indexOf('const persistOn = params.get(\'persist\') !== \'0\';');
+  const end = src.indexOf('let preads = 0, preadBytes = 0;');
+  const restoreStart = src.indexOf("await stageOk('restore saves'");
+  const restoreEnd = src.indexOf("await stageOk('seed mods'");
+  assert.ok(start > 0 && end > start && restoreStart > end && restoreEnd > restoreStart, 'save persistence slices located');
+  const slice = src.slice(start, end);
+  const restoreSlice = src.slice(restoreStart, restoreEnd);
+
+  const logs = [];
+  const seeded = [];
+  const cfg = {};
+  const heap = new Uint8Array(4096);
+  const ctx = {
+    params: new URLSearchParams(),
+    cfg,
+    window: {},
+    indexedDB: idb.indexedDB,
+    localStorage: {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    },
+    navigator: {
+      storage: {
+        persist: async () => { persistCalls.count += 1; return true; },
+      },
+    },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    Uint8Array, ArrayBuffer, Map, Set, JSON, Date, Promise, Error, String, Math,
+    m: { HEAPU8: heap },
+    hooks: {},
+    log: (s) => logs.push(String(s)),
+    underMods: () => false,
+    isImportMark: () => false,
+    disableTarget: () => null,
+    dropBody: () => {},
+    seedFile: (rel, bytes) => { seeded.push({ rel, bytes: new Uint8Array(bytes) }); return seedFn(rel, bytes); },
+    stageOk: async (_name, fn) => fn(),
+  };
+  const run = new Script(`(async () => {\n${slice}\nreturn {\n  runRestore: async () => { ${restoreSlice} },\n  persistBytes: (key, src, bytes) => { m.HEAPU8.set(bytes, 0); return cfg.isaacPersist(key, src, 0, bytes.length); },\n  unlinkKey: (key, src) => cfg.isaacUnlink(key, src),\n  guard: window.isaacSaveGuard,\n};\n})()`).runInNewContext(ctx);
+  return run.then((api) => ({ ...api, logs, seeded }));
+}
+
+test('R36b #38: fail-closed restore, rolling __backup__ recovery, localStorage mirror recovery, and intentional delete', async () => {
+  const KEY1 = 'c:/isaac/documents/my games/binding of isaac repentance+/persistentgamedata1.dat';
+  const BAK1 = `__backup__:${KEY1}`;
+  const v1 = makeValidSave('SAVE_V1_PROGRESS');
+  const v2 = makeValidSave('SAVE_V2_PROGRESS');
+
+  // 1. Failed readSaves() disables saveDb so a blank save CANNOT overwrite existing progress
+  {
+    const idb = makeFakeIdb({ initial: new Map([[KEY1, { src: '', bytes: v1 }]]), failRead: true });
+    const lsMap = new Map();
+    const persistCalls = { count: 0 };
+    const env = await runSaveSlice({ idb, lsMap, persistCalls });
+    await env.runRestore();
+    assert.equal(env.guard.saveDbActive(), false, 'failed readSaves() closes and disables saveDb');
+    assert.equal(idb.isClosed(), true, 'saveDb closed on failed restore');
+    env.persistBytes(KEY1, '', makeValidSave('BLANK_NEW_FILE__'));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(idb.store.get(KEY1).bytes, v1, 'existing save in IDB is untouched after failed restore');
+  }
+
+  // 2. Valid writes create rolling __backup__, mirror to localStorage, request storage.persist(), and refuse corrupt/truncated writes
+  {
+    const idb = makeFakeIdb();
+    const lsMap = new Map();
+    const persistCalls = { count: 0 };
+    const env = await runSaveSlice({ idb, lsMap, persistCalls });
+    await env.runRestore();
+    assert.equal(env.guard.saveDbActive(), true);
+    assert.equal(env.guard.persistentSaveSlot('c:/isaac/documents/my games/binding of isaac repentance+/save_backups/20261207.rep+persistentgamedata1.dat', ''), null,
+      'Isaac save_backups/* files are not treated as primary slot 1');
+
+    env.persistBytes(KEY1, '', v1);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(idb.store.get(KEY1).bytes, v1);
+    assert.ok(lsMap.has('isaac-save-bak-1'), 'mirrors valid slot 1 to localStorage');
+    assert.equal(persistCalls.count, 1, 'requests navigator.storage.persist() on first persistent save');
+
+    env.persistBytes(KEY1, '', v2);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(idb.store.get(KEY1).bytes, v2, 'primary updated to v2');
+    assert.deepEqual(idb.store.get(BAK1).bytes, v1, 'previous valid v1 atomically copied to rolling __backup__');
+
+    // Corrupt / 0-byte writes refused
+    env.persistBytes(KEY1, '', new Uint8Array(0));
+    env.persistBytes(KEY1, '', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(idb.store.get(KEY1).bytes, v2, 'corrupt/truncated writes refused without touching primary');
+
+    // 3. Corrupt primary auto-recovers from rolling __backup__ on next boot (and __backup__ is never seeded directly)
+    idb.store.set(KEY1, { src: '', bytes: new Uint8Array(0) });
+    const env2 = await runSaveSlice({ idb, lsMap: new Map(), persistCalls });
+    await env2.runRestore();
+    assert.equal(env2.seeded.length, 1, 'only primary key seeded (never __backup__:* key)');
+    assert.equal(env2.seeded[0].rel, KEY1);
+    assert.deepEqual(env2.seeded[0].bytes, v1, 'corrupt primary auto-recovered from rolling __backup__');
+    assert.deepEqual(idb.store.get(KEY1).bytes, v1, 'primary healed in IDB');
+
+    // 4. Full IDB wipe auto-recovers from localStorage mirror
+    const wipedIdb = makeFakeIdb();
+    const env3 = await runSaveSlice({ idb: wipedIdb, lsMap, persistCalls });
+    await env3.runRestore();
+    assert.equal(env3.seeded.length, 1);
+    assert.deepEqual(env3.seeded[0].bytes, v2, 'full IDB wipe auto-recovered v2 from localStorage mirror');
+    assert.deepEqual(wipedIdb.store.get(KEY1).bytes, v2, 'recovered save written back into IDB');
+
+    // 5. Intentional unlink clears primary, __backup__, AND localStorage mirror
+    env3.unlinkKey(KEY1, '');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(wipedIdb.store.has(KEY1), false);
+    assert.equal(wipedIdb.store.has(BAK1), false);
+    assert.equal(lsMap.has('isaac-save-bak-1'), false, 'intentional delete clears localStorage mirror');
+
+    // onversionchange closes DB cleanly
+    wipedIdb.db.triggerVersionChange();
+    assert.equal(wipedIdb.isClosed(), true, 'onversionchange closes open IDB handle');
+  }
+
+  // 6. play.mjs filters __backup__:* keys, sets onversionchange, and clears localStorage mirrors on Reset
+  const play = rd('scripts', 'recomp', 'web', 'play.mjs');
+  assert.ok(play.includes('db.onversionchange = () => { try { db.close(); } catch { /* gone */ } };'), 'play.mjs sets onversionchange on openStore');
+  assert.ok(play.includes("!key.startsWith('__backup__:')"), 'play.mjs hides internal __backup__:* keys from UI/exports');
+  assert.ok(play.includes('localStorage.removeItem(`isaac-save-bak-${slot}`)'), 'play.mjs Reset clears localStorage save mirrors');
 });
