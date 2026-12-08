@@ -190,6 +190,8 @@ function menuAssets(opts) {
   return { A, load, play, measure, drawText, clip, surface, isReady: () => st.ready };
 }
 
+export function acquireMenuAssets(opts) { return menuAssets(opts); }
+
 export function createEditFileMenu(opts) {
   // opts: { stage, canvas, assetsUrl, readAsset(name), audioContext(), actions: { export(slot), import(slot), delete(slot) }, injectKey(name, down), log }
   // readAsset (round 70) is how a build with no server hands over its own files
@@ -838,8 +840,8 @@ export function setIniOption(text, name, value) {
 export const CRASH_ISSUE_REPO_URL = 'https://github.com/chiikabu/the-browsing-of-isaac/issues/new';
 export const CRASH_ISSUE_MAX_URL = 7200;
 
-const CRASH_STOP_RE = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in\b|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT: |Aborted\(|lazy (?:read|pread) FAILED/i;
-const CRASH_SUMMARY_RE = /^\[isaac\]\[(?:dispatch|heap|gl|web-gl|audio|mod)\]|^\[mods\]|^\s*frames presented:/i;
+const CRASH_STOP_RE = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in (?!the XInput DLL\b)|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT:\s*(?:aborted|main trapped|boot trapped)|Aborted\(|lazy (?:read|pread) FAILED|module instantiation failed/i;
+const CRASH_SUMMARY_RE = /^\[isaac\]\[(?:dispatch|heap|gl|web-gl|audio|mod|va_ring)\]|^\[mods\]|^\s*frames presented:/i;
 const CRASH_NOISE_RE = /^\[isaac\]\[(?:fastpath|audio-web|threads|input|profile|stub)\]|^\[isaac\]\s+\d+ x |stub report|^\s+\d+ x sub_/;
 
 function sanitizeOneLine(s, maxLen = 200) {
@@ -895,6 +897,8 @@ function prioritizeCrashLogs(logs) {
   if (!Array.isArray(logs) || !logs.length) return [];
   const all = logs.map((l) => String(l == null ? '' : l));
   const firstStop = all.findIndex((l) => CRASH_STOP_RE.test(l));
+  let lastStop = -1;
+  for (let i = all.length - 1; i >= 0; i--) if (CRASH_STOP_RE.test(all[i])) { lastStop = i; break; }
   const picked = [];
   const seen = new Set();
   const add = (idx) => {
@@ -907,6 +911,11 @@ function prioritizeCrashLogs(logs) {
     let stopAdded = 0;
     for (let i = firstStop; i < all.length && stopAdded < 28; i++) {
       if (CRASH_STOP_RE.test(all[i]) || !CRASH_NOISE_RE.test(all[i])) { add(i); stopAdded++; }
+    }
+    if (lastStop > firstStop + 28) {
+      for (let i = Math.max(firstStop, lastStop - 12); i <= Math.min(all.length - 1, lastStop + 12); i++) {
+        if (CRASH_STOP_RE.test(all[i]) || !CRASH_NOISE_RE.test(all[i])) add(i);
+      }
     }
     let summaryAdded = 0;
     for (let i = firstStop; i < all.length && summaryAdded < 8; i++) {

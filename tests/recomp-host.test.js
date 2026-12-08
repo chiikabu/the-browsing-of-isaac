@@ -848,3 +848,23 @@ test('Release 35 selftest proves compacted layout, dynamic FS table growth, and 
   assert.match(out, /r35 fs_win_slots: 2-slot LRU cap evicts window 0/);
   assert.equal(b.run.failures, 0);
 });
+
+test('Release 36 (#37): overflow-VA range helpers guard all guest memory shims and fastpaths', (t) => {
+  const hdr = readFileSync(join(src, 'include', 'isaac_host.h'), 'utf8');
+  assert.match(hdr, /isaac_guest_region_end\(uint32_t va\)/);
+  assert.match(hdr, /isaac_is_guest_range\(uint32_t va, uint32_t len\)/);
+  const fp = readFileSync(join(src, 'src', 'host_fastpath.c'), 'utf8');
+  assert.match(fp, /isaac_guest_region_end\(va\)/, 'uniform_string_room must bound by guest region end, not ISAAC_GUEST_LIMIT_VA');
+  assert.match(fp, /isaac_is_guest_range\(va, len\)/);
+  const crt = readFileSync(join(src, 'src', 'host_shims_crtstartup.c'), 'utf8');
+  assert.match(crt, /isaac_is_guest_range\(dst, n\)/);
+  const fwd = readFileSync(join(src, 'src', 'host_shims_forward.c'), 'utf8');
+  assert.match(fwd, /isaac_is_guest_range\(p, n\)/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r36 overflow-va: isaac_guest_region_end returns exact region end/);
+  assert.match(out, /r36 overflow-va: isaac_is_guest_range rejects cross-region/);
+  assert.match(out, /r36 overflow-va: memset\/memcpy refuse cross-region arena->overflow spans safely/);
+  assert.equal(b.run.failures, 0);
+});

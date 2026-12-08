@@ -1404,3 +1404,109 @@ test('R35: recipe.js rejects cleanly when WebCodecs AudioDecoder is unavailable'
     /WebCodecs AudioDecoder \(Vorbis\) is not supported/,
   );
 });
+
+test('R36 #36: compilePortableWasm catches compileStreaming ReadableStream error and falls back to bytesFor + WebAssembly.compile', async () => {
+  const source = playSourceForVm();
+  const { elements, document } = buildPlayDom();
+  const rawBuf = new ArrayBuffer(16);
+  const rawView = new Uint8Array(rawBuf);
+  const fakeModule = { tag: 'fallback-after-stream-fail' };
+  let bytesForCalls = 0, compileCalls = 0;
+  const window = {
+    __isaacPortableData: {},
+    isaacPortable: {
+      manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+      index: [],
+      progress: () => ({ received: 16, total: 16 }),
+      lastStreamError: 'piece 0:0: HTTP 503',
+      streamFor: () => new ReadableStream({ pull(c) { c.error(new Error('piece 0:0: HTTP 503')); } }),
+      bytesFor: async () => { bytesForCalls += 1; return rawView; },
+    },
+    addEventListener() {},
+    isaacLog: [],
+  };
+  function FakeMemory(desc) { this.desc = desc; }
+  function FakeModule() {}
+  FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+  const context = {
+    window, document, location: new URL('https://game.invalid/play.html'),
+    navigator: { deviceMemory: 8, userAgent: 'Mozilla/5.0 (X11; CrOS x86_64) Chrome/150.0.0.0' },
+    URL, URLSearchParams, TextEncoder, TextDecoder, Response, ReadableStream, console,
+    performance: { now: () => 0 },
+    WebAssembly: {
+      Suspending() {}, promising: (fn) => fn,
+      Memory: FakeMemory,
+      Module: FakeModule,
+      compileStreaming: async () => {
+        throw new Error('WebAssembly compilation aborted: Network error: Failed to read from a ReadableStream.');
+      },
+      compile: async (bytes) => { compileCalls += 1; assert.equal(bytes.byteLength, 16); return fakeModule; },
+    },
+    fetch: async () => { throw new Error('unexpected fetch'); },
+    requestAnimationFrame: () => {},
+    setInterval: () => {},
+    __importBoot: async () => {},
+    createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+    createPaperMenu: () => ({}),
+    createModsMenu: () => ({ isOpen: () => false }),
+    createMenuTag: () => ({ setShown() {}, hit: () => false }),
+    createModBrowser: () => ({ isOpen: () => false }),
+    createTouchControls: () => ({ destroy() {} }),
+    createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+    sampleReadout: () => ({ speed: null }),
+  };
+  await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+  const cfg = {};
+  await window.isaacPageHooks.prepareWasm(cfg);
+  assert.equal(bytesForCalls, 1, 'falls back to portable.bytesFor("boot.wasm") after compileStreaming failure');
+  assert.equal(compileCalls, 1, 'compiles buffered bytes via WebAssembly.compile');
+  assert.equal(window.isaacWasmStreamed, false);
+  if (typeof ArrayBuffer.prototype.transfer === 'function') {
+    assert.equal(rawBuf.detached, true, 'detaches fallback ArrayBuffer before WebAssembly.Memory');
+  }
+  assert.ok(window.isaacLog.some((l) => l.includes('piece 0:0: HTTP 503')), 'records underlying stream error in isaacLog');
+  assert.equal(elements.get('error').hidden, true, 'page recovers cleanly without showing error panel');
+});
+
+test('R36 #28/#37: coop_menu.mjs Isaac parchment Multiplayer Tab, zero ESC button, and pad/log fixes', async () => {
+  const { extractCoopCode, sanitizeJoinDraft, buildCoopMenuModel } = await import('../scripts/recomp/web/coop_menu.mjs');
+
+  assert.equal(extractCoopCode('ab3k9p'), 'AB3K9P');
+  assert.equal(extractCoopCode('AB3-K9P'), 'AB3K9P');
+  assert.equal(extractCoopCode('https://tboi.online/?coop=ab3k9p&foo=1'), 'AB3K9P');
+  assert.equal(extractCoopCode('short'), null);
+  assert.equal(sanitizeJoinDraft('https://tboi.online/?coop=xy2345'), 'XY2345');
+  assert.equal(sanitizeJoinDraft('ab-3!'), 'AB3');
+
+  const idle = buildCoopMenuModel({ snap: { hosting: false, connecting: false, fps: 60, peers: [] }, joinCode: 'AB3K' });
+  assert.equal(idle.title, 'ONLINE MULTIPLAYER');
+  assert.deepEqual(idle.rows.map((r) => r.id), ['host', 'join', 'quality', 'back']);
+  assert.equal(idle.rows[1].label, 'JOIN CODE: AB3K');
+  assert.equal(idle.rows[2].note, '60 FPS');
+
+  const hosted = buildCoopMenuModel({
+    snap: {
+      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60,
+      peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 14.2 }],
+    },
+  });
+  assert.equal(hosted.codeBanner, 'CODE:  A B 3 K 9 P');
+  assert.deepEqual(hosted.roster, ['P1 HOST', 'P2 14MS', 'P3 OPEN', 'P4 OPEN']);
+  assert.deepEqual(hosted.rows.map((r) => r.id), ['copy-link', 'copy-code', 'quality', 'kick:p2', 'stop', 'back']);
+
+  // Structural invariants across play.mjs, play.html, boot_web.mjs
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  assert.ok(play.includes('const ONLINE_SCREEN = 19;'), 'Multiplayer tab binds to ONLINE_SCREEN = 19');
+  assert.ok(play.includes('createCoopMenu({'), 'play.mjs uses Isaac parchment coop_menu.mjs');
+  assert.ok(!play.includes('coopTag') && !play.includes('coop-dialog') && !play.includes('coop-badge'),
+    'ZERO ESC pause menu co-op tag, ZERO dark HTML dialog, ZERO floating badge');
+  assert.ok(!html.includes('#coop-dialog') && !html.includes('#coop-badge'), 'play.html has zero dark dialog or floating badge CSS');
+  assert.ok(html.includes('#coop-video') && html.includes('image-rendering: pixelated'), 'play.html styles guest video pixel-crisp');
+  assert.ok(play.includes('if (coopHost && typeof coopHost.onPresent === \'function\') coopHost.onPresent();'),
+    'play.mjs wires coopHost.onPresent() synchronously inside hooks.onPresent');
+  assert.ok(boot.includes('if (hasRemote) padIdleFrame = -1;'), 'boot_web.mjs bypasses padIdleFrame when remote guests are attached');
+  assert.ok(boot.includes('done.presented = Math.max(presented, window.isaacFrame | 0);'), 'boot_web.mjs records live presented frame count');
+});

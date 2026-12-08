@@ -844,8 +844,7 @@ uint32_t isaac_fast_pathhash(uint32_t str_va) {
 
 /* [va, va+len) is guest memory (and does not wrap). */
 int isaac_fast_guest_range(uint32_t va, uint32_t len) {
-    if (!len) return isaac_is_guest_va(va);
-    return va + len >= va && isaac_is_guest_va(va + len - 1u);
+    return isaac_is_guest_range(va, len);
 }
 
 /* Bob Jenkins' isaac() (0x00aa94a0) on the engine's context layout:
@@ -1708,7 +1707,8 @@ static int uniform_range(uint32_t va, uint32_t len, const UniformFrame *f) {
  * This bounds the native string walk without strlen/strcmp overreads. */
 static uint32_t uniform_string_room(uint32_t va, const UniformFrame *f) {
     if (!uniform_range(va, 1u, f)) return 0u;
-    uint32_t end = ISAAC_GUEST_LIMIT_VA;
+    uint32_t end = isaac_guest_region_end(va);
+    if (!end) return 0u;
     if (va < f->lo && f->lo < end) end = f->lo;
     if (va < f->seh && f->seh < end) end = f->seh;
     return end - va;
@@ -2213,8 +2213,8 @@ uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source
  * Returns the matched node VA (or sentinel VA if absent), or 0 on bad/cyclic
  * input so the lifted body handles any fault. */
 static inline int fast_guest_ok(uint32_t va, uint32_t n) {
-    if (va >= 0x1000u && va <= ISAAC_GUEST_LIMIT_VA - n) return 1;
-    return isaac_fast_guest_range(va, n);
+    if (va >= 0x1000u && n <= ISAAC_GUEST_LIMIT_VA && va <= ISAAC_GUEST_LIMIT_VA - n) return 1;
+    return va >= 0x1000u && isaac_is_guest_range(va, n);
 }
 
 uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va) {

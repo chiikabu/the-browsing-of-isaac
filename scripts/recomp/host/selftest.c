@@ -8207,6 +8207,68 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Release 36 (#37): overflow-VA range/boundary safety & cross-region refusal.
+     * Heavy mod stacks allocate inside g_isaac_ovf[] (>= ISAAC_HOST_BASE_VA).
+     * Verify isaac_guest_region_end, isaac_is_guest_range, and CRT memory shims
+     * handle overflow segments cleanly and refuse arena->overflow cross-region
+     * spans and 32-bit wrap-arounds. */
+    {
+        extern void imp_vcruntime140__memset(CpuState *s);
+        extern void imp_vcruntime140__memcpy(CpuState *s);
+        check(g_isaac_ovf_n >= 1u && g_isaac_ovf[0][0] >= ISAAC_HOST_BASE_VA && g_isaac_ovf[0][1] >= 0x1000u,
+              "r36 overflow-va: at least one overflow segment above ISAAC_HOST_BASE_VA is live");
+        if (g_isaac_ovf_n >= 1u && g_isaac_ovf[0][1] >= 0x1000u) {
+            const uint32_t ovf_s = g_isaac_ovf[0][0];
+            const uint32_t ovf_n = g_isaac_ovf[0][1];
+            const uint32_t ovf_e = ovf_s + ovf_n;
+            const uint32_t host_va = ISAAC_HOST_BASE_VA + 0x40u;
+
+            check(isaac_guest_region_end(ISAAC_HEAP_VA) == ISAAC_GUEST_LIMIT_VA
+                  && isaac_guest_region_end(ovf_s + 0x100u) == ovf_e
+                  && isaac_guest_region_end(host_va) == 0u
+                  && isaac_guest_region_end(ISAAC_GUEST_LIMIT_VA) == 0u,
+                  "r36 overflow-va: isaac_guest_region_end returns exact region end for arena/overflow and 0 for host");
+
+            check(isaac_is_guest_range(ISAAC_HEAP_VA, 256u)
+                  && isaac_is_guest_range(ovf_s + 0x100u, 256u)
+                  && isaac_is_guest_range(ovf_e - 16u, 16u)
+                  && !isaac_is_guest_range(ovf_e - 16u, 17u)
+                  && !isaac_is_guest_range(ISAAC_HEAP_VA, (ovf_s + 64u) - ISAAC_HEAP_VA)
+                  && !isaac_is_guest_range(host_va, (ovf_s + 64u) - host_va)
+                  && !isaac_is_guest_range(0xFFFFFFF0u, 0x20u)
+                  && !isaac_is_guest_range(ovf_s, 0xFFFFFF00u),
+                  "r36 overflow-va: isaac_is_guest_range rejects cross-region, past-end, host, and wrap spans");
+
+            /* Cross-region memset/memcpy bridging arena->overflow must be refused
+             * without touching overflow bytes or host memory in between. */
+            uint8_t saved = *(uint8_t *)isaac_g(ovf_s + 32u);
+            *(uint8_t *)isaac_g(ovf_s + 32u) = 0xA5u;
+            uint32_t cross_len = (ovf_s + 64u) - (ISAAC_GUEST_LIMIT_VA - 32u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, ISAAC_GUEST_LIMIT_VA - 32u);
+            isaac_w32(cpu.ESP + 8u, 0x5Au);
+            isaac_w32(cpu.ESP + 12u, cross_len);
+            imp_vcruntime140__memset(&cpu);
+            int memset_safe = (*(uint8_t *)isaac_g(ovf_s + 32u) == 0xA5u);
+
+            uint32_t src_buf = isaac_guest_alloc(64u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, ISAAC_GUEST_LIMIT_VA - 32u);
+            isaac_w32(cpu.ESP + 8u, src_buf);
+            isaac_w32(cpu.ESP + 12u, cross_len);
+            imp_vcruntime140__memcpy(&cpu);
+            int memcpy_safe = (*(uint8_t *)isaac_g(ovf_s + 32u) == 0xA5u);
+            *(uint8_t *)isaac_g(ovf_s + 32u) = saved;
+            if (src_buf) isaac_guest_free(src_buf);
+            check(memset_safe && memcpy_safe,
+                  "r36 overflow-va: memset/memcpy refuse cross-region arena->overflow spans safely");
+        }
+    }
+
     isaac_module_report();
 
     isaac_heap_report();

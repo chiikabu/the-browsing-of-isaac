@@ -130,14 +130,23 @@ const pads = createPads(() => (typeof navigator !== 'undefined' && navigator.get
 const padGates = [createPadGate(), createPadGate(), createPadGate(), createPadGate()];
 const padGateDirty = [false, false, false, false];
 let padIdleFrame = -1;
+const mergedPadState = (slot) => {
+  const local = pads.state(slot);
+  if (local) return local;
+  const vp = window.isaacVirtualPads;
+  return vp && vp.count() > 0 ? vp.stateFor(slot) : null;
+};
 cfg.isaacPadState = (slot) => {
   const fr = window.isaacFrame | 0;
+  const vp = window.isaacVirtualPads;
+  const hasRemote = !!(vp && vp.count() > 0);
+  if (hasRemote) padIdleFrame = -1;
   if (fr > 0 && fr === padIdleFrame) return null;
   const s = slot & 3;
-  const st = pads.state(slot);
+  const st = mergedPadState(slot);
   if (!st) {
     if (padGateDirty[s]) { padGates[s](null, false); padGateDirty[s] = false; }
-    if (s === 0 && fr > 0) {
+    if (!hasRemote && s === 0 && fr > 0) {
       for (let i = 1; i < 4; i++) if (padGateDirty[i]) { padGates[i](null, false); padGateDirty[i] = false; }
       padIdleFrame = fr;
     }
@@ -149,8 +158,20 @@ cfg.isaacPadState = (slot) => {
   return padGates[s](st, captured);
 };
 window.isaacPadReader = pads;
-cfg.isaacPadRumble = (slot, left, right) => { rumble(pads.pad(slot), left, right); };
-window.isaacPads = () => ({ count: pads.count(), slots: [0, 1, 2, 3].map((i) => pads.state(i)) });
+window.isaacPadWake = () => { pads.wake(); padIdleFrame = -1; };
+cfg.isaacPadRumble = (slot, left, right) => {
+  const local = pads.pad(slot);
+  if (local) { rumble(local, left, right); return; }
+  const vp = window.isaacVirtualPads;
+  const peer = vp && vp.count() > 0 ? vp.peerAt(slot) : null;
+  if (peer && typeof window.isaacVirtualPadRumble === 'function') window.isaacVirtualPadRumble(peer.peerId, left, right);
+};
+window.isaacPads = () => {
+  const localCount = pads.count();
+  const vp = window.isaacVirtualPads;
+  const remoteCount = vp ? vp.count() : 0;
+  return { count: Math.min(4, localCount + remoteCount), localCount, remoteCount, slots: [0, 1, 2, 3].map((i) => mergedPadState(i)) };
+};
 if (typeof window.addEventListener === 'function') {
   window.addEventListener('gamepadconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
   window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} disconnected`); });
@@ -1791,10 +1812,10 @@ try {
   log(`RESULT: aborted: ${e.message}`);
   done.error = e.message;
 }
-done.presented = presented;
+done.presented = Math.max(presented, window.isaacFrame | 0);
 done.lazyReads = lazyReads;
 done.lazyBytes = lazyBytes;
-log(`  frames presented: ${presented}; lazy reads: ${lazyReads} files, ${(lazyBytes / 1048576).toFixed(1)} MB; scripted inputs delivered: ${inputsDelivered}, pending: ${timeline.length}`);
+log(`  frames presented: ${done.presented}; lazy reads: ${lazyReads} files, ${(lazyBytes / 1048576).toFixed(1)} MB; scripted inputs delivered: ${inputsDelivered}, pending: ${timeline.length}`);
 logEl.textContent = window.isaacLog.slice(-12).join('\n');
 window.isaacDone = done;
 if (hooks.onDone) hooks.onDone(done);

@@ -12,7 +12,7 @@ import {
   DEFAULT_SIGNAL_URL, normalizeCoopCode, coopInviteUrl, resolveSignalUrl, isNewerSeq,
   encodePadPacket, decodePadPacket, encodeRumblePacket, decodeRumblePacket,
   encodePingPacket, decodePingPacket, NEUTRAL_PAD, keyboardToXInput, mergeXInput,
-  createVirtualPadRegistry,
+  createVirtualPadRegistry, adaptiveVideoBitrate, mungeSdp,
 } from '../scripts/recomp/web/coop.mjs';
 import { XI } from '../scripts/recomp/web/gamepad.mjs';
 import { isRunSaveKey } from '../scripts/recomp/web/menu_overlay.mjs';
@@ -244,34 +244,79 @@ test('keyboardToXInput and mergeXInput map Isaac guest controls accurately', () 
   assert.equal(merged.lt, 255);
 });
 
-test('createVirtualPadRegistry assigns free slots, drops out-of-order packets, and neutralizes stale peers', () => {
+test('createVirtualPadRegistry reserves slot 0 for host, keeps stable slots 1..3, drops out-of-order packets, and neutralizes stale peers', () => {
   let t = 1000;
   const reg = createVirtualPadRegistry({ staleMs: 500, now: () => t });
-  reg.attach('g1');
-  reg.attach('g2');
+  const r1 = reg.attach('g1', 1);
+  const r2 = reg.attach('g2', 2);
+  assert.equal(r1.slot, 1);
+  assert.equal(r2.slot, 2);
   assert.equal(reg.count(), 2);
+  assert.equal(reg.hasAny(), true);
 
-  // With 1 local pad, guests occupy slots 1 and 2
-  assert.equal(reg.peerAt(0, 1), null);
-  assert.equal(reg.peerAt(1, 1).peerId, 'g1');
-  assert.equal(reg.peerAt(2, 1).peerId, 'g2');
-  assert.equal(reg.peerAt(3, 1), null);
+  // Slot 0 is strictly reserved for Host's local gamepad; guests live in slots 1..3
+  assert.equal(reg.peerAt(0, 0), null);
+  assert.equal(reg.stateFor(0, 0), null);
+  assert.equal(reg.peerAt(1, 0).peerId, 'g1');
+  assert.equal(reg.peerAt(2, 0).peerId, 'g2');
+  assert.equal(reg.peerAt(3, 0), null);
 
   // Packet counter increments on state change, old seq rejected
-  const s0 = reg.stateFor(0, 0);
-  assert.equal(s0.packet, 1);
+  const s1 = reg.stateFor(1, 0);
+  assert.equal(s1.packet, 1);
   assert.equal(reg.update('g1', 10, { ...NEUTRAL_PAD, buttons: XI.START }), true);
-  assert.equal(reg.stateFor(0, 0).buttons, XI.START);
-  assert.equal(reg.stateFor(0, 0).packet, 2);
+  assert.equal(reg.stateFor(1, 0).buttons, XI.START);
+  assert.equal(reg.stateFor(1, 0).packet, 2);
   assert.equal(reg.update('g1', 9, { ...NEUTRAL_PAD, buttons: XI.B }), false, 'stale seq rejected');
-  assert.equal(reg.stateFor(0, 0).buttons, XI.START);
+  assert.equal(reg.stateFor(1, 0).buttons, XI.START);
 
   // Staleness resets outputs to neutral so a lag spike does not hold movement forever
   t += 600;
-  assert.equal(reg.stateFor(0, 0).buttons, 0);
+  assert.equal(reg.stateFor(1, 0).buttons, 0);
+
+  // Detaching g1 (slot 1) leaves g2 pinned on slot 2 without shifting XInput indices mid-run
   reg.detach('g1');
   assert.equal(reg.count(), 1);
-  assert.equal(reg.peerAt(0, 0).peerId, 'g2');
+  assert.equal(reg.peerAt(1, 0), null);
+  assert.equal(reg.peerAt(2, 0).peerId, 'g2');
+  const r3 = reg.attach('g3');
+  assert.equal(r3.slot, 1, 'next guest reuses freed slot 1');
+});
+
+test('Release 36 Arch B crispness & low-latency SDP / bitrate helpers', () => {
+  assert.equal(adaptiveVideoBitrate(1, 60), 5500000);
+  assert.equal(adaptiveVideoBitrate(2, 60), 4000000);
+  assert.equal(adaptiveVideoBitrate(3, 60), 3000000);
+  assert.equal(adaptiveVideoBitrate(1, 30), 3500000);
+
+  const sampleSdp = [
+    'v=0',
+    'o=- 1 2 IN IP4 127.0.0.1',
+    's=-',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'c=IN IP4 0.0.0.0',
+    'a=rtpmap:111 opus/48000/2',
+    'a=fmtp:111 minptime=20;useinbandfec=1',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
+    'c=IN IP4 0.0.0.0',
+    'a=rtpmap:96 H264/90000',
+    'a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+    'a=rtpmap:97 rtx/90000',
+    'a=fmtp:97 apt=96',
+    'a=rtpmap:98 VP9/90000',
+    '',
+  ].join('\r\n');
+
+  const out = mungeSdp(sampleSdp, { maxBitrateKbps: 5500, startBitrateKbps: 3500, minBitrateKbps: 1500 });
+  assert.ok(out.includes('a=ptime:10'), 'Opus audio uses 10 ms framing');
+  assert.ok(out.includes('stereo=1') && out.includes('sprop-stereo=1') && out.includes('maxaveragebitrate=128000') && out.includes('usedtx=0'),
+    'Opus fmtp enables stereo 128 kbps without DTX');
+  assert.ok(out.includes('b=AS:5500'), 'video section sets max bitrate');
+  assert.ok(/a=fmtp:96 [^\r\n]*x-google-start-bitrate=3500;x-google-min-bitrate=1500;x-google-max-bitrate=5500/.test(out),
+    'H264 fmtp injects start/min/max bitrate');
+  assert.ok(/a=fmtp:98 x-google-start-bitrate=3500;x-google-min-bitrate=1500;x-google-max-bitrate=5500/.test(out),
+    'VP9 without pre-existing fmtp receives start/min/max bitrate');
+  assert.ok(/a=fmtp:97 apt=96\r\n/.test(out), 'RTX fmtp is untouched');
 });
 
 test('signal_server.mjs handles host, 3-guest cap, signal relay, kick, health, and host disconnect', async () => {
@@ -377,14 +422,18 @@ test('issue #31: isRunSaveKey targets only suspended run files and preserves per
   assert.equal(isRunSaveKey('c:/isaac/documents/my games/binding of isaac repentance+/options.ini'), false);
 });
 
-test('web integration contracts: co-op is cleanly dormant in shipped UI, clearrun-btn stays wired', () => {
+test('Release 36 co-op engine & web contracts: no HTML dialog/badge, crisp low-latency capture, clearrun-btn wired', () => {
+  const coop = webSrc('coop.mjs');
   const play = webSrc('play.mjs');
-  const boot = webSrc('boot_web.mjs');
   const html = webSrc('play.html');
 
-  assert.ok(!/coop\.mjs|startCoopGuest|createCoopHost|coopTag|ONLINE CO-OP/i.test(play), 'play.mjs has no co-op UI or import while hidden');
-  assert.ok(!/isaacVirtualPads|isaacVirtualPadRumble|coop-dialog/.test(boot), 'boot_web.mjs has no unused co-op hooks while hidden');
-  assert.ok(!/coop-dialog|coop-guest|coop-badge/.test(html), 'play.html has no co-op styles or markup while hidden');
+  assert.ok(!/coop-dialog|coop-badge/.test(coop), 'coop.mjs creates no legacy dark HTML dialog or floating badge');
+  assert.ok(!/coop-dialog|coop-badge/.test(html), 'play.html has no legacy dialog or floating badge styles');
+  assert.ok(!coop.includes(']]>'), 'coop.mjs has no CDATA terminator for SVG embedding');
+  assert.ok(coop.includes('captureStream(0)') && coop.includes('requestFrame'), 'host prefers present-synced captureStream(0) + requestFrame');
+  assert.ok(coop.includes("contentHint = 'detail'") && coop.includes("degradationPreference = 'maintain-resolution'"), 'video sender preserves sharp pixel art');
+  assert.ok(coop.includes('playoutDelayHint = 0') && coop.includes('jitterBufferTarget = 0'), 'guest receiver minimizes jitter buffer delay');
+  assert.ok(coop.includes('iceRestart: true'), 'host attempts automatic ICE restart on disconnect');
 
   assert.ok(html.includes('id="clearrun-btn"'), 'play.html provides Clear saved run recovery button');
   assert.ok(play.includes('offerClearRun()') && play.includes('window.isaacClearSavedRuns = clearSavedRuns'), 'play.mjs exposes Issue #31 clear-run safeguard');

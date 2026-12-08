@@ -1601,14 +1601,17 @@ void imp_api_ms_win_crt_stdio__fread(CpuState *restrict cpu) {
     uint32_t got = 0;
     if (fi != 0xFFFFFFFFu) {
         fs_entry *e = fs_file_entry(fi);
-        uint64_t pos = g_file_pos[fi];
-        uint64_t avail = (pos < e->size) ? e->size - pos : 0;
-        got = (uint32_t)(avail < want ? avail : want);
-        if (got) {
-            if (e->windowed) got = fs_window_read(e, pos, got, (uint8_t *)isaac_g(dst));
-            else if (e->ranged) got = fs_ranged_read_fd(fi, e, pos, got, (uint8_t *)isaac_g(dst));
-            else memcpy(isaac_g(dst), e->data + (size_t)pos, got);
-            g_file_pos[fi] = pos + got;
+        if (e) {
+            uint64_t pos = g_file_pos[fi];
+            uint64_t avail = (pos < e->size) ? e->size - pos : 0;
+            got = (uint32_t)(avail < want ? avail : want);
+            if (got) {
+                if (e->windowed) got = fs_window_read(e, pos, got, (uint8_t *)isaac_g(dst));
+                else if (e->ranged) got = fs_ranged_read_fd(fi, e, pos, got, (uint8_t *)isaac_g(dst));
+                else if (e->data) memcpy(isaac_g(dst), e->data + (size_t)pos, got);
+                else got = 0;
+                g_file_pos[fi] = pos + got;
+            }
         }
     }
     /* ISAAC_FS_READ_TRACE=<substring>: log the reads of the files whose key
@@ -1636,13 +1639,15 @@ void imp_api_ms_win_crt_stdio__fwrite(CpuState *restrict cpu) {
     uint32_t tok = isaac_r32(fp + 0x10u);
     uint32_t fi = fs_tok_to_idx(tok);
     uint32_t got = 0;
-    if (fi != 0xFFFFFFFFu && g_file_w[fi] && fs_file_entry(fi)->windowed) {
-        isaac_log("[isaac][fs] fwrite to the windowed file '%s': refused (archives are read-only here)",
-                  fs_file_entry(fi)->key);
-        fi = 0xFFFFFFFFu;
-    }
     if (fi != 0xFFFFFFFFu && g_file_w[fi]) {
         fs_entry *e = fs_file_entry(fi);
+        if (!e) { cpu->EAX = 0; return; }
+        if (e->windowed) {
+            isaac_log("[isaac][fs] fwrite to the windowed file '%s': refused (archives are read-only here)",
+                      e->key);
+            cpu->EAX = 0;
+            return;
+        }
         uint64_t pos = g_file_pos[fi], end = pos + want;
         if (end > e->cap) {
             uint64_t ncap = end + 4096u;
@@ -1665,14 +1670,14 @@ void imp_api_ms_win_crt_stdio__fgetc(CpuState *restrict cpu) {
     int c = -1;
     if (fi != 0xFFFFFFFFu) {
         fs_entry *e = fs_file_entry(fi);
-        if (g_file_pos[fi] < e->size) {
+        if (e && g_file_pos[fi] < e->size) {
             if (e->windowed) {
                 uint8_t b = 0;
                 c = fs_window_read(e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
             } else if (e->ranged) {
                 uint8_t b = 0;
                 c = fs_ranged_read_fd(fi, e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
-            } else {
+            } else if (e->data) {
                 c = e->data[(size_t)g_file_pos[fi]];
             }
             ++g_file_pos[fi];
@@ -1687,8 +1692,8 @@ void imp_api_ms_win_crt_stdio__fputc(CpuState *restrict cpu) {
     uint32_t fi = fs_tok_to_idx(tok);
     if (fi == 0xFFFFFFFFu || !g_file_w[fi]) { cpu->EAX = 0xFFFFFFFFu; return; }
     fs_entry *e = fs_file_entry(fi);
+    if (!e || e->windowed) { cpu->EAX = 0xFFFFFFFFu; return; }   /* archives are read-only here */
     uint64_t pos = g_file_pos[fi];
-    if (e->windowed) { cpu->EAX = 0xFFFFFFFFu; return; }   /* archives are read-only here */
     if (pos + 1 > e->cap) {
         uint64_t ncap = pos + 4096u;
         uint8_t *nd = realloc(e->data, (size_t)ncap);
@@ -1718,6 +1723,7 @@ void imp_api_ms_win_crt_stdio__fseek(CpuState *restrict cpu) {
     uint32_t fi = fs_tok_to_idx(tok);
     if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
     fs_entry *e = fs_file_entry(fi);
+    if (!e) { cpu->EAX = (uint32_t)-1; return; }
     int64_t base = 0;
     if (whence == 1) base = (int64_t)g_file_pos[fi];
     else if (whence == 2) base = (int64_t)e->size;
@@ -1736,6 +1742,7 @@ void imp_api_ms_win_crt_stdio___fseeki64(CpuState *restrict cpu) {
     uint32_t fi = fs_tok_to_idx(tok);
     if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
     fs_entry *e = fs_file_entry(fi);
+    if (!e) { cpu->EAX = (uint32_t)-1; return; }
     int64_t base = 0;
     if (whence == 1) base = (int64_t)g_file_pos[fi];
     else if (whence == 2) base = (int64_t)e->size;
@@ -1771,7 +1778,7 @@ void imp_api_ms_win_crt_stdio__fsetpos(CpuState *restrict cpu) {
     if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
     uint64_t v = (uint64_t)isaac_r32(ppos) | ((uint64_t)isaac_r32(ppos + 4) << 32);
     fs_entry *e = fs_file_entry(fi);
-    if (v > e->size) { cpu->EAX = (uint32_t)-1; return; }
+    if (!e || v > e->size) { cpu->EAX = (uint32_t)-1; return; }
     g_file_pos[fi] = v;
     cpu->EAX = 0;
 }

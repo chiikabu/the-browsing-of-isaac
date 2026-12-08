@@ -240,7 +240,7 @@ void imp_vcruntime140__memset(CpuState *restrict cpu) {
     uint32_t c   = isaac_arg(cpu, 1);
     uint32_t n   = isaac_arg(cpu, 2);
     if (n) {
-        if (!isaac_is_guest_va(dst) || !isaac_is_guest_va(dst + n - 1)) {
+        if (!isaac_is_guest_range(dst, n)) {
             isaac_log("[isaac][crt] memset(0x%08x, %u, %u) crosses the guest "
                       "limit 0x%08x -- refusing, this would corrupt the "
                       "runtime (caller 0x%08x)",

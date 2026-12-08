@@ -37,10 +37,7 @@
 /* ---- argument / result plumbing ---------------------------------------- */
 
 static int gp_ok(uint32_t p, uint32_t n) {
-    if (!p) return 0;
-    if (!isaac_is_guest_va(p)) return 0;
-    if (n && !isaac_is_guest_va(p + n - 1)) return 0;
-    return 1;
+    return p != 0u && isaac_is_guest_range(p, n);
 }
 
 /* A guest pointer that must be readable/writable for n bytes, else the shim

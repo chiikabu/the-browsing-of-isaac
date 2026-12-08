@@ -1666,3 +1666,65 @@ test('portable R35 #33/#34: low-RAM / mobile caps cache to 64 MiB and prefetch l
   await turn();
   assert.equal(background().length, 2, 'low-RAM mobile caps unread lookahead at AHEAD=2');
 });
+
+test('portable R36 #36: jsDelivr chunks fall back across mirrors to raw.githubusercontent.com and remember working mirror', { timeout: 5000 }, async () => {
+  const data = chunkData(5, 1);
+  data.base = 'https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@deadbeef/r36a';
+  data.streams[0].base = data.base;
+  data.streams[1].base = 'https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@deadbeef/r34b';
+  const a0Bytes = Buffer.alloc(PIECE, 0x31);
+  const a4Bytes = Buffer.alloc(PIECE, 0x35);
+  const h = deferredPortable(data);
+  await h.provider.ready;
+  // Simulate ChromeOS school proxy blocking cdn.jsdelivr.net + fastly/testingcf/gcore on a0.bin
+  const req0 = h.requests.find((r) => !r.settled && r.url.includes('cdn.jsdelivr.net') && fileName(r) === 'a0.bin');
+  assert.ok(req0, 'a0.bin starts on cdn.jsdelivr.net');
+  req0.fail(new TypeError('Failed to fetch'));
+  await turn();
+  for (const host of ['fastly.jsdelivr.net', 'testingcf.jsdelivr.net', 'gcore.jsdelivr.net']) {
+    const r = h.requests.find((x) => !x.settled && x.url.includes(host) && fileName(x) === 'a0.bin');
+    assert.ok(r, `a0.bin falls back to ${host}`);
+    r.reply(Buffer.alloc(0), { status: 403 });
+    await turn();
+  }
+  const rawReq = h.requests.find((x) => !x.settled && x.url === 'https://raw.githubusercontent.com/chiikabu/boi-portable/deadbeef/r36a/a0.bin');
+  assert.ok(rawReq, 'a0.bin falls back to raw.githubusercontent.com with clean path');
+  rawReq.reply(a0Bytes);
+  assert.deepEqual(Buffer.from(await h.provider.bytesFor('engine0', 0, 0)), a0Bytes);
+
+  // a4.bin (the 5th chunk, queued after a0.bin finishes) immediately starts on raw.githubusercontent.com!
+  await turn();
+  const a4Read = h.provider.bytesFor('engine4', 0, 0);
+  await turn();
+  const a4Reqs = h.requests.filter((x) => fileName(x) === 'a4.bin');
+  assert.equal(a4Reqs.length, 1, 'a4.bin hits the working mirror on its very first request');
+  assert.equal(a4Reqs[0].url, 'https://raw.githubusercontent.com/chiikabu/boi-portable/deadbeef/r36a/a4.bin');
+  a4Reqs[0].reply(a4Bytes);
+  assert.deepEqual(Buffer.from(await a4Read), a4Bytes);
+});
+
+test('portable R36 #36: streamFor records lastStreamError when a chunk fails', { timeout: 5000 }, async () => {
+  const data = chunkData(1, 1);
+  data.files['boot.wasm'] = { s: 0, at: 0, size: PIECE };
+  const h = deferredPortable(data, '?noranges=1');
+  await h.provider.ready;
+  pending(h, 'a0.bin', null).reply(Buffer.alloc(0), { status: 503 });
+  await turn();
+  const stream = h.provider.streamFor('boot.wasm');
+  const rd = stream.getReader();
+  const reading = rd.read();
+  await turn();
+  pending(h, 'a0.bin', null).reply(Buffer.alloc(0), { status: 503 });
+  await assert.rejects(reading, /HTTP 503/);
+  assert.match(String(h.provider.lastStreamError), /HTTP 503/, 'lastStreamError preserves underlying error for play.mjs');
+});
+
+test('portable R36 #28: ?coop=XXXXXX guest skips Stream A/B preload downloads (0 B)', { timeout: 5000 }, async () => {
+  const data = chunkData(4, 4);
+  const h = deferredPortable(data, '?coop=ABC234');
+  await h.provider.ready;
+  await turn();
+  assert.equal(h.requests.length, 0, 'coop guest downloads 0 chunks on ready');
+  assert.equal(h.provider.startPrefetch(), false, 'startPrefetch is disabled for coop guests');
+  assert.equal(h.requests.length, 0);
+});

@@ -1592,7 +1592,7 @@ static int impl_getptrhash(lua_State *L, const void *uv0) {
     if (!lua_isuserdata(L, 1)) return 0;
     const uint32_t *ud = (const uint32_t *)lua_touserdata(L, 1);
     const uint32_t eng = isaac_r32(0x00c71690u);
-    if (!eng || !isaac_is_guest_va(eng + 0x23u)) return 0;
+    if (!eng || !isaac_is_guest_range(eng, 0x24u)) return 0;
     const uint32_t h = isaac_r32(eng + 0x20u) ^ ud[1];
     lua_pushinteger(L, (lua_Integer)h);
     return 1;
@@ -1626,9 +1626,10 @@ static int impl_prop_vec_f32(lua_State *L, const void *uv0) {
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c82980u, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 3u)) return 0;
+    const uint32_t addr = self + off;
+    if (addr < self || !isaac_is_guest_range(addr, 4u)) return 0;
     float f;
-    memcpy(&f, isaac_g(self + off), 4);
+    memcpy(&f, isaac_g(addr), 4);
     lua_pushnumber(L, (lua_Number)f);
     return 1;
 }
@@ -1642,8 +1643,9 @@ static int impl_prop_c829e3_i32(lua_State *L, const void *uv0) {
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c829e3u, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 3u)) return 0;
-    lua_pushinteger(L, (lua_Integer)(int32_t)isaac_r32(self + off));
+    const uint32_t addr = self + off;
+    if (addr < self || !isaac_is_guest_range(addr, 4u)) return 0;
+    lua_pushinteger(L, (lua_Integer)(int32_t)isaac_r32(addr));
     return 1;
 }
 static int lb_prop_c829e3_i32_native(lua_State *L) {
@@ -1656,11 +1658,12 @@ static int impl_prop_entity_color32(lua_State *L, const void *uv0) {
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c82a1eu, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 0x1fu)) return 0;
+    const uint32_t addr = self + off;
+    if (addr < self || !isaac_is_guest_range(addr, 0x20u)) return 0;
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 0x28u, isaac_g(0x00c829e3u), nofin_enabled());
     u[0] = 0x00b7301cu;
     u[1] = isaac_va(u) + 8u;
-    memcpy(u + 2, isaac_g(self + off), 0x20u);
+    memcpy(u + 2, isaac_g(addr), 0x20u);
     return 1;
 }
 static int lb_prop_entity_color32_native(lua_State *L) {
@@ -1671,7 +1674,7 @@ static int lb_prop_entity_color32_native(lua_State *L) {
 static int impl_findbytype(lua_State *L, const void *uv0) {
     (void)uv0;
     const uint32_t eng = isaac_r32(0x00c71690u);
-    if (!eng || !isaac_is_guest_va(eng + 0x1bu) || isaac_r32(eng + 0x18u) != isaac_va(L)) return 0;
+    if (!eng || !isaac_is_guest_range(eng, 0x1cu) || isaac_r32(eng + 0x18u) != isaac_va(L)) return 0;
     const uint32_t game = isaac_r32(0x00c71678u);
     if (!game) { lua_createtable(L, 0, 0); return 1; }
     int ok = 0;
@@ -1691,7 +1694,7 @@ static int impl_findbytype(lua_State *L, const void *uv0) {
     const uint32_t cache_b = lua_toboolean(L, 4) ? 1u : 0u;
     const uint32_t ign_b   = lua_toboolean(L, 5) ? 1u : 0u;
     const uint32_t room = isaac_r32(game + 0x18300u);
-    if (!room || !isaac_is_guest_va(room + 0x1218u)) return 0;
+    if (!room || !isaac_is_guest_range(room, 0x121cu)) return 0;
     uint32_t stack_buf[256];
     const uint32_t *ents = NULL;
     uint32_t arr_ptr = 0u, count = 0u;
@@ -1702,12 +1705,12 @@ static int impl_findbytype(lua_State *L, const void *uv0) {
      * skips 0x0041af60's two KAGE::GetTimeNs -> emscripten_get_now() round trips
      * and guest vector alloc/free completely. */
     const uint32_t elist = room + 0x1218u;
-    if (type_i == 3 && var_i == 206 && isaac_is_guest_va(elist + 0xa0u)) {
+    if (type_i == 3 && var_i == 206 && isaac_is_guest_range(elist, 0xa4u)) {
         const uint32_t src = isaac_r32(elist + 0x94u);
         const uint32_t n   = isaac_r32(elist + 0x9cu);
         if (n == 0u) {
             direct_ok = 1;
-        } else if (src && n <= 256u && isaac_is_guest_va(src) && isaac_is_guest_va(src + n * 4u - 1u)) {
+        } else if (src && n <= 256u && isaac_is_guest_range(src, n * 4u)) {
             if (sub_i < 0) {
                 memcpy(stack_buf, isaac_g(src), n * 4u);
                 count = n;
@@ -1718,24 +1721,24 @@ static int impl_findbytype(lua_State *L, const void *uv0) {
                 int bad = 0;
                 for (uint32_t i = 0; i < n; ++i) {
                     const uint32_t e = p[i];
-                    if (!e || !isaac_is_guest_va(e + 0x34u)) { bad = 1; break; }
+                    if (!e || !isaac_is_guest_range(e, 0x34u)) { bad = 1; break; }
                     if ((int32_t)isaac_r32(e + 0x30u) == sub_i) stack_buf[count++] = e;
                 }
                 if (!bad) { ents = stack_buf; direct_ok = 1; }
             }
         }
-    } else if (!cache_b && isaac_is_guest_va(elist + 0x50u)) {
+    } else if (!cache_b && isaac_is_guest_range(elist, 0x54u)) {
         const uint32_t src = isaac_r32(elist + 0x44u);
         const uint32_t n   = isaac_r32(elist + 0x4cu);
         if (n == 0u) {
             direct_ok = 1;
-        } else if (src && n <= 4096u && isaac_is_guest_va(src) && isaac_is_guest_va(src + n * 4u - 1u)) {
+        } else if (src && n <= 4096u && isaac_is_guest_range(src, n * 4u)) {
             const uint32_t *p = (const uint32_t *)isaac_g(src);
             const int32_t want_t = (int32_t)type_i;
             int bad = 0;
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t e = p[i];
-                if (!e || !isaac_is_guest_va(e + 0x170u)) { bad = 1; break; }
+                if (!e || !isaac_is_guest_range(e, 0x170u)) { bad = 1; break; }
                 if ((int32_t)isaac_r32(e + 0x28u) != want_t) continue;
                 if (var_i >= 0 && (int32_t)isaac_r32(e + 0x2cu) != var_i) continue;
                 if (sub_i >= 0 && (int32_t)isaac_r32(e + 0x30u) != sub_i) continue;
@@ -1992,7 +1995,7 @@ static int impl_thunk_8b8410(lua_State *L, const void *uv0) {
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c82a13u, 0, &self)) return 0;
     uint32_t res_ptr = 0u;
-    if (fn == 0x00407480u && self && isaac_is_guest_va(self + 0x18300u) && isaac_is_guest_va(self + 0x18303u)) {
+    if (fn == 0x00407480u && self && isaac_is_guest_range(self, 0x18304u)) {
         /* Game::GetRoom(): mov eax, [ecx + 0x18300]; ret */
         res_ptr = isaac_r32(self + 0x18300u);
     } else {

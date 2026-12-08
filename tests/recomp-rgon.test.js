@@ -112,7 +112,7 @@ test('the layer never takes the bridge as a global, and gates REPENTOGON last', 
 });
 
 test('the bridge refuses what is not guest memory and what is not in the image', () => {
-  assert.match(host, /a < 0x1000u \|\| !isaac_is_guest_va\(a\)/);
+  assert.match(host, /a < 0x1000u \|\| !isaac_is_guest_range\(a, n\)/);
   assert.match(host, /if \(!isaac_in_image\(va\)\) return luaL_error\(L, "rgon: call to/);
   assert.match(host, /strstr\(name, "\.\."\)/, 'load() takes a sibling file only');
 });

@@ -1,12 +1,17 @@
-// coop.mjs -- browser-native Online Co-op via WebRTC ("Remote Play Together", issue #28).
+// coop.mjs -- browser-native True 2-4P Online Co-op via WebRTC (issue #28, Arch B).
 //
-// Host runs the game (Wasm + WebGL2 + WebAudio) and streams the 960x540 canvas and
-// master audio bus over peer-to-peer WebRTC to up to 3 Guests matched by a 6-character
-// party code or invite link (?coop=XXXXXX). Guests skip downloading Wasm/archives
-// entirely (<1s join, works on phones/Chromebooks without JSPI) and send 60 Hz virtual
-// XInput controller state (from keyboard, physical gamepad, or touch controls) back over
-// an unordered RTCDataChannel. The host injects those into free XInput slots (0..3) so
-// Repentance+ True Co-op works natively -- including with mods!
+// Host runs native Repentance+ (Wasm + WebGL2 + WebAudio) and streams crisp 960x540
+// video (present-synced via captureStream(0) + requestFrame() when supported, detail
+// contentHint, maintain-resolution, hardware H.264/VP9 preference, high start bitrate)
+// and 10 ms stereo Opus audio over peer-to-peer WebRTC to up to 3 Guests matched by a
+// 6-character party code or invite link (?coop=XXXXXX).
+//
+// Guests skip downloading Wasm/archives entirely (<1 s join, works on phones/iOS Safari
+// without JSPI) and flush 14-byte binary XInput snapshots immediately on key/touch edges
+// (plus 60 Hz gamepad poll) over an unordered, zero-retransmit RTCDataChannel.
+// Host reserves XInput slot 0 for its local gamepad and injects remote guests P2..P4
+// strictly into XInput slots 1..3 so Repentance's native True Co-op Character Select
+// Wheel spawns real independent EntityPlayers -- including with all mods!
 import { XI, xinputState, rumble } from './gamepad.mjs';
 
 export const DEFAULT_SIGNAL_URL = 'wss://tboi.online/coop';
@@ -127,6 +132,138 @@ export function decodePingPacket(raw) {
   return { pong: kind === PKT_PONG, ts: dv.getFloat64(1, true) };
 }
 
+// Adaptive per-peer video bitrate (bps) for crisp 960x540 pixel art across 1..3 guests.
+export function adaptiveVideoBitrate(peerCount = 1, fps = 60) {
+  const n = Math.max(1, peerCount | 0);
+  if (fps < 60) return n === 1 ? 3500000 : n === 2 ? 2600000 : 2000000;
+  return n === 1 ? 5500000 : n === 2 ? 4000000 : 3000000;
+}
+
+// Enhance SDP for immediate sharp 960x540 pixel art (bypassing WebRTC's 300 kbps ramp-up)
+// and 10 ms stereo Opus audio (cutting audio playout latency and keeping music crisp).
+export function mungeSdp(sdp, { maxBitrateKbps = 5500, startBitrateKbps = 3500, minBitrateKbps = 1500 } = {}) {
+  if (typeof sdp !== 'string' || !sdp) return sdp;
+  const nl = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+  const maxK = Math.max(1000, Math.round(maxBitrateKbps));
+  const startK = Math.min(maxK, Math.max(1000, Math.round(startBitrateKbps)));
+  const minK = Math.min(startK, Math.max(500, Math.round(minBitrateKbps)));
+
+  // Collect Opus and video codec payload types per media section.
+  const opusPts = new Set();
+  const videoPts = new Set();
+  const rtxPts = new Set();
+  let section = '';
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.startsWith('m=')) {
+      section = ln.startsWith('m=video') ? 'video' : ln.startsWith('m=audio') ? 'audio' : 'other';
+      continue;
+    }
+    const rm = /^a=rtpmap:(\d+)\s+([^\s/]+)/i.exec(ln);
+    if (!rm) continue;
+    const pt = rm[1], codec = rm[2].toLowerCase();
+    if (section === 'audio' && codec === 'opus') opusPts.add(pt);
+    else if (section === 'video') {
+      if (codec === 'rtx' || codec === 'red' || codec === 'ulpfec' || codec === 'flexfec-03') rtxPts.add(pt);
+      else videoPts.add(pt);
+    }
+  }
+
+  const upsertFmtpParams = (existing, pairs) => {
+    const parts = existing ? existing.split(';').map((s) => s.trim()).filter(Boolean) : [];
+    const seen = new Map();
+    for (let i = 0; i < parts.length; i++) {
+      const eq = parts[i].indexOf('=');
+      if (eq > 0) seen.set(parts[i].slice(0, eq).trim().toLowerCase(), i);
+    }
+    for (const [k, v] of pairs) {
+      const kl = k.toLowerCase();
+      if (seen.has(kl)) parts[seen.get(kl)] = `${k}=${v}`;
+      else parts.push(`${k}=${v}`);
+    }
+    return parts.join(';');
+  };
+
+  const out = [];
+  const seenVideoFmtp = new Set();
+  const seenOpusFmtp = new Set();
+  let cur = '';
+  let insertedVideoBw = false;
+  for (let i = 0; i < lines.length; i++) {
+    let ln = lines[i];
+    if (ln.startsWith('m=')) {
+      if (cur === 'video') {
+        for (const pt of videoPts) {
+          if (!seenVideoFmtp.has(pt)) {
+            out.push(`a=fmtp:${pt} x-google-start-bitrate=${startK};x-google-min-bitrate=${minK};x-google-max-bitrate=${maxK}`);
+          }
+        }
+      } else if (cur === 'audio') {
+        for (const pt of opusPts) {
+          if (!seenOpusFmtp.has(pt)) {
+            out.push(`a=fmtp:${pt} stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0;useinbandfec=1;minptime=10`);
+          }
+        }
+      }
+      cur = ln.startsWith('m=video') ? 'video' : ln.startsWith('m=audio') ? 'audio' : 'other';
+      insertedVideoBw = false;
+      out.push(ln);
+      if (cur === 'audio') out.push('a=ptime:10');
+      continue;
+    }
+    if (cur === 'video') {
+      if (ln.startsWith('c=')) {
+        out.push(ln);
+        if (!insertedVideoBw) { out.push(`b=AS:${maxK}`); insertedVideoBw = true; }
+        continue;
+      }
+      if (ln.startsWith('b=AS:')) {
+        if (!insertedVideoBw) { out.push(`b=AS:${maxK}`); insertedVideoBw = true; }
+        continue;
+      }
+      const fm = /^a=fmtp:(\d+)\s+(.*)$/.exec(ln);
+      if (fm && videoPts.has(fm[1]) && !rtxPts.has(fm[1])) {
+        seenVideoFmtp.add(fm[1]);
+        ln = `a=fmtp:${fm[1]} ${upsertFmtpParams(fm[2], [
+          ['x-google-start-bitrate', startK],
+          ['x-google-min-bitrate', minK],
+          ['x-google-max-bitrate', maxK],
+        ])}`;
+      }
+    } else if (cur === 'audio') {
+      if (ln.startsWith('a=ptime:')) continue;
+      const fm = /^a=fmtp:(\d+)\s+(.*)$/.exec(ln);
+      if (fm && opusPts.has(fm[1])) {
+        seenOpusFmtp.add(fm[1]);
+        ln = `a=fmtp:${fm[1]} ${upsertFmtpParams(fm[2], [
+          ['stereo', 1],
+          ['sprop-stereo', 1],
+          ['maxaveragebitrate', 128000],
+          ['usedtx', 0],
+          ['useinbandfec', 1],
+          ['minptime', 10],
+        ])}`;
+      }
+    }
+    out.push(ln);
+  }
+  if (cur === 'video') {
+    for (const pt of videoPts) {
+      if (!seenVideoFmtp.has(pt)) {
+        out.push(`a=fmtp:${pt} x-google-start-bitrate=${startK};x-google-min-bitrate=${minK};x-google-max-bitrate=${maxK}`);
+      }
+    }
+  } else if (cur === 'audio') {
+    for (const pt of opusPts) {
+      if (!seenOpusFmtp.has(pt)) {
+        out.push(`a=fmtp:${pt} stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0;useinbandfec=1;minptime=10`);
+      }
+    }
+  }
+  return out.join(nl);
+}
+
 export const NEUTRAL_PAD = Object.freeze({ buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 });
 
 // Guest keyboard -> standard Repentance XInput layout:
@@ -187,23 +324,50 @@ export function mergeXInput(...states) {
 export const padStateKey = (s) => `${s.buttons}|${s.lt}|${s.rt}|${s.lx}|${s.ly}|${s.rx}|${s.ry}`;
 
 // Virtual remote controller registry on the Host.
-// Remote peers occupy XInput slots after any connected local physical pads (up to 4 total).
-export function createVirtualPadRegistry({ maxSlots = 4, staleMs = 2500, now = () => performance.now() } = {}) {
-  const entries = new Map(); // peerId -> { peerId, state, lastKey, packet, lastSeq, updatedAt }
-  const order = [];          // stable insertion order of connected remote peers
+// By default (reserveSlot0=true / minSlot=1), XInput slot 0 stays reserved for Host's
+// local gamepad and remote guests P2..P4 occupy dedicated XInput slots 1, 2, 3 without
+// colliding with Host or shifting slots when another peer disconnects.
+export function createVirtualPadRegistry({ maxSlots = 4, minSlot, reserveSlot0 = true, staleMs = 2500, now = () => performance.now() } = {}) {
+  const firstSlot = typeof minSlot === 'number' ? Math.max(0, minSlot | 0) : (reserveSlot0 ? 1 : 0);
+  const entries = new Map();  // peerId -> { peerId, slot, state, lastKey, packet, lastSeq, updatedAt }
+  const slotMap = new Map();  // slot -> peerId
+  const order = [];           // insertion order of connected remote peers
 
-  function attach(peerId) {
+  function pickFreeSlot(hint) {
+    const h = typeof hint === 'number' ? (hint | 0) : -1;
+    if (h >= firstSlot && h < maxSlots && !slotMap.has(h)) return h;
+    for (let s = firstSlot; s < maxSlots; s++) {
+      if (!slotMap.has(s)) return s;
+    }
+    return -1;
+  }
+
+  function attach(peerId, slotHint) {
     const id = String(peerId);
     if (entries.has(id)) return entries.get(id);
-    const rec = { peerId: id, state: { ...NEUTRAL_PAD }, lastKey: padStateKey(NEUTRAL_PAD), packet: 1, lastSeq: -1, updatedAt: now() };
+    const slot = pickFreeSlot(slotHint);
+    if (slot < 0) return null;
+    const rec = {
+      peerId: id,
+      slot,
+      state: { ...NEUTRAL_PAD },
+      lastKey: padStateKey(NEUTRAL_PAD),
+      packet: 1,
+      lastSeq: -1,
+      updatedAt: now(),
+    };
     entries.set(id, rec);
+    slotMap.set(slot, id);
     order.push(id);
     return rec;
   }
 
   function detach(peerId) {
     const id = String(peerId);
-    if (!entries.delete(id)) return false;
+    const rec = entries.get(id);
+    if (!rec) return false;
+    entries.delete(id);
+    if (slotMap.get(rec.slot) === id) slotMap.delete(rec.slot);
     const idx = order.indexOf(id);
     if (idx >= 0) order.splice(idx, 1);
     return true;
@@ -211,6 +375,7 @@ export function createVirtualPadRegistry({ maxSlots = 4, staleMs = 2500, now = (
 
   function clear() {
     entries.clear();
+    slotMap.clear();
     order.length = 0;
   }
 
@@ -238,9 +403,15 @@ export function createVirtualPadRegistry({ maxSlots = 4, staleMs = 2500, now = (
   }
 
   function peerAt(slot, localCount = 0) {
-    const idx = (slot | 0) - Math.max(0, localCount | 0);
-    if (idx < 0 || slot >= maxSlots || idx >= order.length) return null;
-    return entries.get(order[idx]) || null;
+    const s = slot | 0;
+    if (s < firstSlot || s >= maxSlots) return null;
+    if (firstSlot === 0 && localCount > 0) {
+      const idx = s - Math.max(0, localCount | 0);
+      if (idx < 0 || idx >= order.length) return null;
+      return entries.get(order[idx]) || null;
+    }
+    const id = slotMap.get(s);
+    return id != null ? (entries.get(id) || null) : null;
   }
 
   function stateFor(slot, localCount = 0) {
@@ -259,23 +430,74 @@ export function createVirtualPadRegistry({ maxSlots = 4, staleMs = 2500, now = (
     update,
     peerAt,
     stateFor,
-    count: () => order.length,
+    slotOf: (peerId) => { const r = entries.get(String(peerId)); return r ? r.slot : -1; },
+    hasAny: () => entries.size > 0,
+    count: () => entries.size,
     peers: () => order.slice(),
+    firstSlot,
   };
 }
 
-// ---- Host WebRTC + UI controller -----------------------------------------------
+// ---- WebRTC codec/sender/receiver helpers --------------------------------------
+
+function preferCrispVideoCodecs(pc) {
+  try {
+    if (typeof RTCRtpReceiver === 'undefined' || typeof RTCRtpReceiver.getCapabilities !== 'function') return;
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) return;
+    const rank = (c) => {
+      const mime = String(c.mimeType || '').toLowerCase();
+      const fmtp = String(c.sdpFmtpLine || '').toLowerCase();
+      if (mime === 'video/h264') {
+        if (fmtp.includes('profile-level-id=42e0')) return 0;
+        if (fmtp.includes('profile-level-id=4d00') || fmtp.includes('profile-level-id=6400')) return 1;
+        return 2;
+      }
+      if (mime === 'video/vp9') return 3;
+      if (mime === 'video/av1') return 4;
+      if (mime === 'video/vp8') return 5;
+      return 6; // rtx / red / ulpfec preserved after primary codecs
+    };
+    const ordered = caps.codecs.slice().sort((a, b) => rank(a) - rank(b));
+    for (const tr of pc.getTransceivers ? pc.getTransceivers() : []) {
+      const kind = tr.sender && tr.sender.track ? tr.sender.track.kind : (tr.receiver && tr.receiver.track ? tr.receiver.track.kind : '');
+      if (kind === 'video' && typeof tr.setCodecPreferences === 'function') {
+        try { tr.setCodecPreferences(ordered); } catch { /* browser rejected subset */ }
+      }
+    }
+  } catch { /* optional optimization */ }
+}
+
+function applyVideoSenderParams(sender, peerCount, fps) {
+  if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = adaptiveVideoBitrate(peerCount, fps);
+    params.encodings[0].maxFramerate = fps;
+    params.encodings[0].scaleResolutionDownBy = 1;
+    try { params.encodings[0].priority = 'high'; params.encodings[0].networkPriority = 'high'; } catch { /* optional */ }
+    params.degradationPreference = 'maintain-resolution';
+    sender.setParameters(params).catch(() => {});
+  } catch { /* optional */ }
+}
+
+function applyLowLatencyReceiver(receiver) {
+  if (!receiver) return;
+  try { if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0; } catch { /* optional */ }
+  try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; } catch { /* optional */ }
+}
+
+// ---- Host WebRTC controller (programmatic; UI lives in coop_menu.mjs) ----------
 
 export function createCoopHost(opts) {
   const {
     canvas,
-    stage,
     signalUrl = DEFAULT_SIGNAL_URL,
     iceServers = DEFAULT_ICE_SERVERS,
     getAudio = () => null,
     virtualPads,
     onWakePads = () => {},
-    onJoinCode = null,
     log = (line) => console.log(line),
   } = opts;
 
@@ -285,9 +507,14 @@ export function createCoopHost(opts) {
   let errorText = '';
   let fps = 60;
   let mediaStream = null;
+  let videoTrack = null;
+  let manualFrame = false;
+  let presentParity = false;
+  let forceNextPresent = false;
   let audioDest = null;
   let audioTappedMaster = null;
-  const peers = new Map(); // peerId -> { id, slot, name, pc, dc, state, rttMs, iceTimer }
+  let pingTimer = 0;
+  const peers = new Map(); // peerId -> { id, slot, name, pc, dc, videoSender, state, rttMs, iceTimer, iceRetries, negotiating }
   const listeners = new Set();
 
   const notify = () => {
@@ -335,22 +562,103 @@ export function createCoopHost(opts) {
     if (!canvas || typeof canvas.captureStream !== 'function') {
       throw new Error('This browser cannot capture the game canvas for WebRTC streaming.');
     }
-    const stream = canvas.captureStream(fps);
+    // Prefer captureStream(0) + synchronous requestFrame() inside hooks.onPresent
+    // so every captured frame aligns 1:1 with WebGL2 present (preserveDrawingBuffer: false).
+    let stream = null;
+    let vt = null;
+    let manual = false;
+    try {
+      const s0 = canvas.captureStream(0);
+      const t0 = s0.getVideoTracks()[0] || null;
+      if (t0 && typeof t0.requestFrame === 'function') {
+        stream = s0;
+        vt = t0;
+        manual = true;
+      } else {
+        for (const t of s0.getTracks()) { try { t.stop(); } catch { /* gone */ } }
+      }
+    } catch { /* fall back to timed capture */ }
+    if (!stream) {
+      stream = canvas.captureStream(fps);
+      vt = stream.getVideoTracks()[0] || null;
+      manual = false;
+    }
+    if (vt) {
+      try { vt.contentHint = 'detail'; } catch { /* optional */ }
+    }
     const audioTrack = attachAudioTrack();
     if (audioTrack) stream.addTrack(audioTrack);
     mediaStream = stream;
+    videoTrack = vt;
+    manualFrame = manual;
     return mediaStream;
   }
 
-  // If WebAudio initializes after hosting starts, add the audio track to existing peers.
+  // Hot-path frame capture invoked synchronously by hooks.onPresent (zero-cost when idle).
+  function onPresent() {
+    if (!manualFrame || !videoTrack || !peers.size) return;
+    if (forceNextPresent) {
+      forceNextPresent = false;
+      presentParity = false;
+    } else if (fps < 60) {
+      presentParity = !presentParity;
+      if (!presentParity) return;
+    }
+    try { videoTrack.requestFrame(); } catch { /* track ended */ }
+  }
+
+  function retuneAllPeers() {
+    const count = Math.max(1, peers.size);
+    for (const rec of peers.values()) {
+      if (rec.videoSender) applyVideoSenderParams(rec.videoSender, count, fps);
+    }
+  }
+
+  function setFps(targetFps) {
+    const next = targetFps === 30 ? 30 : 60;
+    if (fps === next) return;
+    fps = next;
+    retuneAllPeers();
+    notify();
+  }
+
+  async function sendOffer(rec, { iceRestart = false } = {}) {
+    if (!rec || !rec.pc || rec.negotiating) return;
+    rec.negotiating = true;
+    try {
+      preferCrispVideoCodecs(rec.pc);
+      const offer = await rec.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      const maxK = Math.round(adaptiveVideoBitrate(Math.max(1, peers.size), fps) / 1000);
+      const munged = {
+        type: offer.type,
+        sdp: mungeSdp(offer.sdp, {
+          maxBitrateKbps: maxK,
+          startBitrateKbps: Math.min(maxK, 3500),
+          minBitrateKbps: Math.min(maxK, 1500),
+        }),
+      };
+      await rec.pc.setLocalDescription(munged);
+      sendSignal({ type: 'signal', to: rec.id, data: { sdp: rec.pc.localDescription } });
+    } catch (e) {
+      log(`[coop] offer failed for ${rec.id}: ${e.message}`);
+      if (!iceRestart) dropPeer(rec.id);
+    } finally {
+      rec.negotiating = false;
+    }
+  }
+
+  // If WebAudio initializes after hosting starts, add the audio track and renegotiate.
   function syncAudio() {
     if (!mediaStream) return;
     if (mediaStream.getAudioTracks().length) return;
     const track = attachAudioTrack();
     if (!track) return;
     mediaStream.addTrack(track);
-    for (const p of peers.values()) {
-      try { p.pc.addTrack(track, mediaStream); } catch { /* peer closed */ }
+    for (const rec of peers.values()) {
+      try {
+        rec.pc.addTrack(track, mediaStream);
+        sendOffer(rec);
+      } catch { /* peer closed */ }
     }
   }
 
@@ -363,19 +671,23 @@ export function createCoopHost(opts) {
   }
 
   function dropPeer(peerId) {
-    const p = peers.get(peerId);
+    const id = String(peerId);
+    const p = peers.get(id);
     if (!p) return;
-    peers.delete(peerId);
+    peers.delete(id);
     if (p.iceTimer) clearTimeout(p.iceTimer);
+    if (p.restartTimer) clearTimeout(p.restartTimer);
     try { if (p.dc) p.dc.close(); } catch { /* gone */ }
     try { if (p.pc) p.pc.close(); } catch { /* gone */ }
-    if (virtualPads) virtualPads.detach(peerId);
+    if (virtualPads) virtualPads.detach(id);
+    retuneAllPeers();
     onWakePads();
     notify();
   }
 
   async function onPeerJoined(peerId, slot, name) {
-    dropPeer(peerId);
+    const id = String(peerId);
+    dropPeer(id);
     let stream;
     try { stream = ensureStream(); } catch (e) {
       errorText = e.message;
@@ -384,91 +696,118 @@ export function createCoopHost(opts) {
     }
     syncAudio();
 
+    const assignedSlot = virtualPads
+      ? ((virtualPads.attach(id, slot) || {}).slot ?? slot)
+      : slot;
+
     const pc = new RTCPeerConnection({ iceServers });
-    const rec = { id: peerId, slot, name: name || `Player ${slot + 1}`, pc, dc: null, state: 'connecting', rttMs: null, iceTimer: null };
-    peers.set(peerId, rec);
-    if (virtualPads) virtualPads.attach(peerId);
+    const rec = {
+      id,
+      slot: assignedSlot >= 1 ? assignedSlot : 1,
+      name: name || `Player ${(assignedSlot >= 1 ? assignedSlot : 1) + 1}`,
+      pc,
+      dc: null,
+      videoSender: null,
+      state: 'connecting',
+      rttMs: null,
+      iceTimer: null,
+      restartTimer: null,
+      iceRetries: 0,
+      negotiating: false,
+    };
+    peers.set(id, rec);
     onWakePads();
     notify();
 
     for (const track of stream.getTracks()) {
       const sender = pc.addTrack(track, stream);
-      if (track.kind === 'video' && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
-        try {
-          const params = sender.getParameters();
-          if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-          params.encodings[0].maxBitrate = fps >= 60 ? 2800000 : 1800000;
-          params.encodings[0].maxFramerate = fps;
-          params.degradationPreference = 'maintain-framerate';
-          sender.setParameters(params).catch(() => {});
-        } catch { /* optional */ }
+      if (track.kind === 'video') {
+        rec.videoSender = sender;
+        applyVideoSenderParams(sender, peers.size, fps);
       }
     }
+    retuneAllPeers();
 
     const dc = pc.createDataChannel('pad', { ordered: false, maxRetransmits: 0 });
     dc.binaryType = 'arraybuffer';
     rec.dc = dc;
     dc.onopen = () => {
       rec.state = 'connected';
+      rec.iceRetries = 0;
       if (rec.iceTimer) { clearTimeout(rec.iceTimer); rec.iceTimer = null; }
-      log(`[coop] ${rec.name} (${peerId}) connected on virtual controller`);
+      if (rec.restartTimer) { clearTimeout(rec.restartTimer); rec.restartTimer = null; }
+      log(`[coop] ${rec.name} (${id}) connected on XInput slot ${rec.slot}`);
+      // Schedule an immediate synchronous capture on the next WebGL2 present (never async with preserveDrawingBuffer: false).
+      forceNextPresent = true;
       onWakePads();
       notify();
     };
     dc.onclose = () => {
-      if (peers.get(peerId) === rec) { rec.state = 'disconnected'; notify(); }
+      if (peers.get(id) === rec) { rec.state = 'disconnected'; notify(); }
     };
     dc.onmessage = (ev) => {
       const raw = ev.data;
       const pad = decodePadPacket(raw);
       if (pad) {
-        if (virtualPads) virtualPads.update(peerId, pad.seq, pad.state);
+        if (virtualPads) virtualPads.update(id, pad.seq, pad.state);
         return;
       }
       const ping = decodePingPacket(raw);
-      if (ping && !ping.pong && dc.readyState === 'open') {
-        try { dc.send(encodePingPacket(ping.ts, true)); } catch { /* gone */ }
+      if (ping) {
+        if (!ping.pong && dc.readyState === 'open') {
+          try { dc.send(encodePingPacket(ping.ts, true)); } catch { /* gone */ }
+        } else if (ping.pong) {
+          rec.rttMs = Math.max(0, Math.round(performance.now() - ping.ts));
+          notify();
+        }
       }
     };
 
     pc.onicecandidate = (ev) => {
-      if (ev.candidate) sendSignal({ type: 'signal', to: peerId, data: { candidate: ev.candidate } });
+      if (ev.candidate) sendSignal({ type: 'signal', to: id, data: { candidate: ev.candidate } });
     };
     pc.onconnectionstatechange = () => {
+      if (peers.get(id) !== rec) return;
       const st = pc.connectionState;
       if (st === 'connected') {
         rec.state = 'connected';
+        rec.iceRetries = 0;
         if (rec.iceTimer) { clearTimeout(rec.iceTimer); rec.iceTimer = null; }
-      } else if (st === 'failed') {
-        rec.state = 'failed (NAT/firewall)';
-        log(`[coop] peer ${peerId} WebRTC connection failed (likely strict NAT/firewall)`);
-      } else if (st === 'disconnected') {
-        rec.state = 'reconnecting';
+        if (rec.restartTimer) { clearTimeout(rec.restartTimer); rec.restartTimer = null; }
+        forceNextPresent = true;
+      } else if (st === 'disconnected' || st === 'failed') {
+        if (rec.iceRetries < 2) {
+          rec.iceRetries += 1;
+          rec.state = 'reconnecting';
+          if (rec.restartTimer) clearTimeout(rec.restartTimer);
+          rec.restartTimer = setTimeout(() => {
+            if (peers.get(id) === rec && (rec.pc.connectionState === 'disconnected' || rec.pc.connectionState === 'failed')) {
+              log(`[coop] ICE restart #${rec.iceRetries} for ${id}`);
+              sendOffer(rec, { iceRestart: true });
+            }
+          }, st === 'failed' ? 500 : 1500);
+        } else {
+          rec.state = 'failed (NAT/firewall)';
+          log(`[coop] peer ${id} WebRTC connection failed (likely strict NAT/firewall)`);
+        }
       } else if (st === 'closed') {
-        dropPeer(peerId);
+        dropPeer(id);
         return;
       }
       notify();
     };
     rec.iceTimer = setTimeout(() => {
-      if (peers.get(peerId) === rec && rec.state === 'connecting') {
+      if (peers.get(id) === rec && rec.state === 'connecting') {
         rec.state = 'slow (NAT/firewall?)';
         notify();
       }
     }, 12000);
 
-    try {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      sendSignal({ type: 'signal', to: peerId, data: { sdp: pc.localDescription } });
-    } catch (e) {
-      log(`[coop] offer failed for ${peerId}: ${e.message}`);
-      dropPeer(peerId);
-    }
+    await sendOffer(rec);
   }
 
   async function onRemoteSignal(from, data) {
-    const rec = peers.get(from);
+    const rec = peers.get(String(from));
     if (!rec || !data) return;
     try {
       if (data.sdp) await rec.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
@@ -526,6 +865,16 @@ export function createCoopHost(opts) {
           roomCode = msg.code;
           statusText = `Hosting party ${roomCode}`;
           errorText = '';
+          if (!pingTimer) {
+            pingTimer = setInterval(() => {
+              const now = performance.now();
+              for (const rec of peers.values()) {
+                if (rec.dc && rec.dc.readyState === 'open') {
+                  try { rec.dc.send(encodePingPacket(now, false)); } catch { /* gone */ }
+                }
+              }
+            }, 2000);
+          }
           log(`[coop] hosting party ${roomCode} (${coopInviteUrl(roomCode)})`);
           notify();
           if (!settled) { settled = true; resolve(roomCode); }
@@ -555,6 +904,7 @@ export function createCoopHost(opts) {
         const wasHosting = !!roomCode;
         ws = null;
         roomCode = null;
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = 0; }
         for (const id of [...peers.keys()]) dropPeer(id);
         if (wasHosting && !errorText) statusText = 'Co-op lobby disconnected';
         notify();
@@ -564,6 +914,7 @@ export function createCoopHost(opts) {
   }
 
   function stop(keepError = false) {
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = 0; }
     if (ws) {
       const s = ws;
       ws = null;
@@ -575,6 +926,8 @@ export function createCoopHost(opts) {
     if (mediaStream) {
       for (const t of mediaStream.getTracks()) { try { t.stop(); } catch { /* gone */ } }
       mediaStream = null;
+      videoTrack = null;
+      manualFrame = false;
     }
     if (audioDest && audioTappedMaster) {
       try { audioTappedMaster.disconnect(audioDest); } catch { /* gone */ }
@@ -588,7 +941,7 @@ export function createCoopHost(opts) {
   }
 
   function kick(peerId) {
-    sendSignal({ type: 'kick', peerId });
+    sendSignal({ type: 'kick', peerId: String(peerId) });
     dropPeer(peerId);
   }
 
@@ -598,139 +951,19 @@ export function createCoopHost(opts) {
     try { rec.dc.send(encodeRumblePacket(left, right)); return true; } catch { return false; }
   }
 
-  // ---- Host UI dialog + live badge ---------------------------------------------
-  const dialog = document.createElement('dialog');
-  dialog.id = 'coop-dialog';
-  dialog.innerHTML = `
-    <h3>Online Co-op</h3>
-    <div class="note">Share a party code or link so up to 3 friends join your run over WebRTC (works with mods; guests do not need to download the game).</div>
-    <div id="coop-host-box" class="coop-box">
-      <div class="row">
-        <button id="coop-start-btn" type="button">Host Co-op Room</button>
-        <label class="coop-fps"><input id="coop-fps30" type="checkbox"> 30 fps (lower bandwidth)</label>
-      </div>
-      <div id="coop-active" hidden>
-        <div class="coop-code-row">
-          <span class="note">Party code:</span>
-          <strong id="coop-code">------</strong>
-          <button id="coop-copy-code" type="button">Copy code</button>
-          <button id="coop-copy-link" type="button">Copy invite link</button>
-        </div>
-        <div class="note">Start a run, then guests press <b>Enter</b> (or <b>Start</b> on a controller) in the starting room to join as P2–P4.</div>
-        <div id="coop-peers" class="coop-peers"></div>
-        <div class="row"><button id="coop-stop-btn" type="button">Stop Hosting</button></div>
-      </div>
-      <div id="coop-status" class="note"></div>
-    </div>
-    <hr class="coop-sep">
-    <div id="coop-join-box" class="coop-box">
-      <div class="note">Or join a friend's room:</div>
-      <div class="row">
-        <input id="coop-join-input" type="text" maxlength="8" placeholder="6-char code" autocomplete="off" autocapitalize="characters" spellcheck="false">
-        <button id="coop-join-btn" type="button">Join Room</button>
-      </div>
-    </div>
-    <div class="row"><button id="coop-close-btn" type="button">Close</button></div>`;
-  const main = stage && stage.parentNode ? stage.parentNode : document.body;
-  main.appendChild(dialog);
-
-  const badge = document.createElement('button');
-  badge.id = 'coop-badge';
-  badge.type = 'button';
-  badge.hidden = true;
-  badge.title = 'Open Online Co-op menu';
-  main.appendChild(badge);
-
-  const q = (sel) => dialog.querySelector(sel);
-  const startBtn = q('#coop-start-btn'), stopBtn = q('#coop-stop-btn'), fps30 = q('#coop-fps30');
-  const activeBox = q('#coop-active'), codeEl = q('#coop-code'), peersEl = q('#coop-peers'), statusEl = q('#coop-status');
-  const copyCodeBtn = q('#coop-copy-code'), copyLinkBtn = q('#coop-copy-link');
-  const joinInput = q('#coop-join-input'), joinBtn = q('#coop-join-btn'), closeBtn = q('#coop-close-btn');
-
-  function copyText(text, btn, doneLabel) {
-    const prev = btn.textContent;
-    const ok = () => { btn.textContent = doneLabel; setTimeout(() => { btn.textContent = prev; }, 1400); };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(ok, () => { window.prompt('Copy:', text); });
-    } else {
-      window.prompt('Copy:', text);
-    }
-  }
-
-  function renderUi(snap) {
-    startBtn.hidden = snap.hosting;
-    startBtn.disabled = snap.connecting;
-    fps30.disabled = snap.hosting || snap.connecting;
-    activeBox.hidden = !snap.hosting;
-    if (snap.code) codeEl.textContent = snap.code;
-    statusEl.textContent = snap.error || (snap.hosting ? '' : snap.status);
-    statusEl.style.color = snap.error ? 'var(--err)' : '';
-
-    peersEl.innerHTML = '';
-    if (snap.hosting) {
-      if (!snap.peers.length) {
-        const empty = document.createElement('div');
-        empty.className = 'note';
-        empty.textContent = 'Waiting for guests (0 / 3)...';
-        peersEl.appendChild(empty);
-      } else {
-        for (const p of snap.peers) {
-          const row = document.createElement('div');
-          row.className = 'coop-peer-row';
-          const lbl = document.createElement('span');
-          lbl.textContent = `${p.name} (Slot ${p.slot + 1}) — ${p.state}`;
-          const kb = document.createElement('button');
-          kb.type = 'button';
-          kb.textContent = 'Kick';
-          kb.addEventListener('click', () => kick(p.id));
-          row.append(lbl, kb);
-          peersEl.appendChild(row);
-        }
-      }
-      badge.hidden = false;
-      badge.textContent = `CO-OP ${snap.code} · ${snap.peers.length}/3`;
-    } else {
-      badge.hidden = true;
-    }
-  }
-
-  listeners.add(renderUi);
-  renderUi(snapshot());
-
-  startBtn.addEventListener('click', () => { start(fps30.checked ? 30 : 60).catch(() => {}); });
-  stopBtn.addEventListener('click', () => stop());
-  copyCodeBtn.addEventListener('click', () => { if (roomCode) copyText(roomCode, copyCodeBtn, 'Copied!'); });
-  copyLinkBtn.addEventListener('click', () => { if (roomCode) copyText(coopInviteUrl(roomCode), copyLinkBtn, 'Link copied!'); });
-  closeBtn.addEventListener('click', () => dialog.close());
-  badge.addEventListener('click', () => open());
-
-  function doJoin() {
-    const code = normalizeCoopCode(joinInput.value);
-    if (!code) { statusEl.textContent = 'Enter a 6-character party code.'; statusEl.style.color = 'var(--err)'; return; }
-    if (onJoinCode) { dialog.close(); onJoinCode(code); return; }
-    location.href = coopInviteUrl(code);
-  }
-  joinBtn.addEventListener('click', doJoin);
-  joinInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doJoin(); } });
-
-  function open() {
-    renderUi(snapshot());
-    if (!dialog.open) dialog.showModal();
-  }
-  function close() { if (dialog.open) dialog.close(); }
-
   return {
     start,
     stop,
     kick,
-    open,
-    close,
+    setFps,
     syncAudio,
+    onPresent,
     forwardRumble,
     snapshot,
-    isOpen: () => dialog.open,
+    getState: snapshot,
     isHosting: () => !!roomCode,
     code: () => roomCode,
+    hasRemotePads: () => !!(virtualPads && virtualPads.count() > 0),
     onChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
   };
 }
@@ -745,6 +978,7 @@ export function startCoopGuest(opts) {
     iceServers = DEFAULT_ICE_SERVERS,
     touchPreferred = false,
     onExitSolo = null,
+    onStateChange = null,
     log = (line) => console.log(line),
   } = opts;
 
@@ -777,6 +1011,7 @@ export function startCoopGuest(opts) {
   stage.appendChild(root);
 
   const video = root.querySelector('#coop-video');
+  video.style.imageRendering = 'pixelated';
   const banner = root.querySelector('#coop-guest-banner');
   const pill = root.querySelector('#coop-guest-pill');
   const helpBtn = root.querySelector('#coop-guest-help-btn');
@@ -815,8 +1050,15 @@ export function startCoopGuest(opts) {
   const stickDrag = new Map();
   let ws = null, pc = null, dc = null;
   let peerId = null, slot = 1, rttMs = null, lastRumble = null, connected = false, destroyed = false;
+  let appliedPlayoutDelay = null;
   let seq = 0, lastSentKey = '', lastSentAt = 0;
   let rafId = 0, pingTimer = 0, iceTimer = 0, helpTimer = 0;
+
+  function emitState() {
+    if (typeof onStateChange === 'function') {
+      try { onStateChange(api.state()); } catch { /* listener error */ }
+    }
+  }
 
   function setStatus(title, text, { hint = '', retry = false } = {}) {
     statusTitle.textContent = title;
@@ -825,6 +1067,7 @@ export function startCoopGuest(opts) {
     statusHint.hidden = !hint;
     retryBtn.hidden = !retry;
     statusCard.hidden = false;
+    emitState();
   }
 
   function leaveToSolo() {
@@ -850,6 +1093,33 @@ export function startCoopGuest(opts) {
   soloBtn.addEventListener('click', leaveToSolo);
   retryBtn.addEventListener('click', () => connect());
 
+  function firstGamepad() {
+    try {
+      const list = navigator.getGamepads ? Array.from(navigator.getGamepads()) : [];
+      return list.find((g) => g && g.connected !== false) || null;
+    } catch { return null; }
+  }
+
+  function currentPadState() {
+    const kb = keyboardToXInput(heldKeys);
+    const gp = xinputState(firstGamepad());
+    return mergeXInput(kb, gp, touchOn ? touchState : null);
+  }
+
+  // Event-driven immediate flush eliminates 0..16.7 ms rAF wait on button edges.
+  function flushInput(force = false) {
+    if (destroyed || !dc || dc.readyState !== 'open') return;
+    const st = currentPadState();
+    const k = padStateKey(st);
+    const now = performance.now();
+    if (force || k !== lastSentKey || now - lastSentAt >= 50) {
+      lastSentKey = k;
+      lastSentAt = now;
+      seq = (seq + 1) & 0xff;
+      try { dc.send(encodePadPacket(seq, st)); } catch { /* closing */ }
+    }
+  }
+
   // Touch sticks + buttons for mobile guests
   const T_RADIUS = 46;
   for (const el of touchRoot.querySelectorAll('.coop-tstick')) {
@@ -867,6 +1137,7 @@ export function startCoopGuest(opts) {
       const ty = ny < 0 ? Math.round(ny * 32768) : Math.round(ny * 32767);
       if (side === 'left') { touchState.lx = tx; touchState.ly = ty; }
       else { touchState.rx = tx; touchState.ry = ty; }
+      flushInput(false);
     };
     el.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();
@@ -886,6 +1157,7 @@ export function startCoopGuest(opts) {
       knob.style.transform = 'translate(-50%, -50%)';
       if (side === 'left') { touchState.lx = 0; touchState.ly = 0; }
       else { touchState.rx = 0; touchState.ry = 0; }
+      flushInput(false);
     };
     el.addEventListener('pointerup', end);
     el.addEventListener('pointercancel', end);
@@ -902,6 +1174,7 @@ export function startCoopGuest(opts) {
       touchState.buttons = b;
       touchState.lt = heldTouchBtns.has('item') ? 255 : 0;
       touchState.rt = heldTouchBtns.has('card') ? 255 : 0;
+      flushInput(false);
     };
     btn.addEventListener('pointerdown', (ev) => { ev.preventDefault(); if (!banner.hidden) unlockMedia(); heldTouchBtns.add(id); btn.classList.add('is-held'); syncTouchBtns(); });
     const up = () => { heldTouchBtns.delete(id); btn.classList.remove('is-held'); syncTouchBtns(); };
@@ -910,7 +1183,7 @@ export function startCoopGuest(opts) {
     btn.addEventListener('lostpointercapture', up);
   }
 
-  // Keyboard listeners
+  // Keyboard listeners with immediate DataChannel flush on every press/release edge
   const GAME_CODES = new Set([
     'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
     'Enter', 'Escape', 'Space', 'Tab', 'Backspace', 'KeyE', 'KeyQ', 'KeyZ', 'KeyX', 'KeyJ', 'KeyK',
@@ -919,45 +1192,34 @@ export function startCoopGuest(opts) {
   const onKeyDown = (ev) => {
     if (!banner.hidden) unlockMedia();
     if (!GAME_CODES.has(ev.code)) return;
-    heldKeys.add(ev.code);
     ev.preventDefault();
+    if (!heldKeys.has(ev.code)) {
+      heldKeys.add(ev.code);
+      flushInput(false);
+    }
   };
   const onKeyUp = (ev) => {
-    if (heldKeys.delete(ev.code)) ev.preventDefault();
+    if (heldKeys.delete(ev.code)) {
+      ev.preventDefault();
+      flushInput(false);
+    }
   };
-  const onBlur = () => heldKeys.clear();
+  const onBlur = () => {
+    if (heldKeys.size) {
+      heldKeys.clear();
+      flushInput(true);
+    }
+  };
   const onTouchReveal = (ev) => { if (ev.pointerType === 'touch' && !touchOn) { touchOn = true; touchRoot.hidden = false; } };
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', onBlur);
   window.addEventListener('pointerdown', onTouchReveal, { capture: true });
 
-  function firstGamepad() {
-    try {
-      const list = navigator.getGamepads ? Array.from(navigator.getGamepads()) : [];
-      return list.find((g) => g && g.connected !== false) || null;
-    } catch { return null; }
-  }
-
-  function currentPadState() {
-    const kb = keyboardToXInput(heldKeys);
-    const gp = xinputState(firstGamepad());
-    return mergeXInput(kb, gp, touchOn ? touchState : null);
-  }
-
   function pumpInput() {
     if (destroyed) return;
     rafId = requestAnimationFrame(pumpInput);
-    if (!dc || dc.readyState !== 'open') return;
-    const st = currentPadState();
-    const k = padStateKey(st);
-    const now = performance.now();
-    if (k !== lastSentKey || now - lastSentAt >= 50) {
-      lastSentKey = k;
-      lastSentAt = now;
-      seq = (seq + 1) & 0xff;
-      try { dc.send(encodePadPacket(seq, st)); } catch { /* closing */ }
-    }
+    flushInput(false);
   }
 
   function updatePill() {
@@ -1014,7 +1276,8 @@ export function startCoopGuest(opts) {
             await pc.setRemoteDescription(new RTCSessionDescription(msg.data.sdp));
             if (msg.data.sdp.type === 'offer') {
               const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
+              const munged = { type: answer.type, sdp: mungeSdp(answer.sdp) };
+              await pc.setLocalDescription(munged);
               sendSig({ type: 'signal', to: 'host', data: { sdp: pc.localDescription } });
             }
           } else if (msg.data.candidate) {
@@ -1053,11 +1316,14 @@ export function startCoopGuest(opts) {
       if (ev.candidate) sendSig({ type: 'signal', to: 'host', data: { candidate: ev.candidate } });
     };
     pc.ontrack = (ev) => {
+      applyLowLatencyReceiver(ev.receiver);
+      if (ev.receiver && 'playoutDelayHint' in ev.receiver) appliedPlayoutDelay = ev.receiver.playoutDelayHint;
       const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
       if (video.srcObject !== stream) video.srcObject = stream;
       statusCard.hidden = true;
       connected = true;
       updatePill();
+      emitState();
       video.muted = false;
       video.play().catch(() => {
         video.muted = true;
@@ -1072,18 +1338,24 @@ export function startCoopGuest(opts) {
       dc.onopen = () => {
         log('[coop-guest] input channel open');
         lastSentKey = '';
+        flushInput(true);
         if (pingTimer) clearInterval(pingTimer);
         pingTimer = setInterval(() => {
           if (dc && dc.readyState === 'open') {
             try { dc.send(encodePingPacket(performance.now(), false)); } catch { /* gone */ }
           }
         }, 2000);
+        emitState();
       };
       dc.onmessage = (mev) => {
-        const pong = decodePingPacket(mev.data);
-        if (pong && pong.pong) {
-          rttMs = Math.max(0, performance.now() - pong.ts);
-          updatePill();
+        const ping = decodePingPacket(mev.data);
+        if (ping) {
+          if (!ping.pong && dc && dc.readyState === 'open') {
+            try { dc.send(encodePingPacket(ping.ts, true)); } catch { /* gone */ }
+          } else if (ping.pong) {
+            rttMs = Math.max(0, performance.now() - ping.ts);
+            updatePill();
+          }
           return;
         }
         const rmb = decodeRumblePacket(mev.data);
@@ -1104,6 +1376,7 @@ export function startCoopGuest(opts) {
         if (iceTimer) { clearTimeout(iceTimer); iceTimer = 0; }
         statusCard.hidden = true;
         connected = true;
+        emitState();
       } else if (st === 'failed') {
         setStatus('Peer-to-Peer Connection Failed', 'Could not establish a direct WebRTC stream with the host.', {
           hint: 'One of you may be behind a strict firewall or symmetric NAT (such as school or corporate Wi-Fi). Try a different network or mobile hotspot.',
@@ -1155,6 +1428,7 @@ export function startCoopGuest(opts) {
       videoPlaying: !!(video && video.srcObject && video.videoWidth > 0),
       videoWidth: video ? video.videoWidth : 0,
       videoHeight: video ? video.videoHeight : 0,
+      playoutDelayHint: appliedPlayoutDelay,
     }),
     // Allow automated tests to send a synthetic pad snapshot directly over the DataChannel
     sendPad(padState) {

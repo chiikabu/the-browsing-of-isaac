@@ -95,7 +95,7 @@ static char g_boot_key;
 
 static uint32_t addr_arg(lua_State *L, int i, uint32_t n) {
     const uint32_t a = (uint32_t)luaL_checkinteger(L, i);
-    if (a < 0x1000u || !isaac_is_guest_va(a) || a + n < a || !isaac_is_guest_va(a + n - 1u))
+    if (a < 0x1000u || !isaac_is_guest_range(a, n))
         luaL_error(L, "rgon: 0x%08x (+%d) is not guest memory", (int)a, (int)n);
     return a;
 }
@@ -163,7 +163,7 @@ static int l_stdstr(lua_State *L) {
     const uint32_t a = addr_arg(L, 1, 24);
     const uint32_t n = isaac_r32(a + 16u), cap = isaac_r32(a + 20u);
     const uint32_t p = cap >= 16u ? isaac_r32(a) : a;
-    if (n > (1u << 20) || n > cap || p < 0x1000u || !isaac_is_guest_va(p) || !isaac_is_guest_va(p + n))
+    if (n > (1u << 20) || n > cap || p < 0x1000u || !isaac_is_guest_range(p, n))
         return luaL_error(L, "rgon: 0x%08x is not a std::string", (int)a);
     lua_pushlstring(L, (const char *)isaac_g(p), n);
     return 1;

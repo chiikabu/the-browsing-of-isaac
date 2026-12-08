@@ -157,3 +157,33 @@ test('play.html and play.mjs wire the Add issue to GitHub crash button safely', 
   assert.ok(play.includes("if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported;"), 'hides GitHub issue button for non-crash ended runs and unsupported browsers');
   assert.ok(play.includes('window.isaacCrashIssueUrl = currentCrashIssue;'), 'exposes URL builder for tests/drivers');
 });
+
+test('R36 #37: harmless Frame 0 XInputGetCapabilitiesEx_proc warning does not steal crash excerpt from late TRAP in main', () => {
+  const bootLines = [
+    '[odsa] [INFO] - Using XInput 1.4',
+    '[odsa] [ERROR] - XInputGetCapabilitiesEx_proc function not found in the XInput DLL.',
+    '[odsa] [INFO] - Game Version: J460',
+  ];
+  const filler = Array.from({ length: 300 }, (_, i) => `[odsa] [INFO] - routine room log ${i} ${'x'.repeat(40)}`);
+  const lateTrap = [
+    '[isaac][va_ring] last VAs: 0x0d210000 0x0d210040',
+    '  TRAP in main @ 0x00931050: memory access out of bounds',
+    '    at wasm://wasm/001234',
+    'RESULT: main trapped',
+    '  frames presented: 3839; lazy reads: 42 files, 12.4 MB',
+  ];
+  const res = buildCrashIssueUrl({
+    errorTitle: 'The module stopped',
+    errorText: 'TRAP in main @ 0x00931050: memory access out of bounds',
+    logs: [...bootLines, ...filler, ...lateTrap],
+    pageUrl: 'https://tboi.online/',
+    frame: 3839,
+    mods: [{ id: 'fiendfolio-reloaded', name: 'Fiend Folio' }],
+  });
+  assert.equal(res.truncated, true);
+  assert.ok(res.url.length <= CRASH_ISSUE_MAX_URL);
+  assert.ok(!res.body.includes('**Stop / Trap:** `[odsa] [ERROR] - XInputGetCapabilitiesEx_proc'), 'XInput boot warning must not be misidentified as Stop / Trap');
+  assert.ok(res.body.includes('[isaac][va_ring] last VAs: 0x0d210000'), 'preserves late va_ring context before trap');
+  assert.ok(res.body.includes('TRAP in main @ 0x00931050: memory access out of bounds'), 'preserves late TRAP line');
+  assert.ok(res.body.includes('frames presented: 3839'), 'preserves live presented frame count');
+});

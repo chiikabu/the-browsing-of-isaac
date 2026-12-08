@@ -161,6 +161,28 @@ static inline int isaac_is_guest_va(uint32_t va) {
     return 0;
 }
 
+/* Exclusive end VA of the contiguous guest region containing `va`
+ * ([0, ISAAC_GUEST_LIMIT_VA) or one overflow segment g_isaac_ovf[i]), or 0
+ * when `va` is not guest memory. */
+static inline uint32_t isaac_guest_region_end(uint32_t va) {
+    if (va < ISAAC_GUEST_LIMIT_VA) return ISAAC_GUEST_LIMIT_VA;
+    for (uint32_t i = 0; i < g_isaac_ovf_n; ++i) {
+        const uint32_t s = g_isaac_ovf[i][0], n = g_isaac_ovf[i][1];
+        if (va - s < n) return s + n;
+    }
+    return 0u;
+}
+
+/* True if the non-wrapping byte range [va, va + len) lies wholly within ONE
+ * contiguous guest region (the fixed arena below ISAAC_GUEST_LIMIT_VA, OR a
+ * single overflow segment). Prevents ranges from bridging across host memory
+ * into an overflow segment or wrapping 32-bit addresses. */
+static inline int isaac_is_guest_range(uint32_t va, uint32_t len) {
+    if (!len) return isaac_is_guest_va(va);
+    const uint32_t end = isaac_guest_region_end(va);
+    return end != 0u && len <= end - va;
+}
+
 /* ------------------------------------------------------- guest accessors -- */
 /* Identity addressing makes these casts, not conversions. They exist so that
  * intent is greppable and so a future non-identity mode has one place to change. */

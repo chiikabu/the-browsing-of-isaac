@@ -41,6 +41,7 @@ static int fault;
 static int native_fault;
 static jmp_buf escape;
 static unsigned stop;
+static uint8_t ovf_storage[4096] __attribute__((aligned(16)));
 uint32_t g_reentry_eip, recomp_jmp_pending, recomp_jmp_target;
 uint32_t isaac_fastpath_mismatches(void);
 int uniform_native_candidate(CpuState *s);
@@ -215,6 +216,54 @@ EMSCRIPTEN_KEEPALIVE int uniform_cases(void) {
     attempt(s, 1, 4u, "terminator at final guest byte is valid");
     MEMW8(edge, 'Q'); MEMW8(NAME, 'Q');
     attempt(s, 0, 0, "unterminated equal prefix reaches guest boundary safely");
+
+    /* Release 36 (#37): overflow-segment uniform strings & payloads (>= ISAAC_HOST_BASE_VA).
+     * Previously uniform_string_room computed (ISAAC_GUEST_LIMIT_VA - va), underflowing
+     * to ~4.28 GiB whenever a modded shader uniform string lived in g_isaac_ovf[]. */
+    {
+        uint32_t ovf_base = (uint32_t)(uintptr_t)ovf_storage;
+        uint32_t ovf_size = (uint32_t)sizeof(ovf_storage);
+        g_isaac_ovf[0][0] = ovf_base;
+        g_isaac_ovf[0][1] = ovf_size;
+        g_isaac_ovf_n = 1u;
+
+        /* 1. Uniform name and payload inside an overflow segment match cleanly. */
+        s = seed(11u, 0);
+        uint32_t ovf_name = ovf_base + 0x100u;
+        uint32_t ovf_data = ovf_base + 0x200u;
+        memcpy(isaac_g(ovf_name), "ChampionColor", 14u);
+        memcpy(isaac_g(ovf_data), isaac_g(LATEST), 16u);
+        MEMW32(s.ESP + 4u, ovf_name);
+        MEMW32(s.ESP + 12u, ovf_data);
+        attempt(s, 1, 16u, "r36 overflow-segment uniform name and payload match without underflow");
+
+        /* 2. Stored uniform name in overflow segment also matches cleanly. */
+        s = seed(11u, 0);
+        MEMW32(SLOTS, ovf_name);
+        attempt(s, 1, 16u, "r36 stored uniform name in overflow segment matches cleanly");
+
+        /* 3. Payload ending exactly at overflow segment end matches; 1 byte past declines. */
+        s = seed(11u, 0);
+        uint32_t ovf_edge = ovf_base + ovf_size - 16u;
+        memcpy(isaac_g(ovf_edge), isaac_g(LATEST), 16u);
+        MEMW32(s.ESP + 12u, ovf_edge);
+        attempt(s, 1, 16u, "r36 payload ending at overflow segment boundary matches");
+        MEMW32(s.ESP + 12u, ovf_edge + 1u);
+        attempt(s, 0, 0, "r36 payload crossing overflow segment boundary declines");
+
+        /* 4. Unterminated name reaching overflow segment end declines safely. */
+        s = seed(8u, 0);
+        uint32_t ovf_last = ovf_base + ovf_size - 1u;
+        MEMW8(ovf_last, 'Q'); MEMW8(NAME, 'Q');
+        MEMW32(s.ESP + 4u, ovf_last);
+        attempt(s, 0, 0, "r36 unterminated overflow-segment string stops at segment boundary");
+
+        /* 5. Unregistered host VA (not in g_isaac_ovf) declines safely. */
+        g_isaac_ovf_n = 0u;
+        s = seed(11u, 0);
+        MEMW32(s.ESP + 4u, ovf_name);
+        attempt(s, 0, 0, "r36 host VA outside overflow segments declines safely");
+    }
     return failures;
 }
 

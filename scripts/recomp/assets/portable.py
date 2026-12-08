@@ -56,7 +56,7 @@ import urllib.request
 MIB = 1 << 20
 PAGE = "play.html"
 TOP_FILES = ("boot.wasm", "isaac.segs.bin", "boot-trail.json")
-MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "play.mjs")
+MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "coop.mjs", "coop_menu.mjs", "play.mjs")
 # the archives the engine reads as 1 MiB windows (boot_web.mjs LAZY_ARCHIVES)
 WINDOWED = ("resources/packed/music.a", "resources/packed/videos.a",
             "resources/packed/afterbirth.a", "resources/packed/afterbirthp.a")
@@ -662,6 +662,12 @@ PROVIDER_JS = r"""
   var P = window.__isaacPortableData, S = P.streams;
   var WA = window.WebAssembly !== undefined ? window.WebAssembly : (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
   var hasJSPI = !!(WA && typeof WA.Suspending === 'function' && typeof WA.promising === 'function');
+  var isCoopGuest = (function () {
+    try {
+      var c = new URLSearchParams(location.search).get('coop');
+      return !!(c && /^[A-Za-z0-9]{6}$/.test(c.trim()));
+    } catch (e) { return false; }
+  })();
   var lowRam = (function () {
     try {
       var nav = window.navigator !== undefined ? window.navigator : (typeof navigator !== 'undefined' ? navigator : null);
@@ -982,17 +988,63 @@ PROVIDER_JS = r"""
     unscramble(raw, i * S[s].size);
     return packed(s, i) ? await inflate(raw, logicalLen(s, i), true) : raw;
   }
+  var JSDELIVR_RE = /^https:\/\/cdn\.jsdelivr\.net\/gh\/([^/]+)\/([^@]+)@([^/]+)\/([^?#]+)(.*)$/i;
+  var JSDELIVR_HOSTS = ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'testingcf.jsdelivr.net', 'gcore.jsdelivr.net'];
+  var preferredMirror = 0;
+  function cdnCandidates(url) {
+    var m = JSDELIVR_RE.exec(url);
+    if (!m) return [url];
+    var out = [];
+    for (var k = 0; k < JSDELIVR_HOSTS.length; k++) {
+      out.push('https://' + JSDELIVR_HOSTS[k] + '/gh/' + m[1] + '/' + m[2] + '@' + m[3] + '/' + m[4] + m[5]);
+    }
+    out.push('https://raw.githubusercontent.com/' + m[1] + '/' + m[2] + '/' + m[3] + '/' + m[4]);
+    if (preferredMirror > 0 && preferredMirror < out.length) {
+      var pref = out.splice(preferredMirror, 1)[0];
+      out.unshift(pref);
+    }
+    return out;
+  }
   async function fetchRaw(s, i) {
-    var r = await fetch(name(s, i)), size = chunkLen(s, i);
-    if (!r.ok) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
+    var baseUrl = name(s, i), urls = cdnCandidates(baseUrl), size = chunkLen(s, i), lastErr = null;
+    for (var k = 0; k < urls.length; k++) {
+      var u = urls[k], r;
+      try {
+        r = await fetch(u);
+      } catch (e) {
+        lastErr = e;
+        if (k + 1 < urls.length) continue;
+        throw e;
+      }
+      if (!r.ok) {
+        await discard(r);
+        lastErr = new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
+        if (k + 1 < urls.length) continue;
+        throw lastErr;
+      }
+      if (!wholeHeader(r, size)) {
+        await discard(r);
+        lastErr = new Error('piece ' + s + ':' + i + ': invalid whole response');
+        if (k + 1 < urls.length) continue;
+        throw lastErr;
+      }
+      try {
+        var bytes = await body(r, s, i, 0, size);
+        if (urls.length > 1 && u !== baseUrl) {
+          // Map winning URL back to its canonical index (0..4) for subsequent chunks.
+          for (var j = 0; j < JSDELIVR_HOSTS.length; j++) {
+            if (u.indexOf('https://' + JSDELIVR_HOSTS[j] + '/') === 0) { preferredMirror = j; break; }
+          }
+          if (u.indexOf('https://raw.githubusercontent.com/') === 0) preferredMirror = JSDELIVR_HOSTS.length;
+        }
+        return bytes;
+      } catch (e) {
+        lastErr = e;
+        if (k + 1 < urls.length) continue;
+        throw e;
+      }
     }
-    if (!wholeHeader(r, size)) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': invalid whole response');
-    }
-    return await body(r, s, i, 0, size);
+    throw lastErr || new Error('piece ' + s + ':' + i + ': download failed');
   }
   function pieceRaw(s, i) {
     var key = s + ':' + i, hit = deferred.get(key);
@@ -1241,7 +1293,7 @@ PROVIDER_JS = r"""
     return { kept: n, freed: freed };
   }
   function startPrefetch() {
-    if (!P.base || !hasJSPI) return false;
+    if (!P.base || !hasJSPI || isCoopGuest) return false;
     prefetchWanted = true;
     if (!rangesReady || ranges || prefetchStarted) return false;
     prefetchStarted = true;
@@ -1250,6 +1302,7 @@ PROVIDER_JS = r"""
   }
   function streamFor(rel) {
     if (!P.base || typeof ReadableStream !== 'function') return null;
+    if (window.isaacPortable) window.isaacPortable.lastStreamError = null;
     if (kept[rel]) {
       var kbuf = kept[rel].slice(), sent = false;
       return new ReadableStream({
@@ -1261,22 +1314,27 @@ PROVIDER_JS = r"""
     var idx = 0;
     return new ReadableStream({
       async pull(controller) {
-        if (idx >= parts.length) { controller.close(); return; }
-        var p = parts[idx++], key = p.s + ':' + p.i, bytes;
-        if (S[p.s].gz) {
-          if (wasmOnly[key] && !cache.has(key) && p.within === 0 && p.take === logicalLen(p.s, p.i)) {
-            var raw = await takeRaw(p.s, p.i);
-            unscramble(raw, p.i * S[p.s].size);
-            bytes = packed(p.s, p.i) ? await inflate(raw, p.take, true) : raw;
-            markRead(key);
+        try {
+          if (idx >= parts.length) { controller.close(); return; }
+          var p = parts[idx++], key = p.s + ':' + p.i, bytes;
+          if (S[p.s].gz) {
+            if (wasmOnly[key] && !cache.has(key) && p.within === 0 && p.take === logicalLen(p.s, p.i)) {
+              var raw = await takeRaw(p.s, p.i);
+              unscramble(raw, p.i * S[p.s].size);
+              bytes = packed(p.s, p.i) ? await inflate(raw, p.take, true) : raw;
+              markRead(key);
+            } else {
+              bytes = await slicePiece(p, await piece(p.s, p.i));
+            }
           } else {
-            bytes = await slicePiece(p, await piece(p.s, p.i));
+            bytes = await ranged(p);
           }
-        } else {
-          bytes = await ranged(p);
+          if (bytes.length !== p.take) throw new Error('piece ' + p.s + ':' + p.i + ': short decoded read');
+          controller.enqueue(bytes);
+        } catch (e) {
+          if (window.isaacPortable) window.isaacPortable.lastStreamError = (e && e.message) ? e.message : String(e);
+          throw e;
         }
-        if (bytes.length !== p.take) throw new Error('piece ' + p.s + ':' + p.i + ': short decoded read');
-        controller.enqueue(bytes);
       }
     });
   }
@@ -1289,12 +1347,13 @@ PROVIDER_JS = r"""
     release: release,
     startPrefetch: startPrefetch,
     streamFor: streamFor,
+    lastStreamError: null,
     manifest: P.manifest,
     index: P.index,
     trail: P.trail || null,
     status: P.status,
     ready: (async function () {
-      if (!P.base || !hasJSPI) return ranges;
+      if (!P.base || !hasJSPI || isCoopGuest) return ranges;
       var required = [];
       for (var s = 0; s < S.length; s++) {
         if (!S[s].gz) continue;
@@ -1362,7 +1421,7 @@ MODULE_LOADER_JS = r"""
   // blob URL, and a blob's imports do not resolve relative to the page -- so the
   // sources are rewritten to import from the map before they are turned into blobs.
   var src = window.__isaacModules, url = {};
-  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'boot_web.mjs', 'play.mjs'];
+  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'coop.mjs', 'coop_menu.mjs', 'boot_web.mjs', 'play.mjs'];
   for (var i = 0; i < order.length; i++) {
     var name = order[i];
     var text = src[name].replace(/(["'])\.\/([A-Za-z0-9_.-]+\.mjs)\1/g, function (_m, _q, dep) {

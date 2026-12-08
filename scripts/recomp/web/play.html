@@ -128,6 +128,44 @@
     html.isaac-touch-ready main { align-items: flex-start; padding-top: max(env(safe-area-inset-top), 4dvh); }
     html.isaac-touch-ready #stage { box-shadow: 0 6px 28px rgba(0, 0, 0, .55); }
   }
+  /* Online Multiplayer Guest View (issue #28): Isaac parchment styling + pixel-crisp 960x540 video */
+  #coop-guest { position: absolute; inset: 0; background: #000; z-index: 4; }
+  #coop-video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000;
+    image-rendering: pixelated; image-rendering: crisp-edges; }
+  #coop-guest-banner { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 10px 18px;
+    background: #e9dec8; border: 3px solid #362f2d; box-shadow: 0 6px 24px rgba(0, 0, 0, .72); color: #362f2d;
+    font: 700 13px/1.35 system-ui, sans-serif; letter-spacing: .04em; text-transform: uppercase; cursor: pointer; z-index: 7; }
+  #coop-guest-hud { position: absolute; right: 8px; top: 8px; z-index: 6; display: flex; align-items: center; gap: 6px;
+    font-size: 12px; opacity: .82; transition: opacity .25s ease; }
+  #coop-guest-hud:hover, #coop-guest-hud:focus-within { opacity: 1; }
+  #coop-guest-hud button { background: rgba(233, 222, 200, .92); color: #362f2d; border: 2px solid #362f2d;
+    border-radius: 2px; font-weight: 700; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; padding: 3px 8px; }
+  #coop-guest-hud button:hover { background: #f4ebd8; }
+  #coop-guest-pill { padding: 3px 8px; border-radius: 2px; background: rgba(24, 19, 16, .84); border: 1px solid rgba(233, 222, 200, .42);
+    color: #e9dec8; font: 700 11px/1.2 ui-monospace, Consolas, monospace; letter-spacing: .06em; }
+  #coop-guest-controls { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 6; padding: 6px 10px; border-radius: 2px;
+    background: rgba(24, 19, 16, .86); border: 1px solid rgba(233, 222, 200, .3); color: #d7c9a7; font-size: 11px; text-align: center; pointer-events: none; }
+  #coop-guest-status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(390px, 88%);
+    background: #e9dec8; color: #362f2d; border: 3px solid #362f2d; border-radius: 3px;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, .78), inset 0 0 0 2px rgba(140, 120, 120, .25); padding: 16px 18px; z-index: 8; box-sizing: border-box; }
+  #coop-guest-status h3 { margin: 0 0 6px; font-size: 15px; letter-spacing: .06em; text-transform: uppercase; color: #362f2d; }
+  #coop-guest-status .note { color: #5b4d47; font-size: 12px; line-height: 1.45; }
+  #coop-guest-status .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  #coop-guest-status button { background: #362f2d; color: #e9dec8; border: 2px solid #362f2d; border-radius: 2px;
+    font-weight: 700; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; padding: 6px 12px; }
+  #coop-guest-status button:hover { background: #4d423e; }
+  #coop-guest-touch { position: fixed; inset: 0; z-index: 6; pointer-events: none; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .coop-tstick { position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); width: 104px; height: 104px; pointer-events: auto; touch-action: none; }
+  .coop-tstick[data-side="left"] { left: max(18px, env(safe-area-inset-left)); }
+  .coop-tstick[data-side="right"] { right: max(18px, env(safe-area-inset-right)); }
+  .coop-tbase { position: absolute; inset: 0; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .24); background: rgba(0, 0, 0, .18); }
+  .coop-tknob { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; border-radius: 50%;
+    background: rgba(255, 255, 255, .28); box-shadow: 0 0 0 1px rgba(0, 0, 0, .24); transform: translate(-50%, -50%); }
+  .coop-tbtns { position: fixed; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; max-width: calc(100vw - 260px); pointer-events: auto; }
+  .coop-tbtns button { min-height: 38px; padding: 4px 10px; font-size: 11px; font-weight: 700; letter-spacing: .04em;
+    background: rgba(24, 19, 16, .82); color: #e9dec8; border: 1px solid rgba(233, 222, 200, .4); border-radius: 3px; }
+  .coop-tbtns button.is-held { background: #e9dec8; color: #362f2d; }
 </style>
 </head>
 <body>
