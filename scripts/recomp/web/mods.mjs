@@ -132,23 +132,140 @@ export function openModDb() {
   });
 }
 
-const all = (db, store) => new Promise((resolve, reject) => {
-  const out = [];
-  const req = db.transaction(store, 'readonly').objectStore(store).openCursor();
-  req.onsuccess = () => {
-    const c = req.result;
-    if (!c) { resolve(out); return; }
-    out.push({ key: c.key, value: c.value });
-    c.continue();
-  };
-  req.onerror = () => reject(req.error);
+const keyRangeForPrefix = (prefix) => (typeof IDBKeyRange !== 'undefined' && IDBKeyRange && typeof IDBKeyRange.bound === 'function'
+  ? IDBKeyRange.bound(prefix, `${prefix}\uffff`) : null);
+
+const cursorAll = (db, store, range = null) => new Promise((resolve, reject) => {
+  let settled = false;
+  const ok = (v) => { if (!settled) { settled = true; resolve(v); } };
+  const fail = (e) => { if (!settled) { settled = true; reject(e || new Error('IndexedDB read failed')); } };
+  try {
+    const tx = db.transaction(store, 'readonly');
+    const st = tx.objectStore(store);
+    const req = range != null ? st.openCursor(range) : st.openCursor();
+    const out = [];
+    req.onsuccess = () => {
+      try {
+        const c = req.result;
+        if (!c) { ok(out); return; }
+        out.push({ key: c.key, value: c.value });
+        c.continue();
+      } catch (e) { fail(e); }
+    };
+    req.onerror = () => fail(req.error);
+    if (tx) {
+      tx.onerror = () => fail(tx.error || req.error);
+      tx.onabort = () => fail(tx.error || req.error);
+    }
+  } catch (e) { fail(e); }
 });
 
+// Reads ONLY lightweight keys (never deserializes large external blobs, so a single
+// corrupt Chromium LevelDB blob cannot abort the transaction).
+const readStoreKeys = (db, store, range = null) => new Promise((resolve, reject) => {
+  let settled = false;
+  const ok = (v) => { if (!settled) { settled = true; resolve(v); } };
+  const fail = (e) => { if (!settled) { settled = true; reject(e || new Error('IndexedDB key scan failed')); } };
+  try {
+    const tx = db.transaction(store, 'readonly');
+    const st = tx.objectStore(store);
+    if (typeof st.openKeyCursor === 'function') {
+      const req = range != null ? st.openKeyCursor(range) : st.openKeyCursor();
+      const keys = [];
+      req.onsuccess = () => {
+        try {
+          const c = req.result;
+          if (!c) { ok(keys); return; }
+          keys.push(c.key);
+          c.continue();
+        } catch (e) { fail(e); }
+      };
+      req.onerror = () => fail(req.error);
+      if (tx) { tx.onerror = () => fail(tx.error || req.error); tx.onabort = () => fail(tx.error || req.error); }
+      return;
+    }
+    if (typeof st.getAllKeys === 'function') {
+      const req = range != null ? st.getAllKeys(range) : st.getAllKeys();
+      req.onsuccess = () => ok(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => fail(req.error);
+      if (tx) { tx.onerror = () => fail(tx.error || req.error); tx.onabort = () => fail(tx.error || req.error); }
+      return;
+    }
+    fail(new Error('key cursor unavailable'));
+  } catch (e) { fail(e); }
+});
+
+const readStoreOne = (db, store, key) => new Promise((resolve) => {
+  let settled = false;
+  const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+  try {
+    const tx = db.transaction(store, 'readonly');
+    const st = tx.objectStore(store);
+    if (typeof st.get !== 'function') { done({ ok: false, error: new Error('get unavailable') }); return; }
+    const req = st.get(key);
+    req.onsuccess = () => done({ ok: true, value: req.result });
+    req.onerror = () => done({ ok: false, error: req.error || new Error('IndexedDB get failed') });
+    if (tx) {
+      tx.onerror = () => done({ ok: false, error: tx.error || req.error || new Error('IndexedDB transaction error') });
+      tx.onabort = () => done({ ok: false, error: tx.error || req.error || new Error('IndexedDB transaction aborted') });
+    }
+  } catch (e) { done({ ok: false, error: e }); }
+});
+
+// Issue #39: resilient IndexedDB store reader. Uses the fast openCursor() path on
+// healthy databases and automatically falls back to openKeyCursor() + isolated
+// per-key get() when a large external blob fails ("Failed to read large IndexedDB
+// value"), skipping only the unreadable record(s) instead of aborting the whole read.
+export async function readStoreResilient(db, store, opts = null) {
+  const o = opts || {};
+  const range = o.range != null ? o.range : null;
+  const onError = typeof o.onError === 'function' ? o.onError : null;
+  try {
+    return await cursorAll(db, store, range);
+  } catch (cursorErr) {
+    let keys;
+    try {
+      keys = await readStoreKeys(db, store, range);
+    } catch {
+      if (onError) onError(null, cursorErr);
+      return [];
+    }
+    const out = [];
+    for (const key of keys) {
+      const res = await readStoreOne(db, store, key);
+      if (res.ok && res.value !== undefined) out.push({ key, value: res.value });
+      else if (onError) onError(key, res.error || cursorErr);
+    }
+    return out;
+  }
+}
+
+const knownCorruptSet = () => {
+  const arr = typeof window !== 'undefined' && Array.isArray(window.isaacCorruptMods) ? window.isaacCorruptMods : null;
+  return arr && arr.length ? new Set(arr) : null;
+};
+
 // a mod written before round 76 has no `enabled`, and an absent flag means on
-const withDefaults = (m) => Object.assign({}, m, { enabled: m.enabled !== false });
-export const listMods = (db) => all(db, M_STORE).then((r) => r.map((x) => withDefaults(x.value)).sort((a, b) => a.name.localeCompare(b.name)));
-export const listModFiles = (db) => all(db, F_STORE);
-export const listModState = (db) => all(db, S_STORE);
+const withDefaults = (m) => {
+  const corrupt = !!(m && m.corrupt) || !!(knownCorruptSet() && m && knownCorruptSet().has(m.id));
+  return Object.assign({}, m, { enabled: corrupt ? false : m.enabled !== false, corrupt });
+};
+export async function listMods(db, opts = null) {
+  const o = opts || {};
+  const bad = [];
+  const rows = await readStoreResilient(db, M_STORE, {
+    onError: (key, err) => {
+      if (key != null) bad.push({ id: String(key), name: String(key), files: 0, bytes: 0, added: 0, enabled: false, corrupt: true });
+      if (typeof o.onError === 'function') o.onError(key, err);
+    },
+  });
+  const list = rows.filter((x) => x && x.value).map((x) => withDefaults(x.value));
+  const seen = new Set(list.map((m) => m.id));
+  for (const b of bad) if (!seen.has(b.id)) list.push(b);
+  return list.sort((a, b) => String(a.name || a.id || '').localeCompare(String(b.name || b.id || '')));
+}
+export const listModFiles = (db, opts = null) => readStoreResilient(db, F_STORE, opts);
+export const listModState = (db, opts = null) => readStoreResilient(db, S_STORE, opts);
 
 export const getMod = (db, id) => new Promise((resolve) => {
   try {
@@ -176,14 +293,26 @@ export function putMod(db, mod, files) {
 
 // Removing a mod takes its files, its index row and any state the game wrote for
 // it. Everything is keyed by the id, so nothing outside it can be caught up.
+// Operates strictly by key/key-range (never calls get(id)) so corrupt records
+// whose blobs fail to read can always be cleanly deleted.
 export function deleteMod(db, id) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction([F_STORE, M_STORE, S_STORE], 'readwrite');
-    tx.objectStore(F_STORE).delete(IDBKeyRange.bound(`${id}/`, `${id}/\uffff`));
+    const fRange = keyRangeForPrefix(`${id}/`);
+    if (fRange) tx.objectStore(F_STORE).delete(fRange);
     tx.objectStore(M_STORE).delete(id);
-    for (const r of GUEST_ROOTS) tx.objectStore(S_STORE).delete(IDBKeyRange.bound(`${r}${id}/`, `${r}${id}/\uffff`));
-    tx.oncomplete = () => resolve(true);
+    for (const r of GUEST_ROOTS) {
+      const sRange = keyRangeForPrefix(`${r}${id}/`);
+      if (sRange) tx.objectStore(S_STORE).delete(sRange);
+    }
+    tx.oncomplete = () => {
+      if (typeof window !== 'undefined' && Array.isArray(window.isaacCorruptMods)) {
+        window.isaacCorruptMods = window.isaacCorruptMods.filter((x) => x !== id);
+      }
+      resolve(true);
+    };
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('delete aborted'));
   });
 }
 
@@ -193,6 +322,7 @@ export function putModState(db, key, bytes) {
     if (bytes) tx.objectStore(S_STORE).put({ bytes }, key); else tx.objectStore(S_STORE).delete(key);
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('update aborted'));
   });
 }
 
@@ -209,6 +339,7 @@ export function setModEnabled(db, id, enabled) {
     };
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('update aborted'));
   });
 }
 
@@ -1873,17 +2004,21 @@ export function replaceMod(db, id, update, files) {
 }
 
 // the stored files of one mod: [rel, bytes]
-export const modFilesOf = (db, id) => new Promise((resolve, reject) => {
+export async function modFilesOf(db, id, opts = null) {
+  const o = opts || {};
+  const prefix = `${id}/`;
+  const rows = await readStoreResilient(db, F_STORE, {
+    range: keyRangeForPrefix(prefix),
+    onError: o.onError,
+  });
   const out = [];
-  const req = db.transaction(F_STORE, 'readonly').objectStore(F_STORE).openCursor(IDBKeyRange.bound(`${id}/`, `${id}/\uffff`));
-  req.onsuccess = () => {
-    const c = req.result;
-    if (!c) { resolve(out); return; }
-    out.push([String(c.key).slice(id.length + 1), c.value.bytes]);
-    c.continue();
-  };
-  req.onerror = () => reject(req.error);
-});
+  for (const { key, value } of rows) {
+    const k = String(key);
+    if (!k.startsWith(prefix) || !value || !value.bytes) continue;
+    out.push([k.slice(prefix.length), value.bytes]);
+  }
+  return out;
+}
 const sameFiles = (stored, files) => {
   if (stored.length !== files.length) return false;
   const by = new Map(stored);
@@ -2110,6 +2245,11 @@ export function createModUpdater(opts) {
     const work = [];
     for (const mod of candidates) {
       const plan = planUpdate(mod, cat.mods);
+      // Issue #39: if a catalogue mod's IndexedDB record was corrupt/unreadable,
+      // automatically schedule a clean refresh from the catalogue to heal it.
+      if (mod.corrupt && plan.entry && plan.action === 'same' && !isPacked(plan.entry)) {
+        plan.action = 'refresh';
+      }
       st.checked += plan.action === 'absent' ? 0 : 1;
       if (plan.action === 'same') st.same += 1;
       if (plan.action === 'kind') {
@@ -2180,9 +2320,16 @@ export function createModUpdater(opts) {
 // us, so the page keeps it by leaving the mod out.
 export async function seedMods(db, seed, log, opts) {
   const o = opts || {};
-  const out = { mods: 0, files: 0, bytes: 0, skipped: 0, state: 0, off: 0 };
-  const index = db ? await listMods(db) : [];
-  const on = index.filter((m) => m.enabled !== false);
+  const out = { mods: 0, files: 0, bytes: 0, skipped: 0, state: 0, off: 0, corrupt: [] };
+  const corruptIds = new Set();
+  const index = db ? await listMods(db, {
+    onError: (key, err) => {
+      if (key != null) corruptIds.add(String(key));
+      log && log(`[mods] skipped unreadable IndexedDB entry ${key || 'mods'}: ${err && err.message || err}`);
+    },
+  }) : [];
+  for (const m of index) if (m.corrupt) corruptIds.add(m.id);
+  const on = index.filter((m) => m.enabled !== false && !m.corrupt);
   // Round 82: the import row is a mod, and a mod loaded is a modded run -- which
   // turned the achievement indicator on for a player who had installed nothing.
   // It is seeded only once there is a mod of the player's own, by which point the
@@ -2194,17 +2341,67 @@ export async function seedMods(db, seed, log, opts) {
   if (!db) return out;
   const known = new Set(on.map((x) => x.id));
   out.off = index.length - on.length;
+  // Issue #39: read ONLY enabled unpacked mods, one mod range at a time, with
+  // per-key fallback. Disabled mods' blobs are never touched at boot, and one
+  // unreadable large IndexedDB blob only skips its own mod instead of aborting boot.
   const byId = new Map();
-  for (const { key, value } of await listModFiles(db)) {
-    const cut = String(key).indexOf('/');
-    if (cut <= 0) continue;
-    const id = key.slice(0, cut), rel = safeRel(key.slice(cut + 1));
-    if (!rel || !known.has(id) || RESERVED.has(id)) { out.skipped += 1; continue; }
-    if (!byId.has(id)) byId.set(id, []);
-    byId.get(id).push({ rel, bytes: value.bytes });
+  const usePerModRange = typeof IDBKeyRange !== 'undefined' && IDBKeyRange && typeof IDBKeyRange.bound === 'function';
+  if (usePerModRange) {
+    for (const mod of on) {
+      if (isPacked(mod) || RESERVED.has(mod.id)) continue;
+      const prefix = `${mod.id}/`;
+      let hadError = false;
+      const rows = await readStoreResilient(db, F_STORE, {
+        range: keyRangeForPrefix(prefix),
+        onError: (key, err) => {
+          hadError = true;
+          log && log(`[mods] skipped unreadable IndexedDB entry ${key || mod.id}: ${err && err.message || err}`);
+        },
+      });
+      if (hadError) {
+        corruptIds.add(mod.id);
+        known.delete(mod.id);
+        out.skipped += 1;
+        log && log(`[mods] ${mod.name} (${mod.id}): unreadable mod data skipped; remove or reinstall in the Mods menu`);
+        continue;
+      }
+      const files = [];
+      for (const { key, value } of rows) {
+        const k = String(key);
+        if (!k.startsWith(prefix)) continue;
+        const rel = safeRel(k.slice(prefix.length));
+        if (!rel || !value || !value.bytes) { out.skipped += 1; continue; }
+        files.push({ rel, bytes: value.bytes });
+      }
+      if (files.length) byId.set(mod.id, files);
+    }
+  } else {
+    const brokenMods = new Set();
+    const rows = await listModFiles(db, {
+      onError: (key, err) => {
+        const k = String(key || '');
+        const cut = k.indexOf('/');
+        if (cut > 0) brokenMods.add(k.slice(0, cut));
+        log && log(`[mods] skipped unreadable IndexedDB entry ${k || 'files'}: ${err && err.message || err}`);
+      },
+    });
+    for (const id of brokenMods) {
+      corruptIds.add(id);
+      known.delete(id);
+      out.skipped += 1;
+    }
+    for (const { key, value } of rows) {
+      const cut = String(key).indexOf('/');
+      if (cut <= 0) continue;
+      const id = key.slice(0, cut), rel = safeRel(key.slice(cut + 1));
+      if (!rel || !known.has(id) || RESERVED.has(id) || !value || !value.bytes) { out.skipped += 1; continue; }
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push({ rel, bytes: value.bytes });
+    }
   }
   const budget = o.budget == null ? SEED_BUDGET : o.budget;
   for (const mod of on) {
+    if (!known.has(mod.id)) continue;
     const files = byId.get(mod.id) || [];
     if (!files.length) continue;
     const size = files.reduce((n, f) => n + f.bytes.length, 0);
@@ -2239,13 +2436,17 @@ export async function seedMods(db, seed, log, opts) {
   // whatever the game wrote under mods/ last time, for a mod that is installed
   // and on. A disable.it is never seeded back: the flag it stands for lives in
   // the index, and a mod that is off is absent rather than marked.
-  for (const { key, value } of await listModState(db)) {
+  for (const { key, value } of await listModState(db, {
+    onError: (key, err) => { log && log(`[mods] skipped unreadable mod state ${key || ''}: ${err && err.message || err}`); },
+  })) {
     const k = String(key), root = underMods(k);
-    if (!root || isImportMark(k) || disableTarget(k)) continue;
+    if (!root || isImportMark(k) || disableTarget(k) || !value || !value.bytes) continue;
     const rel = k.slice(root.length);
     if (!known.has(rel.split('/')[0])) continue;
     for (const r of GUEST_ROOTS) if (seed(r + rel, value.bytes)) out.state += 1;
   }
+  out.corrupt = [...corruptIds];
+  if (typeof window !== 'undefined') window.isaacCorruptMods = out.corrupt.slice();
   return out;
 }
 
@@ -2493,8 +2694,9 @@ export function createModsMenu(opts) {
   };
   // round 116: what the catalogue check did to an installed mod (createModUpdater)
   const updateNote = (id) => (o.updates ? o.updates.note(id) : null);
-  // an installed row's note: a packed mod still downloading says how far, else an update says so
+  // an installed row's note: corrupt data first, then packed download progress or update status
   const installedNote = (m) => {
+    if (m && m.corrupt) return 'CORRUPT - REMOVE';
     const kept = isPacked(m) ? keptWords(m.id) : null;
     if (kept && kept.short !== 'INSTALLED') return kept.short;
     return (updateNote(m.id) || {}).short || (kept ? kept.short : null);
@@ -2812,7 +3014,7 @@ export function createModsMenu(opts) {
     if (view === 'remove') {
       const rows = mods.map((m) => ({
         label: m.name,
-        note: (isPacked(m) && (keptWords(m.id) || {}).note) || mib(m.bytes),
+        note: m.corrupt ? 'CORRUPT' : ((isPacked(m) && (keptWords(m.id) || {}).note) || mib(m.bytes)),
         action: () => remove(m),
         remove: () => remove(m),
       }));

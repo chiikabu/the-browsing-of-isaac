@@ -1989,13 +1989,21 @@ try {
     // in to the same place: it is seeded only where there is no browser.
     const modBrowser = !!(params.get('catalogue') || window.isaacModCatalogue);
     // round 122: the mods' Lua is read for what it says about REPENTOGON as it is seeded
-    // (mods.mjs createModScan); ?modscan=0 leaves the layer with its own short list
-    const r = await seedMods(modDb, seed, log, { sentinel: !modBrowser, scan: params.get('modscan') === '0' ? null : createModScan() });
-    log(`  ${r.mods} mod(s), ${r.files} file(s), ${(r.bytes / 1048576).toFixed(2)} MB`
-      + (r.off ? `, ${r.off} off` : '') + (r.state ? `, ${r.state} state file(s)` : '')
-      + (r.skipped ? `, ${r.skipped} skipped` : '')
-      + (luaFiles ? `, ${luaFiles} lua into MEMFS` : ''));
-    return r.files;
+    // (mods.mjs createModScan); ?modscan=0 leaves the layer with its own short list.
+    // Issue #39: never let an unexpected IndexedDB error emit `TRAP in seed mods:` or
+    // pop up the fatal error overlay; degrade gracefully and keep booting cleanly.
+    try {
+      const r = await seedMods(modDb, seed, log, { sentinel: !modBrowser, scan: params.get('modscan') === '0' ? null : createModScan() });
+      log(`  ${r.mods} mod(s), ${r.files} file(s), ${(r.bytes / 1048576).toFixed(2)} MB`
+        + (r.off ? `, ${r.off} off` : '') + (r.state ? `, ${r.state} state file(s)` : '')
+        + (r.skipped ? `, ${r.skipped} skipped` : '')
+        + (r.corrupt && r.corrupt.length ? `, ${r.corrupt.length} unreadable` : '')
+        + (luaFiles ? `, ${luaFiles} lua into MEMFS` : ''));
+      return r.files;
+    } catch (e) {
+      log(`[mods] mod seeding skipped (${e && e.message || e}); continuing boot cleanly`);
+      return 0;
+    }
   });
   // --- round 107: packed mods (a catalogue's large ones). Their files are registered
   // by name and size and read in place: the engine asks isaacLazyRanged whether a

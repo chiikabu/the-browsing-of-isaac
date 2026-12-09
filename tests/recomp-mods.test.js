@@ -9,8 +9,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeRel, modId, stripRoots, readMetadata, planMod, seedMods, disableTarget, mergeDescriptions,
-         GUEST_ROOT, USER_ROOT, GUEST_ROOTS, IMPORT_DIR, IMPORT_MARK, MODS_DB, IMPORT_METADATA } from '../scripts/recomp/web/mods.mjs';
+import { safeRel, modId, stripRoots, readMetadata, planMod, seedMods, listMods, deleteMod, createModUpdater,
+         disableTarget, mergeDescriptions, GUEST_ROOT, USER_ROOT, GUEST_ROOTS, IMPORT_DIR, IMPORT_MARK, MODS_DB,
+         IMPORT_METADATA } from '../scripts/recomp/web/mods.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // a checkout with CRLF working files (core.autocrlf) reads the same as the LF one the pins are written against
@@ -554,4 +555,143 @@ test('a catalogue cut at 400 characters takes its whole descriptions from descri
   assert.equal(cat.mods[2].whole, undefined);
   assert.equal(mergeDescriptions(cat, null), 0);
   assert.equal(mergeDescriptions(cat, { descriptions: 'nope' }), 0);
+});
+
+test('Issue #39 (R38c): corrupt large IndexedDB value never triggers TRAP in seed mods; healthy mods seed, corrupt mod is listed & removable', async () => {
+  const errLarge = new DOMException('Failed to read large IndexedDB value', 'UnknownError');
+  const data = {
+    mods: new Map([
+      ['goodmod', { id: 'goodmod', name: 'Good Mod', files: 1, bytes: 4, added: 1, enabled: true }],
+      ['badblob', { id: 'badblob', name: 'Bad Blob Mod', files: 2, bytes: 90000, added: 2, enabled: true }],
+      ['badmeta', { id: 'badmeta', name: 'Corrupt Meta', files: 1, bytes: 4, added: 3, enabled: true }],
+      ['disabledmod', { id: 'disabledmod', name: 'Disabled Mod', files: 1, bytes: 90000, added: 4, enabled: false }],
+    ]),
+    files: new Map([
+      ['goodmod/main.lua', { bytes: bytes('good') }],
+      ['badblob/main.lua', { bytes: bytes('ok') }],
+      ['badblob/huge.png', { bytes: bytes('corrupt') }],
+      ['disabledmod/huge.png', { bytes: bytes('disabled') }],
+    ]),
+    state: new Map([
+      [`${GUEST_ROOT}goodmod/save.dat`, { bytes: bytes('st') }],
+      [`${GUEST_ROOT}badblob/badstate.dat`, { bytes: bytes('bad') }],
+    ]),
+  };
+  const badKeys = new Set(['badmeta', 'badblob/huge.png', `${GUEST_ROOT}badblob/badstate.dat`, 'disabledmod/huge.png']);
+  const deleted = [];
+
+  const inRange = (k, range) => (!range || (k >= range.lower && k <= range.upper));
+  const fakeDb = {
+    transaction(stores) {
+      const tx = { oncomplete: null, onerror: null, onabort: null };
+      const list = Array.isArray(stores) ? stores : [stores];
+      let pendingOps = 0;
+      const doneOp = () => {
+        if (--pendingOps === 0 && tx.oncomplete) queueMicrotask(() => tx.oncomplete());
+      };
+      tx.objectStore = (name) => {
+        const map = data[name];
+        return {
+          openCursor(range) {
+            const keys = [...map.keys()].filter((k) => inRange(k, range)).sort();
+            const req = {};
+            queueMicrotask(function step() {
+              if (!keys.length) { req.result = null; if (req.onsuccess) req.onsuccess(); return; }
+              const k = keys.shift();
+              if (badKeys.has(k)) {
+                req.error = errLarge;
+                if (req.onerror) req.onerror();
+                return;
+              }
+              req.result = { key: k, value: map.get(k), continue: () => queueMicrotask(step) };
+              if (req.onsuccess) req.onsuccess();
+            });
+            return req;
+          },
+          openKeyCursor(range) {
+            const keys = [...map.keys()].filter((k) => inRange(k, range)).sort();
+            const req = {};
+            queueMicrotask(function step() {
+              if (!keys.length) { req.result = null; if (req.onsuccess) req.onsuccess(); return; }
+              const k = keys.shift();
+              req.result = { key: k, continue: () => queueMicrotask(step) };
+              if (req.onsuccess) req.onsuccess();
+            });
+            return req;
+          },
+          get(k) {
+            const req = {};
+            queueMicrotask(() => {
+              if (badKeys.has(k)) { req.error = errLarge; if (req.onerror) req.onerror(); return; }
+              req.result = map.get(k);
+              if (req.onsuccess) req.onsuccess();
+            });
+            return req;
+          },
+          delete(keyOrRange) {
+            pendingOps += 1;
+            queueMicrotask(() => {
+              if (keyOrRange && typeof keyOrRange === 'object' && 'lower' in keyOrRange) {
+                for (const k of [...map.keys()]) {
+                  if (inRange(k, keyOrRange)) { map.delete(k); deleted.push([name, k]); }
+                }
+              } else {
+                map.delete(keyOrRange);
+                deleted.push([name, keyOrRange]);
+              }
+              doneOp();
+            });
+          },
+        };
+      };
+      void list;
+      return tx;
+    },
+  };
+
+  // Provide IDBKeyRange polyfill if Node doesn't expose it globally
+  const hadRange = typeof globalThis.IDBKeyRange !== 'undefined';
+  if (!hadRange) globalThis.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
+  try {
+    // 1. listMods survives corrupt M_STORE record and surfaces a removable corrupt placeholder
+    const listed = await listMods(fakeDb);
+    assert.ok(listed.some((m) => m.id === 'goodmod' && !m.corrupt && m.enabled === true), 'healthy mod listed');
+    assert.ok(listed.some((m) => m.id === 'badmeta' && m.corrupt === true && m.enabled === false), 'corrupt metadata surfaced as disabled placeholder');
+
+    // 2. seedMods skips ONLY the unreadable mods (never throws, never touches disabledmod blob, seeds goodmod + state!)
+    const seeded = [];
+    const logs = [];
+    const out = await seedMods(fakeDb, (p) => { seeded.push(p); return true; }, (l) => logs.push(l), { sentinel: false });
+    assert.equal(out.mods, 1, 'only healthy enabled mod seeded');
+    assert.ok(seeded.includes(`${GUEST_ROOT}goodmod/main.lua`), 'healthy mod files seeded');
+    assert.ok(seeded.includes(`${GUEST_ROOT}goodmod/save.dat`), 'healthy mod state seeded');
+    assert.ok(!seeded.some((p) => p.includes('badblob') || p.includes('badmeta') || p.includes('disabledmod')),
+      'corrupt and disabled mods are not seeded');
+    assert.ok(out.corrupt.includes('badblob') && out.corrupt.includes('badmeta'), 'corrupt mod IDs reported');
+    assert.ok(!logs.some((l) => l.includes('TRAP')), 'zero TRAP lines emitted');
+    assert.ok(!logs.some((l) => l.includes('disabledmod')), 'disabled mod blobs were never even read at boot');
+
+    // 3. deleteMod removes corrupt records strictly by key without ever calling get(badId)
+    await deleteMod(fakeDb, 'badmeta');
+    assert.equal(data.mods.has('badmeta'), false, 'corrupt metadata record removed cleanly');
+    await deleteMod(fakeDb, 'badblob');
+    assert.equal(data.mods.has('badblob'), false, 'corrupt blob mod removed cleanly');
+    assert.equal(data.files.has('badblob/huge.png'), false, 'corrupt blob file range deleted');
+
+    // 4. createModUpdater does not crash on unreadable records
+    const updater = createModUpdater({
+      catalogueBase: 'https://example.invalid/mods',
+      db: async () => fakeDb,
+      fetch: async () => ({ ok: true, json: async () => ({ mods: [] }) }),
+      log: () => {},
+    });
+    await updater.start();
+    assert.equal(updater.stats().state, 'done', 'updater finishes cleanly even with degraded DB');
+
+    // 5. boot_web.mjs wraps seedMods so any unexpected IDB exception cannot emit TRAP in seed mods
+    const boot = src('boot_web.mjs');
+    assert.ok(boot.includes('mod seeding skipped'), 'boot_web.mjs catches unexpected seedMods errors cleanly without TRAP');
+  } finally {
+    if (!hadRange) delete globalThis.IDBKeyRange;
+  }
 });
