@@ -838,12 +838,15 @@ test('round 48: an index block identical to the last upload is drawn from its ri
   assert.ok(c.includes('%u identical index blocks reused'), 'the census');
 });
 
-test('Release 35 selftest proves compacted layout, dynamic FS table growth, and low-RAM caps at runtime', (t) => {
+test('Release 35/39 selftest proves compacted 112 MiB layout, dynamic FS growth, low-RAM tiers, and mobile render gate', (t) => {
   if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
   const b = readJson(join(host, 'build-selftest.json'));
   const out = b.run.output.join('\n');
-  assert.match(out, /r35 memory map: 192 MiB guest arena, compacted 208 MiB host base/);
-  assert.match(out, /r35 heap overflow: segment size is 16 MiB/);
+  assert.match(out, /r39 memory map: 96 MiB guest arena, compacted 112 MiB host base/);
+  assert.match(out, /r39 heap overflow: 16 MiB desktop\/LOW_RAM=1, 8 MiB under ISAAC_LOW_RAM=2/);
+  assert.match(out, /r39 img_keep: 64 MiB desktop, 16 MiB LOW_RAM=1, 8 MiB LOW_RAM=2/);
+  assert.match(out, /r39 fs_win_slots: 32 desktop, 8 LOW_RAM=1, 4 LOW_RAM=2/);
+  assert.match(out, /r39 render-gate: desktop\/fast-LOW_RAM=1 keep 60 FPS; slow-LOW_RAM=1 and LOW_RAM=2 lock 30 FPS/);
   assert.match(out, /r35 dynamic g_fs: grows cleanly past 1024 slots/);
   assert.match(out, /r35 fs_win_slots: 2-slot LRU cap evicts window 0/);
   assert.equal(b.run.failures, 0);

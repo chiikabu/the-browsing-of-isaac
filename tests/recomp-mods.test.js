@@ -695,3 +695,48 @@ test('Issue #39 (R38c): corrupt large IndexedDB value never triggers TRAP in see
     if (!hadRange) delete globalThis.IDBKeyRange;
   }
 });
+
+test('R39 #42: createPackStore short-circuits immediately when offline (zero retries, serves cached packs)', async () => {
+  const { createPackStore } = await import('../scripts/recomp/web/mods.mjs');
+  const cachedBytes = new Uint8Array([0x49, 0x4d, 0x50, 0x4b, 1, 2, 3, 4]);
+  const map = new Map([['https://modpacks.isaac.invalid/cached1234567890ab.bin', cachedBytes]]);
+  const fakeCaches = {
+    async open() {
+      return {
+        async match(k) {
+          const b = map.get(k);
+          return b ? { async arrayBuffer() { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); } } : null;
+        },
+        async put() {},
+        async delete() { return false; },
+        async keys() { return []; },
+      };
+    },
+  };
+  let fetches = 0, sleeps = 0;
+  const store = createPackStore({
+    caches: fakeCaches,
+    isOnline: () => false,
+    fetch: async () => { fetches += 1; throw new Error('should not fetch offline'); },
+    sleep: async () => { sleeps += 1; },
+    retries: 3,
+    log: () => {},
+  });
+
+  // 1. Cached pack is still served cleanly while offline
+  const hit = await store.get('https://cdn.example/pk', 'cached1234567890ab.bin', cachedBytes.length);
+  assert.equal(hit.length, cachedBytes.length);
+  assert.equal(fetches, 0);
+
+  // 2. Uncached pack fails immediately with { offline: true, network: true } and ZERO retries/sleeps
+  let caught = null;
+  try {
+    await store.get('https://cdn.example/pk', 'missing1234567890ab.bin', 16);
+  } catch (e) { caught = e; }
+  assert.ok(caught, 'uncached offline pack rejects');
+  assert.equal(caught.offline, true, 'error tagged offline: true');
+  assert.equal(caught.network, true, 'error tagged network: true');
+  assert.equal(fetches, 0, 'zero network fetch attempts while offline');
+  assert.equal(sleeps, 0, 'zero backoff sleeps while offline');
+  assert.equal(store.stats.retried, 0, 'zero retries while offline');
+});

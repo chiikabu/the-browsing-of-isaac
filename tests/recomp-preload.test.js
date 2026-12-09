@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { createHash } from 'node:crypto';
 import {
-  stagePrefetchBudget, createStageTrails, buildFloorIndex, matchFloorPacks, STAGE_TRAILS_KEY,
+  stagePrefetchBudget, packedBudget, createStageTrails, buildFloorIndex, matchFloorPacks, STAGE_TRAILS_KEY,
   createPackStore, createPackedMods, createPackDownloader,
 } from '../scripts/recomp/web/mods.mjs';
 
@@ -116,9 +116,18 @@ test('R32: stagePrefetchBudget enforces strict Chromebook/phone (<8 GB), paralle
   assert.ok(cb4.modWarmBytes <= (4 << 20));
 
   const phone2 = stagePrefetchBudget(2, true);
-  assert.equal(phone2.budgetBytes, 8 << 20);
+  assert.equal(phone2.budgetBytes, 4 << 20, '2 GB tablet halves Worker prefetch budget to 4 MiB');
+  assert.equal(phone2.maxWindows, 4);
+  assert.equal(phone2.firstVisitMax, 3);
   assert.equal(phone2.parallel, 1);
   assert.equal(phone2.modWarmBytes, 0, '2 GB phone disables mod RAM warm');
+  assert.equal(phone2.modWarmMaxPacks, 0);
+
+  const pack2 = packedBudget(2);
+  assert.equal(pack2.holdBytes, 24 << 20, '2 GB tablet caps packed mod RAM hold at 24 MiB');
+  assert.equal(pack2.fileBytes, 8 << 20, '2 GB tablet caps packed mod decoded file cache at 8 MiB');
+  assert.equal(pack2.warmBytes, 0);
+  assert.equal(packedBudget(8).holdBytes, 192 << 20, '8 GB desktop packed budget unchanged');
 
   const unknownMobile = stagePrefetchBudget(0, true);
   assert.equal(unknownMobile.budgetBytes, 8 << 20);

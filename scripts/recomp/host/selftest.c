@@ -2299,7 +2299,7 @@ int main(int argc, char **argv) {
         extern uint32_t isaac_heap_free_blocks(void);
         extern uint64_t isaac_heap_live(void);
         enum { NBIG = 5 };
-        const uint32_t CH = 96u << 20;
+        const uint32_t CH = 48u << 20;
         const uint32_t arena_largest = isaac_heap_largest_free(), arena_blocks = isaac_heap_free_blocks();
         const uint64_t live0 = isaac_heap_live();
         uint32_t big[NBIG], above = 0, below = 0;
@@ -2314,9 +2314,9 @@ int main(int argc, char **argv) {
             memset(isaac_g(big[i]), 0xA0 + i, 64);
             memset(isaac_g(big[i] + CH - 64u), 0xB0 + i, 64);
         }
-        printf("      five 96 MiB blocks: %u in the arena, %u in %u overflow segment(s)\n",
+        printf("      five 48 MiB blocks: %u in the arena, %u in %u overflow segment(s)\n",
                below, above, isaac_heap_overflow_segments());
-        check(all, "five 96 MiB blocks are all served although the arena holds 192 MiB");
+        check(all, "five 48 MiB blocks are all served although the arena holds 96 MiB");
         check(above >= 2 && below >= 1 && isaac_heap_overflow_segments() == above,
               "the blocks the arena cannot hold come from overflow segments above the host base");
         check(guest, "an overflow block is guest memory to isaac_is_guest_va, first byte to last");
@@ -8079,6 +8079,7 @@ int main(int argc, char **argv) {
      * segments, dynamic FS slot/hash/kid tables, and ISAAC_LOW_RAM budgets. */
     {
         extern uint32_t isaac_heap_ovf_seg_bytes(void);
+        extern uint32_t isaac_heap_resolve_ovf_seg_bytes(const char *low_ram_env);
         extern uint32_t isaac_fs_slot_cap(void);
         extern uint32_t isaac_fs_resolve_win_slots(const char *slots_env, const char *low_ram_env);
         extern void     isaac_fs_set_win_slots(uint32_t slots);
@@ -8087,24 +8088,88 @@ int main(int argc, char **argv) {
         extern void     isaac_fs_set_window_min(uint32_t bytes);
         extern const uint8_t *isaac_fs_peek(const char *path, uint32_t *len);
         extern uint64_t isaac_img_keep_resolve_budget(const char *img_keep_env, const char *low_ram_env);
+        extern void     isaac_render_gate_reset(void);
+        extern void     isaac_render_gate_set_low_ram(int level);
+        extern void     isaac_render_gate_resumed(double now_ms);
+        extern void     isaac_render_gate_presenting(double now_ms);
+        extern int      isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_ticks, int input_edge);
 
-        check(ISAAC_HEAP_SIZE == 0x0c000000u && ISAAC_HOST_BASE_VA == 0x0d000000u && ISAAC_OVF_MAX >= 64u,
-              "r35 memory map: 192 MiB guest arena, compacted 208 MiB host base, 64 overflow slots");
-        check(isaac_heap_ovf_seg_bytes() == (16u << 20),
-              "r35 heap overflow: segment size is 16 MiB for smooth low-RAM growth");
+        check(ISAAC_HEAP_SIZE == 0x06000000u && ISAAC_HOST_BASE_VA == 0x07000000u && ISAAC_OVF_MAX >= 64u,
+              "r39 memory map: 96 MiB guest arena, compacted 112 MiB host base, 64 overflow slots");
+        check(isaac_heap_ovf_seg_bytes() == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes(NULL) == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes("1") == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes("2") == (8u << 20),
+              "r39 heap overflow: 16 MiB desktop/LOW_RAM=1, 8 MiB under ISAAC_LOW_RAM=2");
         check(isaac_img_keep_resolve_budget(NULL, NULL) == (64ull << 20)
               && isaac_img_keep_resolve_budget(NULL, "0") == (64ull << 20)
               && isaac_img_keep_resolve_budget(NULL, "1") == (16ull << 20)
-              && isaac_img_keep_resolve_budget("32", "1") == (32ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "2") == (8ull << 20)
+              && isaac_img_keep_resolve_budget("32", "2") == (32ull << 20)
               && isaac_img_keep_resolve_budget("0", "1") == 0ull,
-              "r35 img_keep: 64 MiB desktop default, 16 MiB under ISAAC_LOW_RAM=1, explicit env overrides");
+              "r39 img_keep: 64 MiB desktop, 16 MiB LOW_RAM=1, 8 MiB LOW_RAM=2, explicit env overrides");
         check(isaac_fs_resolve_win_slots(NULL, NULL) == 32u
               && isaac_fs_resolve_win_slots(NULL, "0") == 32u
               && isaac_fs_resolve_win_slots(NULL, "1") == 8u
-              && isaac_fs_resolve_win_slots("12", "1") == 12u
+              && isaac_fs_resolve_win_slots(NULL, "2") == 4u
+              && isaac_fs_resolve_win_slots("12", "2") == 12u
               && isaac_fs_resolve_win_slots("0", NULL) == 1u
               && isaac_fs_resolve_win_slots("99", NULL) == 32u,
-              "r35 fs_win_slots: 32 desktop default, 8 under ISAAC_LOW_RAM=1, explicit env clamped 1..32");
+              "r39 fs_win_slots: 32 desktop, 8 LOW_RAM=1, 4 LOW_RAM=2, explicit env clamped 1..32");
+
+        /* R39 (#40) mobile smooth render-gate:
+         * - desktop (low_ram=0) & fast LOW_RAM=1 (update+render=8 ms <= 14 ms) draw odd frames (60 FPS)
+         * - struggling LOW_RAM=1 (update+render=16 ms > 14 ms) skips odd frames (30 FPS)
+         * - ultra-low-RAM (low_ram=2) always skips odd frames unless input_edge != 0 */
+        {
+            /* 1) desktop (low_ram=0) with 16 ms work still draws odd frame if < 33.3 ms */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(0);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(106.0); /* render=6ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(120.0, 1, 2u, 0); /* update=10ms -> sum=16ms */
+            isaac_render_gate_presenting(126.0);
+            int d_desk = isaac_render_gate_decide_input(127.0, 1, 2u, 0);
+
+            /* 2) fast LOW_RAM=1 (update=4 + render=4 = 8 ms <= 14 ms) draws odd frame (60 FPS) */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(1);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(104.0); /* render=4ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(114.0, 1, 2u, 0); /* update=4ms -> sum=8ms */
+            isaac_render_gate_presenting(118.0);
+            int d_fast1 = isaac_render_gate_decide_input(119.0, 1, 2u, 0);
+
+            /* 3) slow LOW_RAM=1 (update=10 + render=6 = 16 ms > 14 ms) skips odd frame (30 FPS) */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(1);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(106.0); /* render=6ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(120.0, 1, 2u, 0); /* update=10ms -> sum=16ms */
+            isaac_render_gate_presenting(126.0);
+            int d_slow1 = isaac_render_gate_decide_input(127.0, 1, 2u, 0);
+
+            /* 4) LOW_RAM=2 always skips odd frame even at 4 ms work, unless input_edge=1 */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(2);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(102.0); /* render=2ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(112.0, 1, 2u, 0); /* update=2ms -> sum=4ms */
+            isaac_render_gate_presenting(114.0);
+            int d_lr2_skip = isaac_render_gate_decide_input(115.0, 1, 2u, 0);
+            isaac_render_gate_resumed(130.0);
+            isaac_render_gate_decide_input(132.0, 1, 3u, 0);
+            isaac_render_gate_presenting(134.0);
+            int d_lr2_edge = isaac_render_gate_decide_input(135.0, 1, 3u, 1);
+            isaac_render_gate_reset();
+
+            check(d_desk == 0 && d_fast1 == 0 && d_slow1 == 1 && d_lr2_skip == 1 && d_lr2_edge == 0,
+                  "r39 render-gate: desktop/fast-LOW_RAM=1 keep 60 FPS; slow-LOW_RAM=1 and LOW_RAM=2 lock 30 FPS (preserving input edges)");
+        }
 
         /* Dynamic FS table growth: force a live doubling past cap0 with intact
          * rehashed lookups, directory listing (g_kid_*), and deletes. */

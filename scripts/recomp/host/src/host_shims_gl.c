@@ -119,10 +119,12 @@ static int web_context_ready(void) {
      * ISAAC_GL_PRESERVE_BUF=1 restores preserveDrawingBuffer=1 for A/B/debug. */
     const char *pb = getenv("ISAAC_GL_PRESERVE_BUF");
     int preserve = (pb && *pb && *pb != '0') ? 1 : 0;
+    const char *lr = getenv("ISAAC_LOW_RAM");
+    int low_ram = (lr && *lr && *lr != '0') ? 1 : 0;
     EmscriptenWebGLContextAttributes at;
     emscripten_webgl_init_context_attributes(&at);
     at.majorVersion = 2; at.minorVersion = 0;
-    at.alpha = 0; at.depth = 1; at.stencil = 1; at.antialias = 0;
+    at.alpha = 0; at.depth = 1; at.stencil = low_ram ? 0 : 1; at.antialias = 0;
     at.premultipliedAlpha = 0; at.preserveDrawingBuffer = preserve;
     at.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
     at.enableExtensionsByDefault = 1;
@@ -133,7 +135,7 @@ static int web_context_ready(void) {
         return 0;
     }
     emscripten_webgl_make_context_current(g_web_ctx);
-    isaac_log("[isaac][gl] WebGL2 context created on #canvas (preserveDrawingBuffer=%d, high-performance)", preserve);
+    isaac_log("[isaac][gl] WebGL2 context created on #canvas (preserveDrawingBuffer=%d, stencil=%d, high-performance)", preserve, at.stencil);
     return 1;
 }
 int isaac_web_gl_ready(void) { return web_context_ready(); }

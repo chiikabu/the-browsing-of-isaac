@@ -21,8 +21,9 @@
  * host mapping (and IndexedDB for saves) without changing these handlers.
  */
 #include "isaac_host.h"
-#define FS_WIN_SLOTS         32u  /* round 41: max LRU windows per windowed file (desktop) */
-#define FS_WIN_SLOTS_LOW_RAM 8u   /* R35: low-RAM / mobile LRU window cap (-48..96 MiB host heap) */
+#define FS_WIN_SLOTS               32u  /* round 41: max LRU windows per windowed file (desktop) */
+#define FS_WIN_SLOTS_LOW_RAM        8u  /* R35: low-RAM / mobile LRU window cap (<= 4 GB) */
+#define FS_WIN_SLOTS_ULTRA_LOW_RAM  4u  /* R39: ultra-low-RAM cap (<= 2 GB tablets, ISAAC_LOW_RAM=2) */
 #include "shim_decls.h"
 
 #include <stdlib.h>
@@ -406,7 +407,9 @@ uint32_t isaac_fs_resolve_win_slots(const char *slots_env, const char *low_ram_e
         if (n > FS_WIN_SLOTS) n = FS_WIN_SLOTS;
         return (uint32_t)n;
     }
-    if (low_ram_env && *low_ram_env == '1') return FS_WIN_SLOTS_LOW_RAM;
+    unsigned long lr = (low_ram_env && *low_ram_env) ? strtoul(low_ram_env, NULL, 10) : 0ul;
+    if (lr >= 2ul) return FS_WIN_SLOTS_ULTRA_LOW_RAM;
+    if (lr >= 1ul) return FS_WIN_SLOTS_LOW_RAM;
     return FS_WIN_SLOTS;
 }
 uint32_t isaac_fs_win_slots(void) {

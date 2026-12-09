@@ -110,11 +110,19 @@ static struct {
  * across the end of the region it lies in, and isaac_is_guest_va knows the
  * segments (isaac_host.h). A segment is never given back. */
 /* Release 35: 16 MiB overflow segments (was 64 MiB) so heavy mods / late runs
- * grow smoothly on low-RAM mobile without 64 MiB overshoot jumps. */
-#define OVF_SEG_BYTES   (16u << 20)
+ * grow smoothly on low-RAM mobile without 64 MiB overshoot jumps.
+ * Release 39 (#41): 8 MiB overflow segments under ISAAC_LOW_RAM >= 2 (<= 2 GB). */
+#define OVF_SEG_BYTES           (16u << 20)
+#define OVF_SEG_BYTES_LOW_RAM2  (8u << 20)
 #define OVF_REQUEST_MAX 0x40000000u          /* one request: 1 GiB, far past anything the game asks for */
 static uint64_t g_ovf_bytes;
-uint32_t isaac_heap_ovf_seg_bytes(void) { return OVF_SEG_BYTES; }
+uint32_t isaac_heap_resolve_ovf_seg_bytes(const char *low_ram_env) {
+    unsigned long lr = (low_ram_env && *low_ram_env) ? strtoul(low_ram_env, NULL, 10) : 0ul;
+    return lr >= 2ul ? OVF_SEG_BYTES_LOW_RAM2 : OVF_SEG_BYTES;
+}
+uint32_t isaac_heap_ovf_seg_bytes(void) {
+    return isaac_heap_resolve_ovf_seg_bytes(getenv("ISAAC_LOW_RAM"));
+}
 
 static uint32_t blk_size(uint32_t b) { return isaac_r32(b) & ~(ALIGN - 1u); }
 static int      blk_used(uint32_t b) { return (isaac_r32(b + 4) & (FLAG_USED | FLAG_TCACHE)) != 0u; }
@@ -185,7 +193,7 @@ static int heap_grow(uint32_t need) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("ISAAC_HEAP_OVERFLOW"); on = !(e && *e == '0'); }
     if (!on || g_isaac_ovf_n >= ISAAC_OVF_MAX) return 0;
-    uint32_t size = OVF_SEG_BYTES;
+    uint32_t size = isaac_heap_ovf_seg_bytes();
     if (need > size) size = (need + 0xFFFFFu) & ~0xFFFFFu;
     void *m = malloc((size_t)size + ALIGN);
     if (!m && size > need) {                  /* the host cannot spare a whole segment: just this block */

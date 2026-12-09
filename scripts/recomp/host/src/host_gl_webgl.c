@@ -47,6 +47,7 @@
  * engine never sets it). ISAAC_GL_TEX_BAND=0 keeps the whole uploads (the A/B). */
 #define TEX_BAND_BYTES (4u << 20)
 #define TEX_BAND_BYTES_LOW_RAM (1u << 20)
+#define TEX_BAND_BYTES_ULTRA_LOW_RAM (512u << 10)
 static int g_tex_band_mode = -1;
 static int g_gl_low_ram = -1;
 static uint32_t g_tex_uploads, g_tex_banded, g_tex_bands;
@@ -60,12 +61,15 @@ static int tex_band_mode(void) {
 static inline int gl_low_ram(void) {
     if (g_gl_low_ram < 0) {
         const char *e = getenv("ISAAC_LOW_RAM");
-        g_gl_low_ram = (e && *e && *e != '0') ? 1 : 0;
+        int v = (e && *e) ? atoi(e) : 0;
+        g_gl_low_ram = v > 0 ? v : 0;
     }
     return g_gl_low_ram;
 }
 static inline uint32_t tex_band_bytes(void) {
-    return gl_low_ram() ? TEX_BAND_BYTES_LOW_RAM : TEX_BAND_BYTES;
+    int lr = gl_low_ram();
+    if (lr >= 2) return TEX_BAND_BYTES_ULTRA_LOW_RAM;
+    return lr >= 1 ? TEX_BAND_BYTES_LOW_RAM : TEX_BAND_BYTES;
 }
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -164,6 +168,8 @@ static uint32_t g_present_count;
 static uint32_t g_lazy_at_draw, g_lazy_at_write, g_lazy_at_attach, g_lazy_at_drip; /* round 97 + R32 */
 static uint32_t g_rgb_widened;                                        /* round 124: RGB rows widened for an RGBA texture */
 static uint32_t g_rp_throttled;                                       /* Release 31: 1x1 PBO re-issues skipped while fresh or in-flight */
+static uint32_t g_rp_skipped;                                         /* Release 39: 1x1 footprint readbacks skipped on low-RAM mobile GPUs */
+static uint32_t g_fbo_depth_invalidated;                              /* Release 39: offscreen FBO depth RBs invalidated before switch (TBDR) */
 
 /* Round 44: redundant state calls are not forwarded. The engine re-issues
  * the same glUseProgram (73 a frame), glActiveTexture(GL_TEXTURE0) (30),
@@ -264,6 +270,32 @@ static void gls_fbo_att_drop_obj(uint8_t kind, uint32_t obj) {
             if (g_gls_fbo[i].att[k].live && g_gls_fbo[i].att[k].kind == kind && g_gls_fbo[i].att[k].obj == obj)
                 g_gls_fbo[i].att[k].live = 0;
     }
+}
+/* Release 39: return GL_DEPTH_ATTACHMENT / GL_DEPTH_STENCIL_ATTACHMENT if
+ * offscreen FBO `fb` currently holds a live renderbuffer depth attachment
+ * (safe to discard on Mali/TBDR when switching away; never a depth texture). */
+static GLenum gls_fbo_depth_rb_attach(uint32_t fb) {
+    if (!fb) return 0u;
+    for (unsigned i = 0; i < GLS_FBO_SLOTS; ++i) {
+        if (!g_gls_fbo[i].live || g_gls_fbo[i].fb != fb) continue;
+        for (unsigned k = 0; k < GLS_FBO_ATTS; ++k) {
+            const gls_fbo_att_ent *ae = &g_gls_fbo[i].att[k];
+            if (ae->live && ae->kind == 0u && ae->obj != 0u &&
+                (ae->attach == GL_DEPTH_ATTACHMENT || ae->attach == GL_DEPTH_STENCIL_ATTACHMENT))
+                return (GLenum)ae->attach;
+        }
+        break;
+    }
+    return 0u;
+}
+static int gl_invalidate_depth_mode(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("ISAAC_GL_INVALIDATE_DEPTH");
+        if (e && *e) v = (*e != '0') ? 1 : 0;
+        else v = (gl_low_ram() >= 1) ? 1 : 0;
+    }
+    return v;
 }
 
 /* Release 31: 2D texture parameter shadow cache (MIN/MAG filter, WRAP S/T). */
@@ -418,10 +450,10 @@ void isaac_web_present(void) {
     if (!isaac_web_gl_ready()) return;
     isaac_gl_flush_batch();
     ++g_present_count;
-    /* Round 37: glGetError was 1% of a throttled frame. GL errors are sticky
-     * until read, so draining every 64th present still catches any (the
-     * count is a lower bound); ISAAC_GL_CHECK=1 drains every present. */
-    if (gl_check_mode() || (g_present_count & 63u) == 1u) {
+    /* Round 37 + Release 39: glGetError is a synchronous GPU-process IPC
+     * round-trip. GL errors are sticky until read, so draining every 512th
+     * present still catches any; ISAAC_GL_CHECK=1 drains every present. */
+    if (gl_check_mode() || (g_present_count & 511u) == 1u) {
         GLenum err;
         while ((err = glGetError()) != GL_NO_ERROR) {
             ++g_gl_errors;
@@ -472,8 +504,10 @@ void isaac_web_gl_report(void) {
     if (gls_skip_fbo + gls_skip_rb + gls_skip_fbo_att + gls_skip_cc + gls_skip_texparam + gls_skip_misc)
         isaac_log("[isaac][gl] extra state calls skipped: fbo %u, rb %u, fboAttach %u, clearState %u, texParam %u, misc %u",
                   gls_skip_fbo, gls_skip_rb, gls_skip_fbo_att, gls_skip_cc, gls_skip_texparam, gls_skip_misc);
-    if (g_rp_throttled)
-        isaac_log("[isaac][gl] glReadPixels 1x1 PBO re-issues throttled: %u", g_rp_throttled);
+    if (g_rp_throttled || g_rp_skipped)
+        isaac_log("[isaac][gl] glReadPixels 1x1 PBO re-issues throttled: %u, low-RAM skipped: %u", g_rp_throttled, g_rp_skipped);
+    if (g_fbo_depth_invalidated)
+        isaac_log("[isaac][gl] offscreen FBO depth attachments invalidated on switch (TBDR): %u", g_fbo_depth_invalidated);
     isaac_gl_fast_report();
     if (g_rgb_widened)
         isaac_log("[isaac][gl] RGB rows widened to RGBA for an RGBA texture: %u glTexSubImage2D call(s)", g_rgb_widened);
@@ -694,12 +728,29 @@ GLFN(glBindFramebuffer) {
     isaac_glc_fbo_bind(target, name);
     if (target == GL_FRAMEBUFFER) {
         if (gls_fbo_draw_ok && gls_fbo_read_ok && gls_fbo_draw == name && gls_fbo_read == name) { ++gls_skip_fbo; RET0; }
-        gls_fbo_draw = gls_fbo_read = name; gls_fbo_draw_ok = gls_fbo_read_ok = 1;
     } else if (target == GL_DRAW_FRAMEBUFFER) {
         if (gls_fbo_draw_ok && gls_fbo_draw == name) { ++gls_skip_fbo; RET0; }
-        gls_fbo_draw = name; gls_fbo_draw_ok = 1;
     } else if (target == GL_READ_FRAMEBUFFER) {
         if (gls_fbo_read_ok && gls_fbo_read == name) { ++gls_skip_fbo; RET0; }
+    }
+    /* Release 39 (Mali/TBDR): before unbinding/switching away from an offscreen
+     * FBO with a renderbuffer depth attachment, flush its queued draws and
+     * invalidate the depth attachment so tiled GPUs skip ~2 MiB LPDDR4 writeback. */
+    if (gl_invalidate_depth_mode() &&
+        (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) &&
+        gls_fbo_draw_ok && gls_fbo_draw != 0u && gls_fbo_draw != name) {
+        GLenum datt = gls_fbo_depth_rb_attach(gls_fbo_draw);
+        if (datt != 0u) {
+            isaac_gl_flush_batch();
+            glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &datt);
+            ++g_fbo_depth_invalidated;
+        }
+    }
+    if (target == GL_FRAMEBUFFER) {
+        gls_fbo_draw = gls_fbo_read = name; gls_fbo_draw_ok = gls_fbo_read_ok = 1;
+    } else if (target == GL_DRAW_FRAMEBUFFER) {
+        gls_fbo_draw = name; gls_fbo_draw_ok = 1;
+    } else if (target == GL_READ_FRAMEBUFFER) {
         gls_fbo_read = name; gls_fbo_read_ok = 1;
     }
     if (isaac_gl_batch_bind_fbo(target, name)) RET0;
@@ -1097,11 +1148,31 @@ static void rp_issue(GLint x, GLint y) {
     g_rp_fence[s] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (g_rp_fence[s]) { g_rp_fence_present[s] = g_present_count; ++g_rp_inflight; }
 }
+static int rp_skip_mode(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *sync = getenv("ISAAC_READPIXELS_SYNC");
+        const char *chk = getenv("ISAAC_READPIXELS_CHECK");
+        if ((sync && *sync && *sync != '0') || (chk && *chk && *chk != '0')) {
+            v = 0;
+        } else {
+            const char *sk = getenv("ISAAC_READPIXELS_SKIP");
+            if (sk && *sk) v = (*sk != '0') ? 1 : 0;
+            else v = (gl_low_ram() >= 1) ? 1 : 0;
+        }
+    }
+    return v;
+}
 GLFN(glReadPixels) {
     ENTER;
     isaac_glc_count_readpixels(A(0), A(1), A(2), A(3), A(4), A(4) == 0x1908u ? 4u : A(4) == 0x1907u ? 3u : 1u);   /* GL_RGBA / GL_RGB */
     if (g_rp_logged < 3u) { ++g_rp_logged; isaac_readpixels_stack_js((int)A(0), (int)A(1), (int)A(2), (int)A(3)); }
     uint8_t *dst = (uint8_t *)AP(6);
+    if (rp_skip_mode() && A(2) == 1u && A(3) == 1u && A(4) == GL_RGBA && A(5) == GL_UNSIGNED_BYTE && dst) {
+        memset(dst, 0, 4);
+        ++g_rp_skipped;
+        RET0;
+    }
     if (rp_mode() && A(2) == 1u && A(3) == 1u && A(4) == GL_RGBA && A(5) == GL_UNSIGNED_BYTE && dst) {
         rp_harvest();
         if (g_rp_have) {

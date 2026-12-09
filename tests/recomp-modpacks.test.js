@@ -298,8 +298,9 @@ test('round 107: the page routes a packed mod\'s reads, and only those, to the p
   assert.ok(/stageOk\('register packed mods'/.test(b) && b.indexOf("stageOk('register packed mods'") > b.indexOf("stageOk('seed mods'"), 'registered after the seeded mods');
   assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods)') && b.includes('packedMods.unpin();'), 'the eager lane is unpinned once the boot is over without wiping decoded files');
   assert.ok(b.includes('packedBudget()') && b.includes('packedMods.warm('), 'desktop budgets and background cache warming are wired');
-  // a failed read says it the way the error panel listens for (play.mjs)
-  assert.ok(b.includes('(e) => failRead(src, off, len, e.message)'));
+  // a non-offline failed read says it the way the error panel listens for (play.mjs),
+  // while an offline/uncached packed-mod read skips non-fatally (Issue #42)
+  assert.ok(b.includes('failRead(src, off, len,') && b.includes('[mods] offline: skipped uncached mod file ${src}'));
   assert.ok(/lazy \(read\|pread\) FAILED/.test(src('play.mjs')));
 });
 
@@ -842,7 +843,7 @@ test('Release 30 packedMods: unpin keeps decoded, WAVs bypass decoded LRU via 1-
   // 5. packedBudget scales by deviceMemory
   assert.deepEqual(packedBudget(8), { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 });
   assert.deepEqual(packedBudget(4), { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 });
-  assert.deepEqual(packedBudget(2), { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 });
+  assert.deepEqual(packedBudget(2), { holdBytes: 24 << 20, fileBytes: 8 << 20, warmBytes: 0 });
 });
 
 test('Release 30b: jsDelivr 403 instant fallback (raw.githubusercontent -> fastly), SHA-256 rejection of corrupt fallbacks, and strictly cache-only warm()', async () => {
@@ -983,9 +984,9 @@ test('Release 30b: jsDelivr 403 instant fallback (raw.githubusercontent -> fastl
     assert.equal(store.urgent(), 0);
   }
 
-  // 7. boot_web.mjs catches throws inside put(b) and does not run a second warm() at frame 600
+  // 7. boot_web.mjs catches throws inside put(b) (non-fatal offline skip or failRead) and does not run a second warm() at frame 600
   const b = src('boot_web.mjs');
-  assert.ok(b.includes('return got.then(put).catch((e) => failRead(src, off, len, e.message));'), 'put(b) throws are caught cleanly');
+  assert.ok(b.includes('return got.then(put).catch(onErr);'), 'put(b) throws are caught cleanly');
   assert.equal((b.match(/packedMods\.warm\(/g) || []).length, 1, 'warm() runs at most once (not again at frame 600 during gameplay)');
 });
 

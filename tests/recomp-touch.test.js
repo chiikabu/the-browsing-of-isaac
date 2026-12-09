@@ -553,3 +553,127 @@ test('issue #29: sticksTagShown displays LOCK STICKS only on touch Pause or sett
   assert.equal(sticksTagShown({ ...base, enabled: false }), false, 'never shown on desktop');
   assert.equal(sticksTagShown({ ...base, modalOpen: true }), false, 'hidden behind modals');
 });
+
+test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundingClientRect, and guards DOM toggles', async () => {
+  const { createTouchControls } = await import('../scripts/recomp/web/touch_controls.mjs');
+  const makeClassList = () => {
+    const s = new Set();
+    let writes = 0;
+    return {
+      get writes() { return writes; },
+      add: (...a) => { for (const x of a) { s.add(x); writes += 1; } },
+      remove: (...a) => { for (const x of a) { s.delete(x); writes += 1; } },
+      contains: (x) => s.has(x),
+      toggle: (x, f) => { writes += 1; const on = f === undefined ? !s.has(x) : !!f; if (on) s.add(x); else s.delete(x); return on; },
+    };
+  };
+  const makeCtx = () => ({ imageSmoothingEnabled: false, clearRect() {}, drawImage() {}, fillRect() {} });
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(), id: '', className: '', dataset: {}, style: {}, hidden: false,
+      width: 0, height: 0, value: '',
+      classList: makeClassList(),
+      _listeners: new Map(),
+      setAttribute() {}, remove() {}, append() {}, focus() {}, blur() {},
+      addEventListener(k, fn) { if (!this._listeners.has(k)) this._listeners.set(k, []); this._listeners.get(k).push(fn); },
+      removeEventListener(k, fn) { const l = this._listeners.get(k); if (l) this._listeners.set(k, l.filter((x) => x !== fn)); },
+      getContext: () => makeCtx(),
+      querySelector(sel) {
+        if (sel === '.touch-bar') return barEl;
+        if (sel === '.touch-keys') return keysEl;
+        if (sel === '.touch-back') return backEl;
+        if (sel === '.touch-pad') return padEl;
+        if (sel === '.touch-stick-knob') return makeEl('span');
+        return makeEl('div');
+      },
+      querySelectorAll() { return [moveEl, fireEl]; },
+      set innerHTML(_v) {},
+      contains() { return false; },
+    };
+    return el;
+  };
+  const barEl = makeEl('canvas'), keysEl = makeEl('input'), backEl = makeEl('canvas'), padEl = makeEl('div');
+  const moveEl = makeEl('div'); moveEl.dataset.stick = 'move';
+  const fireEl = makeEl('div'); fireEl.dataset.stick = 'fire';
+  const mainEl = makeEl('main');
+  const stageEl = makeEl('div');
+  let rectCalls = 0;
+  stageEl.getBoundingClientRect = () => { rectCalls += 1; return { left: 0, top: 0, width: 960, height: 540 }; };
+  const docEl = makeEl('html');
+
+  const rafQueue = [];
+  const winListeners = new Map();
+  const prev = {
+    window: globalThis.window, document: globalThis.document, location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
+    getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver,
+  };
+  let frame = 10;
+  globalThis.innerWidth = 960;
+  globalThis.innerHeight = 540;
+  globalThis.getComputedStyle = () => ({ paddingLeft: '0', paddingRight: '0', paddingBottom: '0' });
+  globalThis.ResizeObserver = undefined;
+  globalThis.location = { search: '?touch=1' };
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.document = {
+    hidden: false, activeElement: null, documentElement: docEl,
+    querySelector: (s) => (s === 'main' ? mainEl : null),
+    getElementById: (id) => (id === 'stage' ? stageEl : null),
+    createElement: (t) => makeEl(t),
+    addEventListener() {}, removeEventListener() {},
+  };
+  globalThis.window = {
+    isaacFrame: frame,
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(k, fn) { if (!winListeners.has(k)) winListeners.set(k, []); winListeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = winListeners.get(k); if (l) winListeners.set(k, l.filter((x) => x !== fn)); },
+  };
+
+  try {
+    let reads = 0;
+    const tc = createTouchControls({
+      readFrame: () => frame,
+      readState: () => {
+        reads += 1;
+        return { ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: 0, twins: false, better: false, frame, blocked: false };
+      },
+      emit: () => {},
+      guest: () => null,
+      readAsset: async () => null,
+    });
+    // Drain initial rAF ticks while frame stays fixed at 10
+    const stepRaf = () => { const fn = rafQueue.shift(); if (fn) fn(16); };
+    stepRaf(); // first tick processes frame 10
+    const readsAfterFirst = reads;
+    const rectAfterFirst = rectCalls;
+    const docWritesAfterFirst = docEl.classList.writes;
+
+    // 5 more rAF ticks on the exact same isaacFrame: zero readState, zero getBoundingClientRect, zero doc classList writes!
+    for (let i = 0; i < 5; i++) stepRaf();
+    assert.equal(reads, readsAfterFirst, 'unchanged isaacFrame skips refresh/readState');
+    assert.equal(rectCalls, rectAfterFirst, 'stageBox is cached with zero per-frame getBoundingClientRect');
+    assert.equal(docEl.classList.writes, docWritesAfterFirst, 'no redundant documentElement.classList toggles');
+
+    // Advance frame: refresh runs once, stageBox STILL stays cached (no getBoundingClientRect!)
+    frame = 11;
+    globalThis.window.isaacFrame = frame;
+    stepRaf();
+    assert.equal(reads, readsAfterFirst + 1, 'new frame triggers refresh once');
+    assert.equal(rectCalls, rectAfterFirst, 'stageBox stays cached across frames');
+    assert.equal(docEl.classList.writes, docWritesAfterFirst, 'unchanged class flags do not touch DOM');
+
+    // Resize invalidates stageBox cache and triggers fresh layout
+    for (const fn of winListeners.get('resize') || []) fn();
+    stepRaf();
+    assert.ok(rectCalls > rectAfterFirst, 'resize invalidates cached stageBox');
+
+    tc.destroy();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});

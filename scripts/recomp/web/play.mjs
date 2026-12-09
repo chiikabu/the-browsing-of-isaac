@@ -442,12 +442,27 @@ hooks.fetchBytes = async (url) => {
   if (expected && got !== expected) console.warn(`${rel}: ${got} bytes, the index says ${expected}`);
   return out;
 };
-function isLowRamDevice() {
+function deviceMemoryGb() {
   try {
     const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+    return dm > 0 ? dm : 0;
+  } catch { return 0; }
+}
+function isLowRamDevice() {
+  try {
+    const dm = deviceMemoryGb();
     const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
     return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
   } catch { return false; }
+}
+function lowRamTier() {
+  const p = params.get('ISAAC_LOW_RAM');
+  if (p === '0') return 0;
+  if (p === '2') return 2;
+  if (p === '1') return 1;
+  const dm = deviceMemoryGb();
+  if (dm > 0 && dm <= 2) return 2;
+  return isLowRamDevice() ? 1 : 0;
 }
 function moduleImportsMemory(mod) {
   try {
@@ -457,10 +472,16 @@ function moduleImportsMemory(mod) {
   } catch { return false; }
 }
 function createAdaptiveWasmMemory() {
-  const lowRam = params.get('ISAAC_LOW_RAM') === '1' || (params.get('ISAAC_LOW_RAM') !== '0' && isLowRamDevice());
-  const tiers = lowRam
-    ? [{ initial: 4608, maximum: 16384 }, { initial: 4096, maximum: 12288 }, { initial: 4096, maximum: 8192 }, { initial: 4096, maximum: 6144 }]
-    : [{ initial: 6144, maximum: 32767 }, { initial: 4608, maximum: 16384 }, { initial: 4096, maximum: 12288 }, { initial: 4096, maximum: 8192 }, { initial: 4096, maximum: 6144 }];
+  const tier = lowRamTier();
+  const lowRam = tier >= 1;
+  // R39 (#41): compact 128 MiB (2048-page) Wasm module min lets 2 GB Android
+  // tablets cascade cleanly down to 128/256 MiB without RangeError OOM while
+  // keeping desktop (> 4 GB) at 384/2047 MiB unchanged.
+  const tiers = tier >= 2
+    ? [{ initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }]
+    : tier === 1
+      ? [{ initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }]
+      : [{ initial: 6144, maximum: 32767 }, { initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }];
   let lastErr = null;
   for (let i = 0; i < tiers.length; i++) {
     const t = tiers[i];
@@ -469,7 +490,7 @@ function createAdaptiveWasmMemory() {
       window.isaacWasmMemoryStats = {
         initialPages: t.initial, maximumPages: t.maximum,
         initialMiB: t.initial / 16, maximumMiB: Math.floor(t.maximum / 16),
-        lowRam, retries: i,
+        lowRam, lowRamTier: tier, retries: i,
       };
       return mem;
     } catch (e) {
@@ -688,27 +709,56 @@ function unlockAudio(m, focus = true) {
 }
 
 // ---- the error / ended panel ----------------------------------------------------
+// Issue #42: distinguish offline/network load failures from mod crashes so an
+// offline launch never blames mods or shows "Reload without mods".
+function isOfflineError(title, text) {
+  const s = `${title || ''} ${text || ''}`;
+  if (/lazy (?:read|pread) FAILED/i.test(s)) {
+    try { if (typeof navigator !== 'undefined' && navigator.onLine === false) return true; } catch { /* ignore */ }
+    return /offline|Failed to fetch|NetworkError|Load failed|no bytes|reader had no bytes/i.test(s);
+  }
+  if (/\b(?:offline|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_NAME_NOT_RESOLVED)\b|Failed to fetch|NetworkError|Load failed|fetch failed|portable chunks|could not be fetched|unavailable offline/i.test(s)) {
+    return true;
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false
+      && !/^\s*TRAP in |Aborted\(|OUT OF MEMORY/i.test(String(text || ''))) return true;
+  } catch { /* ignore */ }
+  return false;
+}
+window.isaacIsOfflineError = isOfflineError;
+
 function showError(title, text, ended = false, opts = null) {
   if (errorShown && !ended) return;
   const unsupported = !!(opts && opts.unsupported);
+  const offline = !ended && !unsupported && isOfflineError(title, text);
+  if (offline) {
+    try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
+  }
   errorShown = true;
-  lastError = { title, text: text || '', ended: !!ended };
+  const shownTitle = offline ? 'You appear to be offline' : title;
+  const shownText = offline
+    ? (text ? `Check your internet connection and reload. (${text})` : 'Check your internet connection and reload.')
+    : (text || '');
+  lastError = { title: shownTitle, text: shownText, ended: !!ended, offline };
   if (!unsupported) renderProgress();
   overlay.setAttribute('aria-busy', 'false');
   const panel = $('error');
   panel.className = ended ? 'ended' : '';
   if (panel.style) panel.style.maxHeight = unsupported ? '92%' : '';
-  $('error-title').textContent = title;
-  $('error-text').textContent = text || '';
+  $('error-title').textContent = shownTitle;
+  $('error-text').textContent = shownText;
   if ($('errlog')) {
     $('errlog').textContent = unsupported ? '' : crashExcerpt(window.isaacLog || []).join('\n');
-    $('errlog').hidden = unsupported;
+    $('errlog').hidden = unsupported || offline;
   }
-  if ($('copylog-btn')) $('copylog-btn').hidden = unsupported;
-  if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported;
+  if ($('copylog-btn')) $('copylog-btn').hidden = unsupported || offline;
+  if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported || offline;
+  if (offline && $('nomods-btn')) $('nomods-btn').hidden = true;
+  if (offline && $('clearrun-btn')) $('clearrun-btn').hidden = true;
   panel.hidden = false;
   // a stop with mods on or a corrupt suspended run: both ways out are on the panel
-  if (!ended && !unsupported) { offerNoMods(); offerClearRun(); }
+  if (!ended && !unsupported && !offline) { offerNoMods(); offerClearRun(); }
 }
 
 // ---- starting without mods (round 101) -------------------------------------------
@@ -861,8 +911,10 @@ let syncAmbient = () => {};
     const g = el.getContext('2d');
     if (!g) return;
     const srcCanvas = $('canvas');
+    const ambTier = lowRamTier();
+    const ambStep = ambTier === 1 ? 24 : 8;
     let on = false, dirty = false;
-    const wanted = () => gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
+    const wanted = () => ambTier < 2 && gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
     syncAmbient = () => {
       on = wanted();
       if (on) dirty = true;
@@ -872,7 +924,7 @@ let syncAmbient = () => {};
       if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
       if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
       if (!on) return;
-      if (dirty || (n & 7) === 0) {
+      if (dirty || (ambStep === 8 ? (n & 7) === 0 : (n % ambStep) === 0)) {
         dirty = false;
         try { g.drawImage(srcCanvas, 0, 0, el.width, el.height); } catch { /* not drawable yet */ }
       }
@@ -2290,6 +2342,17 @@ try {
   }
 } catch (e) { console.warn('[isaac] could not turn VSync on:', e.message); }
 
+// Issue #42: arm BOOT_MARK only right before mods actually seed (inside boot_web.mjs
+// `seed mods`), never before Wasm/network boot — so an offline launch never leaves
+// a stale mark that blames mods on the next start.
+hooks.onModsSeeding = async () => {
+  try {
+    const on = await modsThatAreOn();
+    if (on.length) localStorage.setItem(BOOT_MARK, String(Date.now()));
+    else localStorage.removeItem(BOOT_MARK);
+  } catch { /* no storage */ }
+};
+
 // ---- mods: off on request, and a question after a boot that never arrived (round 101)
 try {
   if (params.get('mods') === '0') {
@@ -2300,8 +2363,9 @@ try {
     let unfinished = false;
     try { unfinished = !!localStorage.getItem(BOOT_MARK); } catch { /* no storage */ }
     if (on.length && unfinished && params.get('modsask') !== '0') await askAboutLastBoot(on);
-    // set for this boot; readiness (the first real picture) clears it
-    try { if (on.length) localStorage.setItem(BOOT_MARK, String(Date.now())); else localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
+    // Clear any stale mark before Wasm/network boot; hooks.onModsSeeding arms it
+    // once Wasm & core assets succeed and mods are actually seeded.
+    try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
   }
 } catch (e) { console.warn('[isaac] could not check the last boot:', e.message); }
 

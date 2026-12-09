@@ -154,7 +154,7 @@ test('play.html and play.mjs wire the Add issue to GitHub crash button safely', 
   assert.ok(play.includes('buildCrashIssueUrl'), 'play.mjs imports buildCrashIssueUrl');
   assert.ok(play.includes("window.open(built.url, '_blank', 'noopener,noreferrer')"), 'opens GitHub issue form in a new tab with noopener,noreferrer');
   assert.ok(play.includes('built.truncated && navigator.clipboard && navigator.clipboard.writeText'), 'copies full log to clipboard when truncated');
-  assert.ok(play.includes("if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported;"), 'hides GitHub issue button for non-crash ended runs and unsupported browsers');
+  assert.ok(play.includes("if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported || offline;"), 'hides GitHub issue button for non-crash ended runs, unsupported browsers, and offline errors');
   assert.ok(play.includes('window.isaacCrashIssueUrl = currentCrashIssue;'), 'exposes URL builder for tests/drivers');
 });
 

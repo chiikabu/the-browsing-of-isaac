@@ -235,9 +235,11 @@ int isaac_lazy_decode(const uint8_t *code, size_t len, int gray, uint8_t *px, ui
 }
 
 /* rows per upload band: the GL transfer chunk of round 60 (a test may shrink it;
- * Release 35: default 1 MiB under ISAAC_LOW_RAM=1, 4 MiB on desktop). */
+ * Release 35 + 39: 512 KiB under ISAAC_LOW_RAM>=2, 1 MiB under ISAAC_LOW_RAM=1,
+ * 4 MiB on desktop). */
 #define LAZY_BAND_DEFAULT (4u << 20)
 #define LAZY_BAND_LOW_RAM (1u << 20)
+#define LAZY_BAND_ULTRA_LOW_RAM (512u << 10)
 #define LAZY_EXACT_PASS_BYTES (4u << 20)
 static uint32_t g_lazy_band = LAZY_BAND_DEFAULT;
 static uint32_t g_lazy_band_override;
@@ -250,9 +252,11 @@ static uint32_t lazy_band_bytes(void) {
     if (g_lazy_band_override) return g_lazy_band_override;
     if (g_lazy_low_ram < 0) {
         const char *e = getenv("ISAAC_LOW_RAM");
-        g_lazy_low_ram = (e && *e && *e != '0') ? 1 : 0;
+        int v = (e && *e) ? atoi(e) : 0;
+        g_lazy_low_ram = v > 0 ? v : 0;
     }
-    return g_lazy_low_ram ? LAZY_BAND_LOW_RAM : g_lazy_band;
+    if (g_lazy_low_ram >= 2) return LAZY_BAND_ULTRA_LOW_RAM;
+    return g_lazy_low_ram >= 1 ? LAZY_BAND_LOW_RAM : g_lazy_band;
 }
 
 /* ---- the table ----------------------------------------------------------- */

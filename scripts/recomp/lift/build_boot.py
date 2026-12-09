@@ -177,10 +177,16 @@ LDFLAGS = [
     # 384 MiB via -sIMPORTED_MEMORY / Module.wasmMemory while 4 GB mobile
     # cascades 288 -> 256 MiB) and MAXIMUM_MEMORY clamps to 32,767 pages
     # (2 GiB - 64 KiB, exact 32-bit V8 kV8MaxWasmMemory32Pages limit).
-    "-sINITIAL_MEMORY=268435456",
+    # Release 39 (#41): compact the fixed guest arena from 192 -> 96 MiB
+    # (still above vanilla's 88.4 MiB boot peak post-Round 127) so GLOBAL_BASE
+    # drops to 112 MiB (0x07000000) and INITIAL_MEMORY halves to 128 MiB
+    # (2,048 pages; host statics + stack take only ~4.3 MiB above GLOBAL_BASE).
+    # Desktop play.mjs still passes 384/2047 MiB via -sIMPORTED_MEMORY, while
+    # 2 GB mobile tablets can now instantiate down to 128/256 MiB without OOM.
+    "-sINITIAL_MEMORY=134217728",
     "-sMAXIMUM_MEMORY=2147418112",
     "-sALLOW_MEMORY_GROWTH=1",
-    "-sGLOBAL_BASE=218103808",
+    "-sGLOBAL_BASE=117440512",
     "-sSTACK_SIZE=1048576",
     "-sASSERTIONS=1",
     "-sENVIRONMENT=node",

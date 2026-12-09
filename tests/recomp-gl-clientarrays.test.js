@@ -322,7 +322,7 @@ static void lazy_capture_upload(uint32_t target, uint32_t level, uint32_t ifmt,
 EMSCRIPTEN_KEEPALIVE int lazy_large_case(int low_ram) {
     const uint32_t w = 1024u, h = 1280u;
     const size_t raw = (size_t)w * (size_t)h * 4u; /* 5 MiB > 4 MiB exact-pass threshold */
-    setenv("ISAAC_LOW_RAM", low_ram ? "1" : "0", 1);
+    setenv("ISAAC_LOW_RAM", low_ram >= 2 ? "2" : (low_ram ? "1" : "0"), 1);
     isaac_gl_lazy_drip_reset();
     isaac_lazy_set_band(0u);
     uint8_t *src = (uint8_t *)malloc(raw);
@@ -564,11 +564,13 @@ test('client arrays render exact spans at the Wasm memory boundary', async (t) =
       const lowCaps = await page.evaluate(() => [window.fixture._ring_cap(0), window.fixture._ring_cap(1)]);
       assert.deepEqual(lowCaps, [1 * 1024 * 1024, 256 * 1024], 'low-RAM mobile VBO/IBO ring sizes halved/quartered');
     });
-    await t.test('Release 35: >4 MiB lazy textures use 2-pass exact encode and adaptive 1 MiB / 4 MiB upload bands', async () => {
+    await t.test('Release 35 + 39: >4 MiB lazy textures use 2-pass exact encode and adaptive 512 KiB / 1 MiB / 4 MiB upload bands', async () => {
       const desktopBands = await page.evaluate(() => window.fixture._lazy_large_case(0));
       const lowRamBands = await page.evaluate(() => window.fixture._lazy_large_case(1));
+      const ultraLowRamBands = await page.evaluate(() => window.fixture._lazy_large_case(2));
       assert.equal(desktopBands, 2, '5 MiB texture materializes in 2 x 4 MiB bands on desktop');
       assert.equal(lowRamBands, 5, '5 MiB texture materializes in 5 x 1 MiB bands under ISAAC_LOW_RAM=1');
+      assert.equal(ultraLowRamBands, 10, '5 MiB texture materializes in 10 x 512 KiB bands under ISAAC_LOW_RAM=2');
     });
     await page.close();
   } finally {
@@ -577,11 +579,21 @@ test('client arrays render exact spans at the Wasm memory boundary', async (t) =
   }
 });
 
-test('Release 35: host_gl_webgl.c low-RAM 1 MiB band and 30-present stale fence expiry contract', () => {
+test('Release 35 + 39: host_gl_webgl.c & host_shims_gl.c low-RAM mobile GPU optimizations contract', () => {
   const gl = readFileSync(join(host, 'src', 'host_gl_webgl.c'), 'utf8');
+  const shims = readFileSync(join(host, 'src', 'host_shims_gl.c'), 'utf8');
   assert.ok(gl.includes('#define TEX_BAND_BYTES (4u << 20)'), 'desktop 4 MiB band constant preserved');
   assert.ok(gl.includes('#define TEX_BAND_BYTES_LOW_RAM (1u << 20)'), 'low-RAM 1 MiB band constant defined');
+  assert.ok(gl.includes('#define TEX_BAND_BYTES_ULTRA_LOW_RAM (512u << 10)'), 'ultra-low-RAM 512 KiB band constant defined');
   assert.ok(gl.includes('getenv("ISAAC_LOW_RAM")') && gl.includes('tex_band_bytes()'), 'tex_band_bytes honors ISAAC_LOW_RAM');
   assert.ok(gl.includes('#define RP_FENCE_STALE_PRESENTS 30u') && gl.includes('g_rp_fence_present'),
     'rp_harvest expires stale fences after 30 presents');
+  assert.ok(gl.includes('rp_skip_mode()') && gl.includes('ISAAC_READPIXELS_SKIP'),
+    'low-RAM mobile skips cosmetic 1x1 glReadPixels with explicit ISAAC_READPIXELS_SKIP=0 override');
+  assert.ok(gl.includes('glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &datt)') && gl.includes('gls_fbo_depth_rb_attach'),
+    'low-RAM mobile invalidates offscreen FBO renderbuffer depth attachments before switching FBOs (TBDR)');
+  assert.ok(gl.includes('if (gl_check_mode() || (g_present_count & 511u) == 1u) {'),
+    'periodic non-check glGetError poll widened from 64 to 512 presents');
+  assert.ok(shims.includes('at.stencil = low_ram ? 0 : 1;'),
+    'default FBO 0 drops unused stencil attachment under ISAAC_LOW_RAM>=1');
 });

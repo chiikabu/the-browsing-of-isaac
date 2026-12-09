@@ -181,7 +181,7 @@ export function nearestRow(rows, gy, reach) {
 // the row already chosen.
 export const rowTapConfirms = (target, cursor, pitchCss) => target === cursor || pitchCss >= FINGER;
 
-export function createTouchControls({ readState, emit, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
+export function createTouchControls({ readState, readFrame, emit, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
   const preference = new URLSearchParams(location.search).get('touch');
   if (preference === '0') {
     return {
@@ -241,6 +241,11 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   let state = readState();
   let enabled = preference === '1' || coarse.matches;
   let available = false, blurred = false, destroyed = false, raf = 0, timer = 0, lastTick = 0;
+  let lastFrame = -1, touchDirty = true, lastHidden = false, lastBlurred = false;
+  let lastRootHidden = true, lastCinematic = false, lastDocTouch = null, lastDocReady = null;
+  let cachedBox = null, cachedInsets = null, stageObserver = null;
+  const markDirty = () => { touchDirty = true; };
+  const invalidateLayout = () => { cachedBox = null; cachedInsets = null; touchDirty = true; };
   let mode = 'off';                 // off | game | menu
   let run = null, menu = { screen: -1 }, options = null, hudBox = hudLayout(0);
   let mapLatched = false, lastViewY = NaN, viewSettled = false;
@@ -288,6 +293,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
         art.hud = spec;
         art.ready = true;
         barKey = '';
+        markDirty();
       } catch (error) { console.warn(`[touch] item bar art unavailable: ${error.message || error}`); }
     })();
   }
@@ -295,8 +301,11 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   // ---- geometry ---------------------------------------------------------------
   const portrait = () => innerHeight > innerWidth;
   function stageBox() {
+    if (cachedBox) return cachedBox;
     const r = stage.getBoundingClientRect();
-    return { x: r.left, y: r.top, w: r.width, h: r.height, s: r.width / GAME_W };
+    const box = { x: r.left, y: r.top, w: r.width, h: r.height, s: r.width / GAME_W };
+    if (r.width > 0 && r.height > 0) cachedBox = box;
+    return box;
   }
   const toGame = (box, cx, cy) => [(cx - box.x) / box.s, (cy - box.y) / box.s];
 
@@ -565,13 +574,15 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   // landscape and portrait so thumb drift never hits the screen edge.
   const resting = () => mode === 'game' && (portrait() || sticksLocked);
   function safeInsets() {
+    if (cachedInsets) return cachedInsets;
     try {
       const cs = getComputedStyle(main);
-      return {
+      cachedInsets = {
         insetLeft: parseFloat(cs.paddingLeft) || 0,
         insetRight: parseFloat(cs.paddingRight) || 0,
         insetBottom: parseFloat(cs.paddingBottom) || 0,
       };
+      return cachedInsets;
     } catch { return { insetLeft: 0, insetRight: 0, insetBottom: 0 }; }
   }
   function stickHome(stick) {
@@ -651,6 +662,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
       }
     }
     if (onLockChange) { try { onLockChange(sticksLocked); } catch { /* callback */ } }
+    markDirty();
     return sticksLocked;
   }
 
@@ -934,16 +946,20 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     const nextMode = touchMode(mode, { available: nextAvailable, running: state.running, transit: state.transit, paused: state.paused, dead });
     if (nextMode !== mode || state.frame < previousFrame) {
       reset();
+      invalidateLayout();
       mode = nextMode;
       root.dataset.mode = mode;
       shownAt = state.frame;
       restSticks();
     }
     available = nextAvailable;
-    root.hidden = !available;
-    root.classList.toggle('is-cinematic', mode === 'game' && !!state.cinematic);
-    document.documentElement.classList.toggle('isaac-touch', enabled);
-    document.documentElement.classList.toggle('isaac-touch-ready', enabled && !!state.ready);
+    const nextHidden = !available;
+    if (nextHidden !== lastRootHidden) { lastRootHidden = nextHidden; root.hidden = nextHidden; }
+    const nextCinematic = mode === 'game' && !!state.cinematic;
+    if (nextCinematic !== lastCinematic) { lastCinematic = nextCinematic; root.classList.toggle('is-cinematic', nextCinematic); }
+    if (enabled !== lastDocTouch) { lastDocTouch = enabled; document.documentElement.classList.toggle('isaac-touch', enabled); }
+    const nextDocReady = enabled && !!state.ready;
+    if (nextDocReady !== lastDocReady) { lastDocReady = nextDocReady; document.documentElement.classList.toggle('isaac-touch-ready', nextDocReady); }
     const pause = state.paused && state.running ? readPause(g) : null;
     const nextPage = `${mode}:${menu.screen}:${pause ? pause.state : ''}:${dead}`;
     if (nextPage !== page) { page = nextPage; shownAt = state.frame; }
@@ -955,7 +971,22 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   function tick() {
     if (destroyed) return;
     lastTick = performance.now();
+    const liveFrame = typeof readFrame === 'function' ? readFrame()
+      : (typeof window !== 'undefined' && typeof window.isaacFrame === 'number' ? window.isaacFrame : -1);
+    const hidden = typeof document !== 'undefined' && !!document.hidden;
+    const sameFrame = !touchDirty && liveFrame >= 0 && liveFrame === lastFrame
+      && available && !nav && pad.pointer === null && pointers.size === 0
+      && hidden === lastHidden && blurred === lastBlurred
+      && (typeof document === 'undefined' || document.activeElement !== keysInput);
+    if (sameFrame) {
+      input.update();
+      return;
+    }
+    touchDirty = false;
+    lastHidden = hidden;
+    lastBlurred = blurred;
     refresh();
+    lastFrame = liveFrame >= 0 ? liveFrame : state.frame;
     if (available) {
       if (mode === 'menu') { stepWalk(); stepPad(); }
       // The seed paper holds the keyboard up; a page's search keeps it while it is up.
@@ -993,6 +1024,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
 
   function pointerDown(event) {
     if (event.button !== 0) return;
+    markDirty();
     refresh();
     if (!available) return;
     event.preventDefault();
@@ -1102,6 +1134,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     event.preventDefault();
     event.stopPropagation();
     pointers.delete(event.pointerId);
+    markDirty();
     try { if (root.hasPointerCapture(pointer.id)) root.releasePointerCapture(pointer.id); } catch { /* gone */ }
     refresh();
     if (pointer.stick) { releaseStick(pointer.stick); return; }
@@ -1133,6 +1166,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     }
     input.release(pointer.owner);
     barKey = '';
+    markDirty();
   }
   function pointerCancel(event) {
     const pointer = pointers.get(event.pointerId);
@@ -1143,6 +1177,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     if (pointer.pad) { pad.pointer = null; pad.dir = null; restPad(); }
     input.release(pointer.owner);
     barKey = '';
+    markDirty();
   }
 
   // The soft keyboard: letters and digits become the game's keys.
@@ -1173,6 +1208,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
   function activate() {
     if (enabled) return;
     enabled = true;
+    invalidateLayout();
     startLoop();
     if (onEnableChange) { try { onEnableChange(true); } catch { /* callback */ } }
   }
@@ -1199,14 +1235,20 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
     // The layer was hidden when this touch landed: it is the layer's touch all the same.
     if (wasHidden && available && main.contains(event.target) && !root.contains(event.target)) pointerDown(event);
   }, { capture: true });
-  listen(window, 'blur', () => { blurred = true; if (enabled) { reset(); refresh(); } });
-  listen(window, 'focus', () => { blurred = false; if (enabled) refresh(); });
-  listen(document, 'visibilitychange', () => { if (enabled) { reset(); refresh(); } });
-  const resized = () => { if (!enabled) return; reset(); positionBar(); backKey = ''; padKey = ''; };
+  listen(window, 'blur', () => { blurred = true; markDirty(); if (enabled) { reset(); refresh(); } });
+  listen(window, 'focus', () => { blurred = false; markDirty(); if (enabled) refresh(); });
+  listen(document, 'visibilitychange', () => { markDirty(); if (enabled) { reset(); refresh(); } });
+  const resized = () => { invalidateLayout(); if (!enabled) return; reset(); positionBar(); backKey = ''; padKey = ''; };
   listen(window, 'resize', resized);
   listen(window, 'orientationchange', resized);
   listen(document, 'fullscreenchange', resized);
   if (window.visualViewport) listen(window.visualViewport, 'resize', resized);
+  if (typeof ResizeObserver === 'function' && stage) {
+    try {
+      stageObserver = new ResizeObserver(() => { invalidateLayout(); barKey = ''; backKey = ''; padKey = ''; });
+      stageObserver.observe(stage);
+    } catch { stageObserver = null; }
+  }
   listen(coarse, 'change', () => { if (coarse.matches) { activate(); refresh(); } });
   refresh();
   if (enabled) startLoop();
@@ -1226,6 +1268,7 @@ export function createTouchControls({ readState, emit, onGesture, guest, assetsU
       if (destroyed) return;
       destroyed = true;
       stopLoop();
+      if (stageObserver) { try { stageObserver.disconnect(); } catch { /* gone */ } stageObserver = null; }
       for (const remove of listeners) remove();
       for (const key of Object.keys(art.img)) {
         const bm = art.img[key];

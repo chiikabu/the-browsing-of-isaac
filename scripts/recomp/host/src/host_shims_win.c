@@ -874,15 +874,28 @@ static uint32_t g_rg_ticks, g_rg_skipped, g_rg_drawn;
 static uint32_t g_rg_kept;      /* round 111: in-between frames drawn because a press was in them */
 static int g_rg_after_tick, g_rg_seen, g_rg_cls, g_rg_pace_pending;
 static int g_rg_next_heavy, g_rg_uncomposited;
+static int g_rg_low_ram_override = -1; /* R39 (#40): selftest override (-1 = read ISAAC_LOW_RAM) */
 /* tick intervals by what the pass between them did: 0 no decision, 1 drew, 2 skipped */
 static double g_rg_iv_sum[3], g_rg_iv_max[3];
 static uint32_t g_rg_iv_n[3];
+void isaac_render_gate_set_low_ram(int level) { g_rg_low_ram_override = level; }
+static int rg_low_ram_level(void) {
+    if (g_rg_low_ram_override >= 0) return g_rg_low_ram_override;
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("ISAAC_LOW_RAM");
+        unsigned long v = (e && *e) ? strtoul(e, NULL, 10) : 0ul;
+        cached = v >= 2ul ? 2 : (v >= 1ul ? 1 : 0);
+    }
+    return cached;
+}
 void isaac_render_gate_reset(void) {
     g_rg_tick_at = g_rg_update = g_rg_resume = g_rg_render = g_rg_draw_at = g_rg_wait = 0.0;
     g_rg_due = g_rg_carry = g_rg_pace_at = 0.0;
     g_rg_ticks = g_rg_skipped = g_rg_drawn = g_rg_kept = 0u;
     g_rg_after_tick = g_rg_seen = g_rg_cls = g_rg_pace_pending = 0;
     g_rg_next_heavy = g_rg_uncomposited = 0;
+    g_rg_low_ram_override = -1;
     for (int i = 0; i < 3; ++i) { g_rg_iv_sum[i] = g_rg_iv_max[i] = 0.0; g_rg_iv_n[i] = 0u; }
 }
 /* Release 33: 1 only right after a DRAWN odd frame — meaning the upcoming pass
@@ -1061,7 +1074,14 @@ int isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_t
     if (!g_rg_after_tick) { g_rg_draw_at = now_ms; return 0; }    /* not the pass right after a tick */
     g_rg_after_tick = 0;
     g_rg_pace_at = g_rg_due - g_rg_update;        /* the next tick's update begins no earlier */
-    if (now_ms - g_rg_tick_at + g_rg_render + g_rg_update < 1000.0 / 30.0) {
+    /* Release 39 (#40): on <= 2 GB devices (ISAAC_LOW_RAM >= 2), or on <= 4 GB
+     * mobile (ISAAC_LOW_RAM >= 1) whenever rolling tick+render exceeds 14.0 ms,
+     * lock smoothly to 1 render per 30 Hz game tick (skip interpolated odd
+     * frames unless an input edge needs MC_POST_RENDER) to halve GPU/CPU load
+     * with even 33.3 ms pacing. Desktop (0) and fast LOW_RAM=1 phones stay 60 FPS. */
+    int low_ram = rg_low_ram_level();
+    int mobile_30hz = (low_ram >= 2) || (low_ram >= 1 && (g_rg_update + g_rg_render) > 14.0);
+    if (!mobile_30hz && now_ms - g_rg_tick_at + g_rg_render + g_rg_update < 1000.0 / 30.0) {
         g_rg_draw_at = now_ms; ++g_rg_drawn; g_rg_cls = 1; g_rg_pace_pending = 1; g_rg_next_heavy = 1; return 0;
     }
     if (input_edge) {                             /* round 111: a press is in this pass: drawn, and paced like any drawn one */

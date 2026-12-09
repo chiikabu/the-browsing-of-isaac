@@ -115,8 +115,8 @@ test('round 37: the web GL wrappers answer from the host cache, the present drai
                       'isaac_glc_fbo_attach(A(0), A(1), 1, A(3), (A(2) << 8) ^ A(4));', 'isaac_glc_tex_image(A(0));', 'isaac_glc_loc_flush(prog);',
                       'isaac_glc_tex_bind(A(0), A(1));', 'isaac_glc_tex_active(A(0));'])
     assert.ok(gl.includes(feed), `the cache is fed by ${feed}`);
-  assert.ok(gl.includes('if (gl_check_mode() || (g_present_count & 63u) == 1u) {'),
-    'the present drains glGetError every 64th frame unless ISAAC_GL_CHECK=1');
+  assert.ok(gl.includes('if (gl_check_mode() || (g_present_count & 511u) == 1u) {'),
+    'the present drains glGetError every 512th frame unless ISAAC_GL_CHECK=1');
   const win = readFileSync(join(hostSrc, 'host_shims_win.c'), 'utf8');
   assert.ok(/if \(isaac_web_yield_enabled\(\)\) \{\s*static double resumed_at;\s*int waited = isaac_yield_js\(/.test(win), 'SwapBuffers yields through isaac_yield_js');
   const yieldStart = win.indexOf('EM_ASYNC_JS(int, isaac_yield_js, (double work), {');
@@ -1289,10 +1289,10 @@ test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memo
     assert.equal(compileStreamingCalls, 1);
     assert.deepEqual(streamedBytes, [0, 97, 115, 109, 1, 0, 0, 0, 1, 2, 3, 4]);
     assert.equal(window.isaacWasmStreamed, true);
-    assert.deepEqual(memAttempts, [[4608, 16384], [4096, 12288], [4096, 8192]]);
+    assert.deepEqual(memAttempts, [[3584, 16384], [3072, 12288], [2560, 8192]]);
     assert.ok(cfg.wasmMemory instanceof FakeMemory);
     assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
-      initialPages: 4096, maximumPages: 8192, initialMiB: 256, maximumMiB: 512, lowRam: true, retries: 2,
+      initialPages: 2560, maximumPages: 8192, initialMiB: 160, maximumMiB: 512, lowRam: true, lowRamTier: 1, retries: 2,
     });
     assert.equal(startPrefetchCalls, 0, 'Stream B prefetch stays deferred during compile & memory allocation');
 
@@ -1364,7 +1364,7 @@ test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memo
     }
     assert.deepEqual(memAttempts, [[6144, 32767]]);
     assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
-      initialPages: 6144, maximumPages: 32767, initialMiB: 384, maximumMiB: 2047, lowRam: false, retries: 0,
+      initialPages: 6144, maximumPages: 32767, initialMiB: 384, maximumMiB: 2047, lowRam: false, lowRamTier: 0, retries: 0,
     });
   }
 
@@ -1581,4 +1581,134 @@ test('R38 #28/#37: coop_menu.mjs 2D arrow nav, save unlocks, 5s countdown, PLAY 
     'play.mjs wires coopHost.onPresent() synchronously inside hooks.onPresent');
   assert.ok(boot.includes('if (hasRemote) padIdleFrame = -1;'), 'boot_web.mjs bypasses padIdleFrame when remote guests are attached');
   assert.ok(boot.includes('done.presented = Math.max(presented, window.isaacFrame | 0);'), 'boot_web.mjs records live presented frame count');
+});
+
+test('R39 #40/#41/#42: 2 GB 128 MiB Wasm cascade, offline mod-blame prevention, and MessageChannel yield cap', async () => {
+  const source = playSourceForVm();
+
+  // 1. Issue #41: 2 GB Android tablet (deviceMemory=2) cascades cleanly all the way down to 128/256 MiB (2048/4096 pages)
+  {
+    const { elements, document } = buildPlayDom();
+    const memAttempts = [];
+    const fakeModule = { tag: 'fire-hd-2gb' };
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => new Uint8Array(16),
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) {
+      memAttempts.push([desc.initial, desc.maximum]);
+      if (desc.maximum > 4096) throw new RangeError('WebAssembly.Memory(): could not allocate memory');
+      this.desc = desc;
+    }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 2, userAgent: 'Mozilla/5.0 (Linux; Android 11; KFTUWI) Chrome/137.0.0.0', onLine: true },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: { Suspender() {}, Suspending() {}, promising: (fn) => fn, Memory: FakeMemory, Module: FakeModule, compile: async () => fakeModule },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    const cfg = {};
+    await window.isaacPageHooks.prepareWasm(cfg);
+    assert.deepEqual(memAttempts, [[2560, 8192], [2304, 6144], [2048, 5120], [2048, 4096]]);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 2048, maximumPages: 4096, initialMiB: 128, maximumMiB: 256, lowRam: true, lowRamTier: 2, retries: 3,
+    });
+    assert.equal(elements.get('error').hidden, true);
+  }
+
+  // 2. Issue #42: offline boot with enabled mods NEVER sets BOOT_MARK before onModsSeeding and NEVER blames mods
+  {
+    const { elements, document } = buildPlayDom();
+    const store = new Map();
+    const localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    const fakeModDb = {
+      objectStoreNames: { contains: () => true },
+      close() {},
+      transaction() {
+        return {
+          objectStore() {
+            const req = {};
+            queueMicrotask(() => { req.result = [{ id: 'eid', name: 'EID', enabled: true }]; if (req.onsuccess) req.onsuccess(); });
+            return { getAll: () => req };
+          },
+        };
+      },
+    };
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 0, total: 16 }),
+        bytesFor: async () => { throw new TypeError('Failed to fetch'); },
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    const context = {
+      window, document, localStorage, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 8, userAgent: 'Chrome/137', onLine: false },
+      indexedDB: { databases: async () => [{ name: 'isaac-mods' }] },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: { Suspending() {}, promising: (fn) => fn, Memory: function () {}, Module: { imports: () => [] }, compile: async () => ({}) },
+      fetch: async () => { throw new TypeError('Failed to fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      MODS_DB: 'isaac-mods',
+      openModDb: async () => fakeModDb,
+      listMods: async () => [{ id: 'eid', name: 'EID', enabled: true }],
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    assert.equal(localStorage.getItem('isaac-boot-with-mods'), null, 'BOOT_MARK is NOT set before mods actually seed');
+
+    // Offline Wasm load failure shows clean offline message and never offers "Reload without mods"
+    await assert.rejects(() => window.isaacPageHooks.prepareWasm({}), /Failed to fetch/);
+    assert.equal(elements.get('error').hidden, false);
+    assert.equal(elements.get('error-title').textContent, 'You appear to be offline');
+    assert.equal(elements.get('nomods-btn').hidden, true, 'offline failure never shows Reload without mods');
+    assert.equal(localStorage.getItem('isaac-boot-with-mods'), null, 'offline failure leaves BOOT_MARK cleared');
+
+    // Once Wasm succeeds and boot_web enters seed mods, hooks.onModsSeeding arms BOOT_MARK
+    await window.isaacPageHooks.onModsSeeding();
+    assert.ok(localStorage.getItem('isaac-boot-with-mods'), 'hooks.onModsSeeding arms BOOT_MARK right before mod seeding');
+  }
+
+  // 3. Issue #40/#41/#42 structural & yield-pacing contracts in boot_web.mjs and play.mjs
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  assert.ok(boot.includes("cfg.ENV.ISAAC_LOW_RAM = '2';"), 'boot_web.mjs sets ISAAC_LOW_RAM=2 on <=2 GB devices');
+  assert.ok(boot.includes('hooks.onModsSeeding'), 'boot_web.mjs invokes hooks.onModsSeeding right before seedMods');
+  assert.ok(boot.includes('[mods] offline: skipped uncached mod file ${src}'), 'boot_web.mjs skips uncached offline packed mod files without fatal lazy pread FAILED');
+  assert.ok(boot.includes('M.isaacYieldMcRun = 0;') && boot.includes('work < 15 || lowRamYield || mcRun >= 1'),
+    'boot_web.mjs caps consecutive MessageChannel yields at 1 and yields to rAF on low-RAM');
+  assert.ok(play.includes('ambTier < 2') && play.includes('ambTier === 1 ? 24 : 8'),
+    'play.mjs disables #ambient on <=2 GB and throttles 4 GB mobile #ambient to every 24th present');
 });

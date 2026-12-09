@@ -799,6 +799,7 @@ export function createPackStore(opts) {
   const coldWaitMs = o.coldWaitMs || 22000, coldTries = o.coldTries == null ? 3 : o.coldTries;
   const sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const log = o.log || (() => {});
+  const isOnline = o.isOnline || (() => typeof navigator === 'undefined' || navigator.onLine !== false);
   const stats = { cacheHits: 0, fetched: 0, fetchedBytes: 0, retried: 0, rejected: 0, kept: 0, shared: 0 };
   // a pack being downloaded, by name: a second asker (the game and the background
   // download, say) waits on the same download rather than starting another
@@ -834,6 +835,7 @@ export function createPackStore(opts) {
   // a failure says what kind it was: `status` the HTTP answer, `refused` bytes that are not the pack's
   const failure = (msg, extra) => Object.assign(new Error(msg), extra);
   async function download(base, name, size, tries, signal, quiet) {
+    if (!isOnline()) throw failure(`${name} unavailable offline`, { offline: true, network: true });
     const n = tries == null ? retries : tries;
     const url0 = `${base}/${name}`;
     const alts = jsdelivrFallbacks(url0);
@@ -883,6 +885,11 @@ export function createPackStore(opts) {
         last = e;
         // called off (the background download, for a read the game waits on): no retry
         if (signal && signal.aborted) throw failure(`${name}: called off`, { aborted: true });
+        // Issue #42: offline browser cannot succeed on retries — fail fast without sleeping
+        if (!isOnline()) {
+          if (!quiet) log(`[mods] ${name}: offline`);
+          throw failure(`${name} unavailable offline`, { offline: true, network: true });
+        }
         const more = e.status === 403 ? (cold += 1) <= coldMax : (plain += 1) <= n;
         const nextWait = e.status === 403
           ? (coldSchedule ? coldSchedule[Math.min(cold - 1, coldSchedule.length - 1)] : coldWaitMs)
@@ -971,15 +978,18 @@ export function packedBudget(memGb) {
   const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
   if (m >= 8) return { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 };
   if (m >= 4 || (!(m > 0) && !smallDevice())) return { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 };
+  if (m > 0 && m <= 2) return { holdBytes: 24 << 20, fileBytes: 8 << 20, warmBytes: 0 };
   return { holdBytes: 48 << 20, fileBytes: 16 << 20, warmBytes: 0 };
 }
 
-// Release 32: device-memory guarded budgets for per-floor opportunistic preloading.
+// Release 32/39: device-memory guarded budgets for per-floor opportunistic preloading.
 // Desktop (>= 8 GB): up to 24 MiB Worker prefetch (parallel=1, <= 6 first-visit windows) + <= 8 MiB (<= 4 .stb packs) mod warm.
-// Low-RAM / Chromebook (< 8 GB): strictly <= 8 MiB Worker prefetch (parallel=1) + <= 4 MiB (4 GB) or 0 (< 4 GB) mod warm.
+// Low-RAM / Chromebook (4 GB): strictly <= 8 MiB Worker prefetch (parallel=1) + <= 4 MiB mod warm.
+// Ultra-low-RAM (<= 2 GB): strictly <= 4 MiB Worker prefetch (parallel=1, <= 3 first-visit) + 0 mod warm.
 export function stagePrefetchBudget(memGb, mobile) {
   const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
   if (m >= 8) return { budgetBytes: 24 << 20, maxWindows: 24, firstVisitMax: 6, parallel: 1, modWarmBytes: 8 << 20, modWarmMaxPacks: 4 };
+  if (m > 0 && m <= 2) return { budgetBytes: 4 << 20, maxWindows: 4, firstVisitMax: 3, parallel: 1, modWarmBytes: 0, modWarmMaxPacks: 0 };
   if (m > 0 && m < 8) return { budgetBytes: 8 << 20, maxWindows: 8, firstVisitMax: 6, parallel: 1, modWarmBytes: m >= 4 ? (4 << 20) : 0, modWarmMaxPacks: 4 };
   const isMobile = mobile == null ? smallDevice() : !!mobile;
   if (isMobile) return { budgetBytes: 8 << 20, maxWindows: 8, firstVisitMax: 6, parallel: 1, modWarmBytes: 0, modWarmMaxPacks: 0 };

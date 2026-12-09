@@ -113,30 +113,39 @@ extern "C" {
  * via Round 101 overflow segments in host_shims_heap.c. build_boot.py,
  * build_selftest.py, recomp_rt.h (RECOMP_GUEST_LIMIT), and oracle_replay.c
  * carry the same host base. */
+/* Release 39 (#41): compact the fixed guest arena from 192 MiB to 96 MiB
+ * (still >7.6 MiB above vanilla's 88.4 MiB boot peak post-Round 127) so
+ * ISAAC_HOST_BASE_VA (-sGLOBAL_BASE) drops from 0x0d000000 (208 MiB) to
+ * 0x07000000 (112 MiB, -96 MiB) and -sINITIAL_MEMORY halves from 256 MiB to
+ * 128 MiB (2,048 pages). 2 GB Android tablets (Fire HD KFTUWI) can now
+ * instantiate WebAssembly.Memory cleanly, while Mother / heavy mods overflow
+ * smoothly via g_isaac_ovf[64] in host_shims_heap.c. build_boot.py,
+ * build_selftest.py, recomp_rt.h (RECOMP_GUEST_LIMIT), and oracle_replay.c
+ * carry the same host base. */
 #define ISAAC_HEAP_VA         0x00d00000u       /* VirtualAlloc arena          */
-#define ISAAC_HEAP_SIZE       0x0c000000u       /* 192 MiB                     */
-#define ISAAC_STACK_TOP_VA    0x0ce00000u       /* guest stack grows down      */
+#define ISAAC_HEAP_SIZE       0x06000000u       /* 96 MiB                      */
+#define ISAAC_STACK_TOP_VA    0x06e00000u       /* guest stack grows down      */
 #define ISAAC_STACK_SIZE      0x00100000u       /* PE StackReserve, measured   */
 
-#define ISAAC_TEB_VA          0x0ce00000u       /* fake TEB                    */
-#define ISAAC_PEB_VA          0x0ce01000u
-#define ISAAC_TLS_ARRAY_VA    0x0ce02000u       /* TEB+0x2c expansion slots    */
-#define ISAAC_TLS_BLOCK_VA    0x0ce03000u       /* TLS block copy, index 0     */
+#define ISAAC_TEB_VA          0x06e00000u       /* fake TEB                    */
+#define ISAAC_PEB_VA          0x06e01000u
+#define ISAAC_TLS_ARRAY_VA    0x06e02000u       /* TEB+0x2c expansion slots    */
+#define ISAAC_TLS_BLOCK_VA    0x06e03000u       /* TLS block copy, index 0     */
 #define ISAAC_TLS_BLOCK_SIZE  0x400u
 
 /* Module handles and kernel-object handles. Guest-side, because the guest holds
  * them, but in ranges nothing else uses so a stray handle is recognisable. */
-#define ISAAC_MODULE_BASE     0x0ce10000u       /* HMODULE tokens, stride 0x1000 */
+#define ISAAC_MODULE_BASE     0x06e10000u       /* HMODULE tokens, stride 0x1000 */
 #define ISAAC_MODULE_STRIDE   0x1000u
-#define ISAAC_HANDLE_BASE     0x0ce40000u       /* kernel objects, stride 16     */
+#define ISAAC_HANDLE_BASE     0x06e40000u       /* kernel objects, stride 16     */
 #define ISAAC_HANDLE_STRIDE   16u
-#define ISAAC_SHIM_BASE       0x0ce80000u       /* one 16-byte slot per import   */
+#define ISAAC_SHIM_BASE       0x06e80000u       /* one 16-byte slot per import   */
 #define ISAAC_SHIM_STRIDE     16u
 
-#define ISAAC_GUEST_LIMIT_VA  0x0cf00000u       /* nothing guest above this    */
-#define ISAAC_GUARD_VA        0x0cf00000u
+#define ISAAC_GUEST_LIMIT_VA  0x06f00000u       /* nothing guest above this    */
+#define ISAAC_GUARD_VA        0x06f00000u
 #define ISAAC_GUARD_SIZE      0x00100000u
-#define ISAAC_HOST_BASE_VA    0x0d000000u       /* -sGLOBAL_BASE=218103808     */
+#define ISAAC_HOST_BASE_VA    0x07000000u       /* -sGLOBAL_BASE=117440512     */
 
 /* Round 101: the guest heap's overflow segments (host_shims_heap.c). When the
  * arena below the limit is full, the allocator takes a segment from the host's

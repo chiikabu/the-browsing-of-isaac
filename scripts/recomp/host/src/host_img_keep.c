@@ -44,8 +44,9 @@
 
 #define IMG_KEEP_SLOTS       256u
 #define IMG_KEEP_UNKNOWN     (256u * 1024u)
-#define IMG_KEEP_MB          64u
-#define IMG_KEEP_LOW_RAM_MB  16u
+#define IMG_KEEP_MB               64u
+#define IMG_KEEP_LOW_RAM_MB       16u
+#define IMG_KEEP_ULTRA_LOW_RAM_MB  8u
 #define IMG_KEEP_IDLE_S      180u
 #define IMG_SP_COPY      0x0040c550u      /* KAGE smart pointer: copy-construct (this = dst, arg = &src) */
 #define IMG_SP_DTOR      0x0040c440u      /* its destructor (this) */
@@ -154,7 +155,8 @@ static uint32_t g_keep_va;                            /* IMG_KEEP_SLOTS guest sm
 typedef struct { const CpuState *cpu; uint32_t src; } keep_ctx;
 
 uint64_t isaac_img_keep_resolve_budget(const char *img_keep_env, const char *low_ram_env) {
-    unsigned long def_mb = (low_ram_env && *low_ram_env == '1') ? IMG_KEEP_LOW_RAM_MB : IMG_KEEP_MB;
+    unsigned long lr = (low_ram_env && *low_ram_env) ? strtoul(low_ram_env, NULL, 10) : 0ul;
+    unsigned long def_mb = lr >= 2ul ? IMG_KEEP_ULTRA_LOW_RAM_MB : (lr >= 1ul ? IMG_KEEP_LOW_RAM_MB : IMG_KEEP_MB);
     unsigned long mb = (img_keep_env && *img_keep_env) ? strtoul(img_keep_env, NULL, 10) : def_mb;
     if (mb > 1024ul) mb = 1024ul;
     return (uint64_t)mb << 20;

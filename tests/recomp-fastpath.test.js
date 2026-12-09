@@ -424,7 +424,7 @@ if len(bodies) == 2:
 command = [emcc, *map(str, sources), '-O2', '-std=gnu11', '-ffunction-sections', '-fdata-sections',
            '-Wl,--gc-sections', '-I', str(temporary), '-I', str(host / 'include'), '-I', str(lift), *flags,
            '--no-entry', '-sENVIRONMENT=node', '-sMODULARIZE=1', '-sSINGLE_FILE=1',
-           '-sGLOBAL_BASE=218103808', '-sINITIAL_MEMORY=251658240', '-sSTACK_SIZE=1048576',
+           '-sGLOBAL_BASE=117440512', '-sINITIAL_MEMORY=134217728', '-sSTACK_SIZE=1048576',
            '-sERROR_ON_UNDEFINED_SYMBOLS=1', '-o', str(temporary / 'uniform.cjs')]
 result = subprocess.run(command, capture_output=True, text=True, timeout=180)
 if result.returncode:

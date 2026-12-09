@@ -131,10 +131,17 @@ function wrapYieldImport(info) {
       return 1;
     }
     let waited = 1;
+    const M = m || cfg;
+    const lowRamYield = Number(cfg.ENV && cfg.ENV.ISAAC_LOW_RAM) >= 1;
+    const mcRun = M.isaacYieldMcRun | 0;
     if (typeof document !== 'undefined' && document.hidden) {
+      M.isaacYieldMcRun = 0;
       await new Promise((resolve) => { setTimeout(resolve, 250); });
-    } else if (work < 15 && typeof requestAnimationFrame === 'function') {
-      const M = m || cfg;
+    } else if (typeof requestAnimationFrame === 'function' && (work < 15 || lowRamYield || mcRun >= 1)) {
+      // Issue #40: never spin indefinitely in MessageChannel when slow mobile
+      // frames exceed 15 ms — always yield to rAF on low-RAM devices and cap
+      // consecutive MessageChannel yields at 1 so the compositor & touch queue run.
+      M.isaacYieldMcRun = 0;
       let rafTs = 0, timedOut = false;
       await new Promise((resolve) => {
         let done = false;
@@ -197,7 +204,7 @@ function wrapYieldImport(info) {
       }
     } else {
       waited = 0;
-      const M = m || cfg;
+      M.isaacYieldMcRun = mcRun + 1;
       if (!M.isaacYieldChannel) M.isaacYieldChannel = new MessageChannel();
       await new Promise((resolve) => {
         M.isaacYieldChannel.port1.onmessage = () => { resolve(); };
@@ -222,7 +229,8 @@ const cfg = {
     try {
       const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
       const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-      if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) cfg.ENV.ISAAC_LOW_RAM = '1';
+      if (dm > 0 && dm <= 2) cfg.ENV.ISAAC_LOW_RAM = '2';
+      else if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) cfg.ENV.ISAAC_LOW_RAM = '1';
     } catch (e) { /* desktop defaults */ }
     for (const [k, v] of params) if (k.startsWith('ISAAC_')) cfg.ENV[k] = v;
   }],
@@ -1072,7 +1080,9 @@ function startReader() {
   // round 96: helpers decode the packed windows beside the reader (its source
   // above); ?decoders=0 keeps every decode on the reader, as rounds 56-95 did
   const asked = params.get('decoders'), cores = Number(navigator.hardwareConcurrency) || 2;
-  const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(4, cores - 2));
+  const dmReader = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+  const maxDecoders = dmReader > 0 && dmReader <= 2 ? 0 : (dmReader > 0 && dmReader <= 4 ? 1 : 4);
+  const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(maxDecoders, cores - 2));
   if (decoders) w.postMessage({ helpers: decoders });
   trailKept = list.length;
   reader = w;
@@ -1308,11 +1318,20 @@ cfg.isaacLazyPread = (src, dst, off, len) => {
   // now, anything else suspends the read until its pack is here
   if (packedMods && packedMods.owns(src)) {
     const put = (b) => { m.HEAPU8.set(b, dst); return b.length; };
+    const isOfflineErr = (e) => (typeof navigator !== 'undefined' && navigator.onLine === false)
+      || !!(e && (e.offline || e.network || /offline|Failed to fetch|NetworkError|Load failed|could not be fetched/i.test(String(e.message || e))));
+    const onErr = (e) => {
+      if (isOfflineErr(e)) {
+        log(`[mods] offline: skipped uncached mod file ${src}`);
+        return 0;
+      }
+      return failRead(src, off, len, e && e.message ? e.message : String(e));
+    };
     try {
       const got = packedMods.pread(src, off, len);
-      if (got && typeof got.then === 'function') return got.then(put).catch((e) => failRead(src, off, len, e.message));
+      if (got && typeof got.then === 'function') return got.then(put).catch(onErr);
       return put(got);
-    } catch (e) { return failRead(src, off, len, e.message); }
+    } catch (e) { return onErr(e); }
   }
   try {
     if (!trailWritten && trail.length < TRAIL_MAX) trail.push([src, off, len]);
@@ -1950,6 +1969,9 @@ try {
   // where its bytes land.
   await stageOk('seed mods', async () => {
     if (!modsOn) { log('  mods=0: no mods, and no import row'); return 0; }
+    // Issue #42: arm the unfinished-boot mod mark only once Wasm & core assets have
+    // loaded and mods are actually about to seed (never before network/Wasm boot).
+    if (typeof hooks.onModsSeeding === 'function') { try { await hooks.onModsSeeding(); } catch { /* ignore */ } }
     // round 116: the page's check of the installed mods against the catalogue (play.mjs,
     // mods.mjs createModUpdater) is waited for here, up to a cap; whatever it writes
     // after this waits until the mods are read (afterSeed below), for the next start

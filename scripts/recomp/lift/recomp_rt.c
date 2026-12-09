@@ -135,14 +135,29 @@ uint32_t recomp_other_out(CpuState *s, uint32_t port,
 /* Execute cpuid(leaf).  The lift models the instruction as a CALLOTHER
  * returning a pointer to a 16-byte record laid out {eax, ebx, edx, ecx}
  * (the lifted join reads EAX=[p], EBX=[p+4], EDX=[p+8], ECX=[p+0xc]).
- * The record lives in the host-owned guest-visible scratch arena at
- * 0x0e004000 (below ISAAC_GUEST_LIMIT_VA so lifted MEMR32 can read it,
- * above every structure host_boot.c currently plants).  Feature set:
+ * The record lives in the host-owned guest-visible TEB scratch page at
+ * ISAAC_TEB_VA + 0x4040 (below ISAAC_GUEST_LIMIT_VA so lifted MEMR32 can read
+ * it, clear of errno at +0x4000 and ENV_SCRATCH_VA at +0x4080).  Feature set:
  * a fixed "Haswell-class, no AVX" baseline -- SSE2 is what every lifted
  * code path here relies on, and reporting AVX/OSXSAVE off keeps the
  * CRT on the plain SSE2 paths.  Not derived from the original machine
  * (unknown); documented as a chosen baseline. */
-#define ISAAC_CPUID_SCRATCH_VA 0x0e004000u
+#if defined(__has_include)
+#  if __has_include("isaac_host.h")
+#    include "isaac_host.h"
+#  endif
+#endif
+#ifndef ISAAC_TEB_VA
+#define ISAAC_TEB_VA          0x06e00000u
+#endif
+#ifndef ISAAC_STACK_TOP_VA
+#define ISAAC_STACK_TOP_VA    0x06e00000u
+#define ISAAC_STACK_SIZE      0x00100000u
+#endif
+#ifndef ISAAC_GUEST_LIMIT_VA
+#define ISAAC_GUEST_LIMIT_VA  0x06f00000u
+#endif
+#define ISAAC_CPUID_SCRATCH_VA (ISAAC_TEB_VA + 0x4040u)
 
 static uint32_t *recomp_cpuid_record(uint32_t leaf) {
   uint32_t *rec = (uint32_t *)(uintptr_t)ISAAC_CPUID_SCRATCH_VA;
@@ -646,7 +661,7 @@ static void exit_after_tick(void) {
 
 /* guest range check for the dump above: below the host base, above the
  * first page */
-static int isaac_is_guest_addr(uint32_t a) { return a >= 0x1000u && a < 0x0ff00000u; }
+static int isaac_is_guest_addr(uint32_t a) { return a >= 0x1000u && a < ISAAC_GUEST_LIMIT_VA; }
 
 void recomp_stall_tick(void) {
   prof_sample();
@@ -699,7 +714,7 @@ void recomp_stall_tick(void) {
         const uint32_t *r = (const uint32_t *)recomp_last_cpu;
         for (unsigned k = 0; k < 8; ++k) {
           uint32_t p = r[k];
-          if (k == 4u || p < 0x1000u || p >= 0x0ff00000u) continue;   /* ESP is walked below */
+          if (k == 4u || p < 0x1000u || p >= ISAAC_GUEST_LIMIT_VA) continue;   /* ESP is walked below */
           fprintf(stderr, "[recomp][STALL] ---- dwords around %s = 0x%08x:\n", rn[k], p);
           /* below the pointer as well as above it: a loop's bounds live in
            * stack locals at negative offsets from EBP */
@@ -716,7 +731,7 @@ void recomp_stall_tick(void) {
       fprintf(stderr, "[recomp][STALL] ---- guest stack from the spilled ESP 0x%08x:\n", esp);
       for (uint32_t i = 0; i < 64; i += 4) {
         uint32_t a = esp + i * 4u;
-        if (a + 16u > 0x0dff0000u || a < 0x0dee0000u) break;
+        if (a + 16u > ISAAC_STACK_TOP_VA || a < ISAAC_STACK_TOP_VA - ISAAC_STACK_SIZE) break;
         fprintf(stderr, "[recomp][STALL]   %08x: %08x %08x %08x %08x\n", a,
                 ((uint32_t *)RECOMP_PTR(a))[0], ((uint32_t *)RECOMP_PTR(a))[1],
                 ((uint32_t *)RECOMP_PTR(a))[2], ((uint32_t *)RECOMP_PTR(a))[3]);
@@ -766,7 +781,7 @@ void recomp_mem_fault(uint32_t addr, unsigned bytes, int write) {
     fprintf(stderr, "[recomp][MEM] ---- guest stack from the spilled ESP 0x%08x (return addresses mark the callers):\n", esp);
     for (uint32_t i = 0; i < 128; i += 4) {
       uint32_t a = esp + i * 4u;
-      if (a + 16u > 0x0dff0000u || a < 0x0dee0000u) break;
+      if (a + 16u > ISAAC_STACK_TOP_VA || a < ISAAC_STACK_TOP_VA - ISAAC_STACK_SIZE) break;
       fprintf(stderr, "[recomp][MEM]   %08x: %08x %08x %08x %08x\n", a,
               ((uint32_t *)RECOMP_PTR(a))[0], ((uint32_t *)RECOMP_PTR(a))[1],
               ((uint32_t *)RECOMP_PTR(a))[2], ((uint32_t *)RECOMP_PTR(a))[3]);
