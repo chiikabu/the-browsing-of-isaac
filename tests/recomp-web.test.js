@@ -1712,3 +1712,13 @@ test('R39 #40/#41/#42: 2 GB 128 MiB Wasm cascade, offline mod-blame prevention, 
   assert.ok(play.includes('ambTier < 2') && play.includes('ambTier === 1 ? 24 : 8'),
     'play.mjs disables #ambient on <=2 GB and throttles 4 GB mobile #ambient to every 24th present');
 });
+
+test('R40 #47: boot_web.mjs serves unpacked mod assets via JS-backed lazy ranged pread (zero Wasm malloc)', () => {
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  assert.ok(boot.includes('const modLazyFiles = new Map();'), 'modLazyFiles map exists');
+  assert.ok(boot.includes('cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));'),
+    'isaacLazyRanged covers both unpacked lazy mod files and packed mods');
+  assert.ok(boot.includes('const lazyMod = modLazyFiles.get(src);'), 'isaacLazyPread serves modLazyFiles synchronously');
+  assert.ok(boot.includes('if (isRgonPeek || bytes.length < 4096)') && boot.includes('ok = seedLazyMod(path, bytes);'),
+    'large/non-rgon mod files seed lazily outside Wasm linear memory with OOM fallback');
+});

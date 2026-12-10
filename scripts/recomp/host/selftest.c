@@ -20,6 +20,9 @@
 #include "shim_decls.h"   /* the 622 imp_* declarations */
 #include "rtti_cases.h"   /* real RTTI chains from the image */
 uint32_t isaac_frames_presented(void);   /* host_shims_win.c frame counter */
+/* Override missing_fns.c's weak aborting stub so selftest can verify
+ * imp_vcruntime140__longjmp's restored CpuState directly (Issue #45). */
+void isaac_guest_longjmp(CpuState *restrict cpu) { (void)cpu; }
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8389,7 +8392,7 @@ int main(int argc, char **argv) {
         check(!isaac_coop_in_run() && !isaac_coop_slot_active(0) && !isaac_coop_slot_active(1),
               "r37 coop spawn: reports not-in-run when Game* is null");
 
-        uint32_t fake_mgr  = isaac_guest_alloc(0x2a800u);
+        uint32_t fake_mgr  = isaac_guest_alloc(0x4aa00u);
         uint32_t fake_mmgr = isaac_guest_alloc(0x400u);
         uint32_t fake_pcfg = isaac_guest_alloc(10u * 0x148u);
         uint32_t fake_game = isaac_guest_alloc(0x26600u);
@@ -8400,7 +8403,7 @@ int main(int argc, char **argv) {
         uint32_t fake_pad  = isaac_guest_alloc(0x400u);
         uint32_t fake_name = isaac_guest_alloc(32u);
         if (fake_mgr && fake_mmgr && fake_pcfg && fake_game && fake_vec && fake_p0 && fake_p1 && fake_im && fake_pad && fake_name) {
-            memset(isaac_g(fake_mgr), 0, 0x2a800u);
+            memset(isaac_g(fake_mgr), 0, 0x4aa00u);
             memset(isaac_g(fake_mmgr), 0, 0x400u);
             memset(isaac_g(fake_pcfg), 0, 10u * 0x148u);
             for (uint32_t pt = 0; pt < 10u; ++pt) {
@@ -8506,6 +8509,12 @@ int main(int argc, char **argv) {
             isaac_coop_drain_spawns(&cpu);
             check(g_coop_mock_n == 0u,
                   "r37 coop spawn: skips duplicate spawn when slot already owns a live EntityPlayer");
+            /* Issue #43: drain clears Nicalis's ONLINE_MODS_NEEDS_RESTART (4)
+             * gate at Manager+0x4a91c even when no coop spawn is queued. */
+            isaac_w32(fake_mgr + 0x4a91cu, 4u);
+            isaac_coop_drain_spawns(&cpu);
+            check(isaac_r32(fake_mgr + 0x4a91cu) == 0u,
+                  "r40 #43: coop drain clears Manager+0x4a91c online-mod gate (4 -> 0)");
             g_coop_mock_ep = 0u;
             g_coop_mock_game = 0u;
         }
@@ -8524,6 +8533,48 @@ int main(int argc, char **argv) {
         if (fake_pcfg) isaac_guest_free(fake_pcfg);
         if (fake_mmgr) isaac_guest_free(fake_mmgr);
         if (fake_mgr) isaac_guest_free(fake_mgr);
+    }
+    /* Issue #45: _setjmp3 + longjmp must restore exact post-ret ESP (no -4 shift) */
+    {
+        extern void imp_vcruntime140___setjmp3(CpuState *restrict cpu);
+        extern void imp_vcruntime140__longjmp(CpuState *restrict cpu);
+        uint32_t env = isaac_guest_alloc(0x80u);
+        uint32_t sp_call = ISAAC_STACK_TOP_VA - 0x4000u;
+        uint32_t sp_post_ret = sp_call + 4u;
+        if (env) {
+            memset(isaac_g(env), 0, 0x80u);
+            isaac_w32(sp_call, 0x00a64bbbu);          /* return address after call _setjmp3 */
+            isaac_w32(sp_call + 4u, env);             /* arg 0: env */
+            isaac_w32(sp_call + 8u, 3u);              /* arg 1: has_frame_info */
+            CpuState c;
+            memset(&c, 0, sizeof c);
+            c.ESP = sp_call;
+            c.EBP = sp_call + 0x40u;
+            c.EBX = 0x11112222u;
+            c.ESI = 0x33334444u;
+            c.EDI = 0x55556666u;
+            imp_vcruntime140___setjmp3(&c);
+            check(c.EAX == 0u && isaac_r32(env + 0x10u) == sp_post_ret && isaac_r32(env + 0x14u) == 0x00a64bbbu,
+                  "r40 #45: _setjmp3 saves post-ret ESP and continuation EIP");
+            /* Sentinel at [sp_post_ret - 4] must not be clobbered by longjmp. */
+            isaac_w32(sp_post_ret - 4u, 0xCAFEBABEu);
+            uint32_t sp_lj = sp_call - 0x100u;
+            isaac_w32(sp_lj, 0x00a64d1au);
+            isaac_w32(sp_lj + 4u, env);
+            isaac_w32(sp_lj + 8u, 1u);
+            c.ESP = sp_lj;
+            c.EBX = c.ESI = c.EDI = 0u;
+            imp_vcruntime140__longjmp(&c);
+            check(c.ESP == sp_post_ret
+                  && c.EIP == 0x00a64bbbu
+                  && c.EAX == 1u
+                  && c.EBX == 0x11112222u
+                  && c.ESI == 0x33334444u
+                  && c.EDI == 0x55556666u
+                  && isaac_r32(sp_post_ret - 4u) == 0xCAFEBABEu,
+                  "r40 #45: longjmp restores exact post-ret ESP without -4 shift or stack clobber");
+            isaac_guest_free(env);
+        }
     }
 
     isaac_module_report();

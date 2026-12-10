@@ -904,3 +904,17 @@ test('Release 38 (#28): save-file character unlocks and direct lobby StartNewGam
   assert.match(out, /r38 coop start_run: clears ONLINE_SCREEN and invokes Seeds::copy->Manager::StartNewGame/);
   assert.equal(b.run.failures, 0);
 });
+
+test('Release 40 (#43/#45): longjmp restores exact post-ret ESP and coop drain clears Manager+0x4a91c', (t) => {
+  const crt = readFileSync(join(src, 'src', 'host_shims_crtstartup.c'), 'utf8');
+  assert.match(crt, /cpu->ESP = esp;/, 'longjmp must restore exact saved post-ret ESP (no esp - 4u shift)');
+  assert.doesNotMatch(crt, /cpu->ESP = esp - 4u;/, 'forged esp - 4u shifts callee-saved pops by 1 slot');
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /COOP_ONLINE_MOD_OFF\s+0x4a91cu/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r40 #43: coop drain clears Manager\+0x4a91c online-mod gate \(4 -> 0\)/);
+  assert.match(out, /r40 #45: longjmp restores exact post-ret ESP without -4 shift or stack clobber/);
+  assert.equal(b.run.failures, 0);
+});

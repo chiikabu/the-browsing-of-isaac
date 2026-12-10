@@ -1313,7 +1313,20 @@ window.isaacPreloadStats = () => {
 };
 startReader();
 window.addEventListener('pagehide', () => { flushSaves(); writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+// Issue #47: JS-backed lazy ranged mod files keep unpacked mod assets outside
+// Wasm linear memory (0 bytes of Wasm malloc, 1 shared Uint8Array across both
+// GUEST_ROOTS), preventing dispatch-index OOM on 2 GB mobile with many mods.
+const modLazyFiles = new Map();
+cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));
 cfg.isaacLazyPread = (src, dst, off, len) => {
+  const lazyMod = modLazyFiles.get(src);
+  if (lazyMod) {
+    if (off >= lazyMod.length) return 0;
+    const end = Math.min(lazyMod.length, off + len);
+    const slice = lazyMod.subarray(off, end);
+    m.HEAPU8.set(slice, dst);
+    return slice.length;
+  }
   // round 107: a packed mod's file -- the header blob or a pack at hand answers
   // now, anything else suspends the read until its pack is here
   if (packedMods && packedMods.owns(src)) {
@@ -2001,10 +2014,32 @@ try {
         luaFiles += 1;
       } catch (e) { log(`  ${at}: ${e.message}`); }
     };
+    const seedLazyMod = (path, bytes) => {
+      const pp = cstr(path);
+      try {
+        if (!m._isaac_fs_seed_lazy(pp, bytes.length)) return false;
+        modLazyFiles.set(path, bytes);
+        return true;
+      } finally {
+        m._free(pp);
+      }
+    };
+    let lazyModFiles = 0;
     const seed = (path, bytes) => {
-      const ok = seedFile(path, bytes);
+      // Keep rgon.lua (read via isaac_fs_peek) and tiny metadata files in Wasm FS
+      // when malloc has room; serve all larger/non-rgon mod assets lazily from JS
+      // heap so 17+ mods never exhaust Wasm linear memory on 2 GB devices (#47).
+      const isRgonPeek = /\/repentogon\/[^/]+\.lua$/i.test(path);
+      let ok = false;
+      if (isRgonPeek || bytes.length < 4096) {
+        try { ok = !!seedFile(path, bytes); } catch { ok = false; }
+      }
+      if (!ok) {
+        ok = seedLazyMod(path, bytes);
+        if (ok) lazyModFiles += 1;
+      }
       if (ok) memfs(path, bytes);
-      return !!ok;
+      return ok;
     };
     // A page with a catalogue has the MOD BROWSER paper on the MODS screen (play.mjs),
     // and the browser adds a .zip too, so the IMPORT MOD row would be a second way
@@ -2054,7 +2089,7 @@ try {
         if (!pending) { if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; } hooks.onModPackWait(false); }
       },
     });
-    cfg.isaacLazyRanged = (src) => packedMods.owns(src);
+    // cfg.isaacLazyRanged already checks both modLazyFiles and packedMods.owns(src).
     let n = 0;
     for (const mod of list) {
       const t0 = performance.now();

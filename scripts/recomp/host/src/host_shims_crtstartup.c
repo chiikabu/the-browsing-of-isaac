@@ -385,10 +385,10 @@ void imp_vcruntime140__longjmp(CpuState *restrict cpu) {
     cpu->EDI = edi;
     cpu->ESI = esi;
     cpu->EAX = value ? value : 1u;
-    /* Forge the return slot so the direct-import epilogue would also pop the
-     * right address; the host longjmp below never lets it run. */
-    isaac_w32(esp - 4u, eip);
-    cpu->ESP = esp - 4u;
+    /* isaac_guest_longjmp unwinds straight into isaac_guest_replay, which
+     * resumes at the post-_setjmp3 continuation without running a ret; ESP
+     * must already be the saved post-ret value (matching host_shims_eh.c). */
+    cpu->ESP = esp;
     cpu->EIP = eip;
     isaac_log("[isaac][crt] longjmp(env=0x%08x value=%u) -> eip=0x%08x "
               "esp=0x%08x", env, value, eip, esp);

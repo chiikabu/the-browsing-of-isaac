@@ -740,3 +740,48 @@ test('R39 #42: createPackStore short-circuits immediately when offline (zero ret
   assert.equal(sleeps, 0, 'zero backoff sleeps while offline');
   assert.equal(store.stats.retried, 0, 'zero retries while offline');
 });
+
+test('R40 #43: setModEnabled matches mod IDs case-insensitively when fs_key lowercases disable.it', async () => {
+  const { setModEnabled, M_STORE } = await import('../scripts/recomp/web/mods.mjs');
+  const records = new Map([['ExternalItemDescriptions', { id: 'ExternalItemDescriptions', name: 'EID', enabled: true }]]);
+  const fakeDb = {
+    transaction(storeName) {
+      assert.equal(storeName, M_STORE);
+      const tx = { oncomplete: null, onerror: null, onabort: null };
+      const finish = () => queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+      tx.objectStore = () => ({
+        get(key) {
+          const req = { result: records.get(key), onsuccess: null };
+          queueMicrotask(() => {
+            req.onsuccess && req.onsuccess();
+            if (records.has(key)) finish();
+          });
+          return req;
+        },
+        put(val, key) { records.set(key, val); },
+        openCursor() {
+          const entries = [...records.entries()];
+          let idx = 0;
+          const req = { result: null, onsuccess: null };
+          const step = () => queueMicrotask(() => {
+            if (idx >= entries.length) { req.result = null; req.onsuccess && req.onsuccess(); finish(); return; }
+            const [key, value] = entries[idx++];
+            req.result = {
+              key, value,
+              update(v) { records.set(key, v); finish(); },
+              continue: step,
+            };
+            req.onsuccess && req.onsuccess();
+          });
+          step();
+          return req;
+        },
+      });
+      return tx;
+    },
+  };
+  await setModEnabled(fakeDb, 'externalitemdescriptions', false);
+  assert.equal(records.get('ExternalItemDescriptions').enabled, false, 'lowercased disable.it id disables mixed-case mod');
+  await setModEnabled(fakeDb, 'externalitemdescriptions', true);
+  assert.equal(records.get('ExternalItemDescriptions').enabled, true, 'lowercased id re-enables mixed-case mod');
+});

@@ -145,6 +145,7 @@ void imp_xinput1_4__XInputSetState(CpuState *restrict cpu) {
 #define COOP_MENU_SEEDS_OFF 0x178u          /* MenuManager::m_seeds (0x5c bytes) */
 #define COOP_MENU_SCR_OFF   0x40u           /* MenuManager::m_activeMenu (19 = ONLINE_SCREEN) */
 #define COOP_POPUP_MGR_OFF  0x4d070u        /* g_Manager + 0x4d070: PopupManager std::list<Popup*> */
+#define COOP_ONLINE_MOD_OFF 0x4a91cu        /* g_Manager + 0x4a91c: online-mod gate (0x0090e7ff) */
 #define COOP_SPAWN_VA       0x009b9cd0u
 #define COOP_SET_CTRL_VA    0x007a6450u
 #define COOP_HUD_ASSIGN_VA  0x009a8620u
@@ -299,7 +300,18 @@ int isaac_coop_start_run(int p1_player_type, int difficulty) {
  * when nothing is queued (zero solo overhead). */
 void isaac_coop_drain_spawns(CpuState *restrict cpu) {
     static int in_drain;
-    if (!g_coop_spawn_any || !cpu || in_drain) return;
+    if (!cpu) return;
+    /* Issue #43: browser WebRTC co-op runs locally on the host; clear Nicalis's
+     * ONLINE_MODS_NEEDS_RESTART / BANNED gate (2..4 at Manager+0x4a91c, checked
+     * by 0x0090e7d0 when clicking ONLINE) so mods/debug console never block it. */
+    {
+        uint32_t mgr = isaac_r32(COOP_MGR_PTR_VA);
+        if (mgr && isaac_is_guest_range(mgr + COOP_ONLINE_MOD_OFF, 4u)) {
+            uint32_t st = isaac_r32(mgr + COOP_ONLINE_MOD_OFF);
+            if (st >= 2u && st <= 4u) isaac_w32(mgr + COOP_ONLINE_MOD_OFF, 0u);
+        }
+    }
+    if (!g_coop_spawn_any || in_drain) return;
     in_drain = 1;
 
     /* 0. Direct New Run launch from Multiplayer Lobby (CharacterMenu @ 0x00949f57..0x00949f72). */

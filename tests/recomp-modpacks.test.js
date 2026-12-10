@@ -293,7 +293,7 @@ test('round 107: the seed budget counts the mods that are seeded, and a packed o
 
 test('round 107: the page routes a packed mod\'s reads, and only those, to the pack reader', () => {
   const b = src('boot_web.mjs');
-  assert.ok(b.includes("cfg.isaacLazyRanged = (src) => packedMods.owns(src);"), 'the engine is told which files are read in place');
+  assert.ok(b.includes("cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));"), 'the engine is told which files are read in place');
   assert.ok(b.includes('if (packedMods && packedMods.owns(src)) {'), 'reads of them go to the pack reader');
   assert.ok(/stageOk\('register packed mods'/.test(b) && b.indexOf("stageOk('register packed mods'") > b.indexOf("stageOk('seed mods'"), 'registered after the seeded mods');
   assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods)') && b.includes('packedMods.unpin();'), 'the eager lane is unpinned once the boot is over without wiping decoded files');

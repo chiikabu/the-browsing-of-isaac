@@ -330,12 +330,28 @@ export function putModState(db, key, bytes) {
 export function setModEnabled(db, id, enabled) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(M_STORE, 'readwrite'), st = tx.objectStore(M_STORE);
+    const want = String(id || '').toLowerCase();
     const req = st.get(id);
     req.onsuccess = () => {
       const m = req.result;
-      if (!m) return;
-      m.enabled = !!enabled;
-      st.put(m, id);
+      if (m) {
+        m.enabled = !!enabled;
+        st.put(m, id);
+        return;
+      }
+      // fs_key() lowercases disable.it paths; fall back to case-insensitive key match (#43).
+      if (!want || typeof st.openCursor !== 'function') return;
+      const cur = st.openCursor();
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) return;
+        if (String(c.key).toLowerCase() === want) {
+          const rec = c.value;
+          if (rec) { rec.enabled = !!enabled; c.update(rec); }
+          return;
+        }
+        c.continue();
+      };
     };
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error);
@@ -2351,10 +2367,34 @@ export async function seedMods(db, seed, log, opts) {
   if (!db) return out;
   const known = new Set(on.map((x) => x.id));
   out.off = index.length - on.length;
-  // Issue #39: read ONLY enabled unpacked mods, one mod range at a time, with
-  // per-key fallback. Disabled mods' blobs are never touched at boot, and one
-  // unreadable large IndexedDB blob only skips its own mod instead of aborting boot.
-  const byId = new Map();
+  // Issue #39 & #47: read ONLY enabled unpacked mods, one mod range at a time,
+  // seeding each mod immediately before reading the next so all mods' blobs are
+  // never held in JS RAM simultaneously.
+  const budget = o.budget == null ? SEED_BUDGET : o.budget;
+  let hasRgonLayer = false;
+  const seedOneMod = (mod, files) => {
+    if (!files || !files.length) return;
+    const size = files.reduce((n, f) => n + f.bytes.length, 0);
+    if (out.bytes + size > budget) {
+      log && log(`  ${mod.name}: skipped, ${(size / 1048576).toFixed(1)} MB over the ${(budget / 1048576) | 0} MB budget`);
+      out.skipped += files.length;
+      return;
+    }
+    let n = 0;
+    for (const f of files) for (const root of GUEST_ROOTS) if (seed(`${root}${mod.id}/${f.rel}`, f.bytes)) n += 1;
+    out.mods += 1; out.files += n; out.bytes += size;
+    if (mod.id === RGON_LAYER_ID) hasRgonLayer = true;
+    log && log(`  ${mod.name} (${mod.id}): ${n} file(s), ${(size / 1048576).toFixed(2)} MB`);
+    // round 122: what this mod's Lua says about REPENTOGON, for the layer's own decision (createModScan below)
+    if (o.scan && mod.id !== RGON_LAYER_ID) {
+      try { o.scan.add(mod.id, files); } catch (e) { log && log(`  ${mod.name}: its Lua was not read for the REPENTOGON layer (${e.message})`); }
+    }
+    // round 95: a seed the engine's file table refused is a file the mod will miss
+    // (the table overflowed at 16,384 entries before, dropping a big mod's last folders)
+    if (n < files.length * GUEST_ROOTS.length) {
+      log && log(`  ${mod.name}: ${files.length * GUEST_ROOTS.length - n} of ${files.length * GUEST_ROOTS.length} file(s) did not fit in the game's file table`);
+    }
+  };
   const usePerModRange = typeof IDBKeyRange !== 'undefined' && IDBKeyRange && typeof IDBKeyRange.bound === 'function';
   if (usePerModRange) {
     for (const mod of on) {
@@ -2383,9 +2423,10 @@ export async function seedMods(db, seed, log, opts) {
         if (!rel || !value || !value.bytes) { out.skipped += 1; continue; }
         files.push({ rel, bytes: value.bytes });
       }
-      if (files.length) byId.set(mod.id, files);
+      seedOneMod(mod, files);
     }
   } else {
+    const byId = new Map();
     const brokenMods = new Set();
     const rows = await listModFiles(db, {
       onError: (key, err) => {
@@ -2408,42 +2449,21 @@ export async function seedMods(db, seed, log, opts) {
       if (!byId.has(id)) byId.set(id, []);
       byId.get(id).push({ rel, bytes: value.bytes });
     }
-  }
-  const budget = o.budget == null ? SEED_BUDGET : o.budget;
-  for (const mod of on) {
-    if (!known.has(mod.id)) continue;
-    const files = byId.get(mod.id) || [];
-    if (!files.length) continue;
-    const size = files.reduce((n, f) => n + f.bytes.length, 0);
-    if (out.bytes + size > budget) {
-      log && log(`  ${mod.name}: skipped, ${(size / 1048576).toFixed(1)} MB over the ${(budget / 1048576) | 0} MB budget`);
-      out.skipped += files.length;
-      continue;
-    }
-    let n = 0;
-    for (const f of files) for (const root of GUEST_ROOTS) if (seed(`${root}${mod.id}/${f.rel}`, f.bytes)) n += 1;
-    out.mods += 1; out.files += n; out.bytes += size;
-    log && log(`  ${mod.name} (${mod.id}): ${n} file(s), ${(size / 1048576).toFixed(2)} MB`);
-    // round 122: what this mod's Lua says about REPENTOGON, for the layer's own decision (createModScan below)
-    if (o.scan && mod.id !== RGON_LAYER_ID) {
-      try { o.scan.add(mod.id, files); } catch (e) { log && log(`  ${mod.name}: its Lua was not read for the REPENTOGON layer (${e.message})`); }
-    }
-    // round 95: a seed the engine's file table refused is a file the mod will miss
-    // (the table overflowed at 16,384 entries before, dropping a big mod's last folders)
-    if (n < files.length * GUEST_ROOTS.length) {
-      log && log(`  ${mod.name}: ${files.length * GUEST_ROOTS.length - n} of ${files.length * GUEST_ROOTS.length} file(s) did not fit in the game's file table`);
+    for (const mod of on) {
+      if (!known.has(mod.id)) continue;
+      seedOneMod(mod, byId.get(mod.id) || []);
+      byId.delete(mod.id);
     }
   }
   // round 122: the layer's mod is installed and on: it gets the facts about the others,
   // as a file of its own folder (the layer loads its siblings by name)
-  if (o.scan && known.has(RGON_LAYER_ID) && (byId.get(RGON_LAYER_ID) || []).length) {
+  if (o.scan && known.has(RGON_LAYER_ID) && hasRgonLayer) {
     const body = new TextEncoder().encode(o.scan.lua());
     let n = 0;
     for (const root of GUEST_ROOTS) if (seed(`${root}${RGON_LAYER_ID}/${MODSCAN_FILE}`, body)) n += 1;
     out.scanned = o.scan.size();
     log && log(`  REPENTOGON layer: ${out.scanned} mod(s) name REPENTOGON in their code; ${MODSCAN_FILE} ${n ? 'written' : 'NOT written'} for the layer`);
   }
-  // whatever the game wrote under mods/ last time, for a mod that is installed
   // and on. A disable.it is never seeded back: the flag it stands for lives in
   // the index, and a mod that is off is absent rather than marked.
   for (const { key, value } of await listModState(db, {
