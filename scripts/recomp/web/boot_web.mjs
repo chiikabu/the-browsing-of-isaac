@@ -1474,6 +1474,10 @@ const KEYS = {
   z: [0x5A, 0x2C, 0], '0': [0x30, 0x0B, 0], '1': [0x31, 0x02, 0], '2': [0x32, 0x03, 0], '3': [0x33, 0x04, 0],
   '4': [0x34, 0x05, 0], '5': [0x35, 0x06, 0], '6': [0x36, 0x07, 0], '7': [0x37, 0x08, 0], '8': [0x38, 0x09, 0],
   '9': [0x39, 0x0A, 0], f1: [0x70, 0x3B, 0], f2: [0x71, 0x3C, 0], f3: [0x72, 0x3D, 0], f4: [0x73, 0x3E, 0],
+  f5: [0x74, 0x3F, 0], f6: [0x75, 0x40, 0], f7: [0x76, 0x41, 0], f8: [0x77, 0x42, 0],
+  f9: [0x78, 0x43, 0], f10: [0x79, 0x44, 0], f11: [0x7A, 0x57, 0], f12: [0x7B, 0x58, 0],
+  insert: [0x2D, 0x52, 1], delete: [0x2E, 0x53, 1], home: [0x24, 0x47, 1],
+  end: [0x23, 0x4F, 1], pageup: [0x21, 0x49, 1], pagedown: [0x22, 0x51, 1],
   grave: [0xC0, 0x29, 0],      // the debug console key (GLFW_KEY_GRAVE_ACCENT; the same row as explore.mjs)
   // Round 47: the punctuation row, the same names and codes as explore.mjs -- a
   // typed console command has dots (`goto s.boss.1010` lost its dots: the live
@@ -1526,13 +1530,15 @@ const CODE_TO_KEY = { Enter: 'enter', Escape: 'escape', Space: 'space', Tab: 'ta
   ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', ShiftLeft: 'shift', ShiftRight: 'shift',
   ControlLeft: 'ctrl', ControlRight: 'ctrl', AltLeft: 'alt', AltRight: 'alt', Backquote: 'grave',
   Minus: 'minus', Equal: 'equals', BracketLeft: 'lbracket', BracketRight: 'rbracket', Backslash: 'backslash',
-  Semicolon: 'semicolon', Quote: 'quote', Comma: 'comma', Period: 'period', Slash: 'slash' };
+  Semicolon: 'semicolon', Quote: 'quote', Comma: 'comma', Period: 'period', Slash: 'slash',
+  Insert: 'insert', Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+  F5: 'f5', F6: 'f6', F7: 'f7', F8: 'f8', F9: 'f9', F10: 'f10', F11: 'f11', F12: 'f12' };
 function keyName(ev) {
   const c = ev.code || '';
   if (CODE_TO_KEY[c]) return CODE_TO_KEY[c];
   if (/^Key[A-Z]$/.test(c)) return c[3].toLowerCase();
   if (/^Digit[0-9]$/.test(c)) return c[5];
-  if (/^F([1-4])$/.test(c)) return c.toLowerCase();
+  if (/^F([1-9]|1[0-2])$/.test(c)) return c.toLowerCase();
   return null;
 }
 const KEY_TO_CODE = {};
@@ -1550,7 +1556,7 @@ window.isaacInjectKey = (name, down, source = 'injected') => {
   if (!KEYS[name]) return;
   // Release native ownership before capture: a menu can open after key-down.
   if (!down) nativeKey(name, false, source);
-  if (source === 'touch' && typeof window.isaacKeyCapture === 'function'
+  if ((source === 'touch' || source === 'touch-kbd') && typeof window.isaacKeyCapture === 'function'
     && window.isaacKeyCapture(injectedEvent(name), !!down)) return;
   // The original two-argument API deliberately bypasses capture: EDIT FILE's
   // Delete confirmation is addressed to the native menu, not the JS paper.
@@ -1671,21 +1677,51 @@ if (typeof ResizeObserver === 'function' && canvasEl) {
 window.addEventListener('resize', dropCanvasRect, { passive: true });
 window.addEventListener('scroll', dropCanvasRect, { passive: true });
 document.addEventListener('fullscreenchange', dropCanvasRect);
-canvasEl.addEventListener('mousemove', (ev) => {
-  let r = canvasRect;
-  if (!r) {
-    r = canvasEl.getBoundingClientRect();
-    if (!r || !r.width || !r.height) return;
-    canvasRect = r;
-  }
-  const x = Math.round((ev.clientX - r.left) * canvasEl.width / r.width);
-  const y = Math.round((ev.clientY - r.top) * canvasEl.height / r.height);
+function pushMouseMove(x, y) {
   // coalesce: the newest position replaces a still-queued move
   if (live.length && live[live.length - 1][0] === 2) live[live.length - 1] = [2, x, y, 0];
   else live.push([2, x, y, 0]);
+}
+function canvasMousePoint(ev) {
+  if (!canvasEl || typeof ev.clientX !== 'number' || typeof ev.clientY !== 'number') return null;
+  let r = canvasRect;
+  if (!r) {
+    r = canvasEl.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return null;
+    canvasRect = r;
+  }
+  return [
+    Math.round((ev.clientX - r.left) * canvasEl.width / r.width),
+    Math.round((ev.clientY - r.top) * canvasEl.height / r.height),
+  ];
+}
+window.isaacInjectMouse = (gx, gy, btn, down) => {
+  if (!Number.isFinite(gx) || !Number.isFinite(gy)) return;
+  const w = (canvasEl && canvasEl.width) || 960;
+  const h = (canvasEl && canvasEl.height) || 540;
+  const cx = Math.max(0, Math.min(w, Math.round(gx * w / 480)));
+  const cy = Math.max(0, Math.min(h, Math.round(gy * h / 270)));
+  pushMouseMove(cx, cy);
+  if (btn !== undefined && btn !== null && btn >= 0) {
+    live.push([3, btn === 2 || btn === 1 ? 1 : 0, down ? 1 : 0, 0]);
+  }
+};
+canvasEl.addEventListener('mousemove', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
 }, { passive: true });
-canvasEl.addEventListener('mousedown', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 1, 0]); ev.preventDefault(); });
-canvasEl.addEventListener('mouseup', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 0, 0]); ev.preventDefault(); });
+canvasEl.addEventListener('mousedown', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
+  live.push([3, ev.button === 2 ? 1 : 0, 1, 0]);
+  ev.preventDefault();
+});
+canvasEl.addEventListener('mouseup', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
+  live.push([3, ev.button === 2 ? 1 : 0, 0, 0]);
+  ev.preventDefault();
+});
 canvasEl.addEventListener('contextmenu', (ev) => ev.preventDefault());
 canvasEl.tabIndex = 0;
 canvasEl.focus();

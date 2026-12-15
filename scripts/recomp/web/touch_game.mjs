@@ -48,7 +48,7 @@ export const POCKET_PILL = 0, POCKET_CARD = 1, POCKET_ACTIVE = 2;
 export const PLAYER_JACOB = 19, PLAYER_ESAU = 20, PLAYER_FORGOTTEN = 16, PLAYER_SOUL = 17;
 
 // MenuManager screens (MenuManager+0x40) and the cursors measured against them.
-export const MENU = { TITLE: 1, SAVES: 2, GAME: 3, CHARACTER: 5, CHALLENGES: 7, STATS: 9, OPTIONS: 10, MODS: 16, ONLINE: 19 };
+export const MENU = { TITLE: 1, SAVES: 2, GAME: 3, CHARACTER: 5, EASTER_EGGS: 6, CHALLENGES: 7, STATS: 9, OPTIONS: 10, MODS: 16, ONLINE: 19 };
 const MENU_SCREEN = 0x40;
 const MENU_VIEW_Y = 0x48;         // the menu camera; the options list scrolls it 20 px per row
 const MENU_SAVE_CURSOR = 0x2f8;   // 0..2 files, 3 the EDIT FILE strip
@@ -58,6 +58,13 @@ const MENU_OPTIONS_CURSOR = 0xced4;
 // (1 while it is up), +0xc the difficulty (0 normal .. 3 greedier), +0x14 the
 // character the wheel is on.
 const MENU_CHARACTER = 0x1530;
+// Menu_SpecialSeeds (Easter Eggs) at +0x251c (MenuManager::Update 0x00989dd6 ->
+// 0x008f01b0, Render 0x0098a220 -> 0x008f06e0): +0x0c SelectedElement, +0x18
+// PositionY, +0x160..+0x164 vector<Entry> (stride 0x28: +0 kind [0=spacer,
+// 1=deselect, 2=confirm, 3=seed], +8 y). Text renders at 66 + 4 + entry.y +
+// (viewY + posY); vertical row center is 75 + entry.y + scroll.
+const MENU_EASTER_EGGS = 0x251c;
+const EE_CURSOR = 0x0c, EE_POS_Y = 0x18, EE_ITEMS = 0x160, EE_STRIDE = 0x28, EE_ROW_BASE_Y = 75;
 
 const f32 = (u) => { const v = new DataView(new ArrayBuffer(4)); v.setUint32(0, u >>> 0, true); return v.getFloat32(0, true); };
 const s32 = (u) => u | 0;
@@ -166,6 +173,24 @@ export function readMenu(G) {
       out.cursor = s32(G.u32(menu + MENU_CHARACTER + 0x14));
       out.difficulty = s32(G.u32(menu + MENU_CHARACTER + 0xc));
       out.seedEntry = s32(G.u32(menu + MENU_CHARACTER + 4)) === 1;
+    } else if (screen === MENU.EASTER_EGGS) {
+      out.cursor = s32(G.u32(menu + MENU_EASTER_EGGS + EE_CURSOR));
+      const posY = f32(G.u32(menu + MENU_EASTER_EGGS + EE_POS_Y));
+      const scroll = Number.isFinite(out.viewY) && Number.isFinite(posY) ? out.viewY + posY : 0;
+      const begin = G.u32(menu + MENU_EASTER_EGGS + EE_ITEMS);
+      const end = G.u32(menu + MENU_EASTER_EGGS + EE_ITEMS + 4);
+      const rows = [];
+      if (begin && end > begin && end - begin <= 128 * EE_STRIDE) {
+        const count = Math.floor((end - begin) / EE_STRIDE);
+        for (let i = 0; i < count; i++) {
+          const at = begin + i * EE_STRIDE;
+          const kind = s32(G.u32(at));
+          if (kind === 0) continue;
+          const ey = f32(G.u32(at + 8));
+          if (Number.isFinite(ey)) rows.push({ index: i, kind, y: EE_ROW_BASE_Y + ey + scroll });
+        }
+      }
+      out.rows = rows;
     }
     return out;
   }, { screen: -1 });

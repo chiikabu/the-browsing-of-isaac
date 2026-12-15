@@ -277,3 +277,86 @@ test('R36b #38: fail-closed restore, rolling __backup__ recovery, localStorage m
   assert.ok(play.includes("!key.startsWith('__backup__:')"), 'play.mjs hides internal __backup__:* keys from UI/exports');
   assert.ok(play.includes('localStorage.removeItem(`isaac-save-bak-${slot}`)'), 'play.mjs Reset clears localStorage save mirrors');
 });
+
+test('issue #49: play.mjs slotPattern, renumber, and ZIP import handle Repentance+ (rep+) and Repentance (rep_) saves', async () => {
+  const { saveFileKind } = await import('../scripts/recomp/web/menu_overlay.mjs');
+  const play = rd('scripts', 'recomp', 'web', 'play.mjs');
+  const start = play.indexOf("const SAVE_SLOT_DIR = 'c:/isaac/documents/my games/binding of isaac repentance+/';");
+  const end = play.indexOf('async function exportSlot(slot)');
+  assert.ok(start > 0 && end > start, 'save slot import helpers located in play.mjs');
+  const slice = play.slice(start, end);
+  const entryName = (key, src) => (src || key.replace(/^c:\/isaac\//i, '')).replace(/^\/+/, '');
+  const helpers = new Script(`(() => {\n${slice}\nreturn { slotPattern, renumber, planSlotZipImport, SAVE_SLOT_DIR };\n})()`).runInNewContext({
+    saveFileKind, entryName, TextDecoder, JSON, Map, RegExp, String, Number,
+  });
+
+  // 1. slotPattern matches plain, rep_, and rep+ saves for the slot (and ignores save_backups dated files)
+  assert.equal(helpers.slotPattern(0).test('documents/my games/binding of isaac repentance+/persistentgamedata1.dat'), true);
+  assert.equal(helpers.slotPattern(0).test('rep_persistentgamedata1.dat'), true);
+  assert.equal(helpers.slotPattern(0).test('rep+persistentgamedata1.dat'), true);
+  assert.equal(helpers.slotPattern(1).test('250900/remote/rep+persistentgamedata2.dat'), true);
+  assert.equal(helpers.slotPattern(2).test('rep+gamestate3.dat'), true);
+  assert.equal(helpers.slotPattern(0).test('save_backups/20261207.rep+persistentgamedata1.dat'), false);
+  assert.equal(helpers.slotPattern(0).test('rep+persistentgamedata2.dat'), false);
+
+  // 2. renumber strips rep+/rep_ prefix and moves to the target slot cleanly
+  assert.equal(
+    helpers.renumber('c:/isaac/documents/my games/binding of isaac repentance+/persistentgamedata1.dat', 1),
+    'c:/isaac/documents/my games/binding of isaac repentance+/persistentgamedata2.dat',
+  );
+  assert.equal(
+    helpers.renumber('c:/isaac/documents/my games/binding of isaac repentance+/rep+persistentgamedata1.dat', 2),
+    'c:/isaac/documents/my games/binding of isaac repentance+/persistentgamedata3.dat',
+  );
+  assert.equal(helpers.renumber('rep_gamestate3.dat', 0), 'gamestate1.dat');
+
+  // 3. External Dead God ZIP (no isaac-saves.json) with rep+persistentgamedata1.dat, rep_persistentgamedata1.dat,
+  //    a dated save_backups entry, and junk: selects rep+ and writes to native Repentance+ slot path!
+  const dgRepPlus = makeValidSave('DEADGOD_REP_PLUS');
+  const dgRep = makeValidSave('DEADGOD_REP_OLD_');
+  const dgBackup = makeValidSave('DEADGOD_BACKUP__');
+  const gsBytes = new TextEncoder().encode('ISAACNG_GSR_RUN_STATE_DUMMY');
+  const planned = helpers.planSlotZipImport([
+    { name: 'save_backups/20261207.rep+persistentgamedata1.dat', bytes: dgBackup },
+    { name: 'DeadGod\\rep_persistentgamedata1.dat', bytes: dgRep },
+    { name: 'DeadGod/rep+persistentgamedata1.dat', bytes: dgRepPlus },
+    { name: '__MACOSX/._rep+persistentgamedata1.dat', bytes: new Uint8Array([0, 5, 22, 7]) },
+    { name: 'DeadGod/rep+gamestate1.dat', bytes: gsBytes },
+  ], 1, []);
+  assert.equal(planned.length, 2, 'imports both persistentgamedata and gamestate into slot 2');
+  const pSave = planned.find((it) => it.key.endsWith('persistentgamedata2.dat'));
+  const gSave = planned.find((it) => it.key.endsWith('gamestate2.dat'));
+  assert.equal(pSave.key, `${helpers.SAVE_SLOT_DIR}persistentgamedata2.dat`);
+  assert.deepEqual(pSave.bytes, dgRepPlus, 'prefers rep+ over rep_ and ignores save_backups/junk');
+  assert.equal(gSave.key, `${helpers.SAVE_SLOT_DIR}gamestate2.dat`);
+  assert.deepEqual(gSave.bytes, gsBytes);
+
+  // 4. External ZIP containing only rep_persistentgamedata1.dat imports cleanly into slot 1
+  const plannedRep = helpers.planSlotZipImport([
+    { name: 'rep_persistentgamedata3.dat', bytes: dgRep },
+  ], 0, []);
+  assert.equal(plannedRep.length, 1);
+  assert.equal(plannedRep[0].key, `${helpers.SAVE_SLOT_DIR}persistentgamedata1.dat`);
+  assert.deepEqual(plannedRep[0].bytes, dgRep);
+
+  // 5. Exported ZIP with isaac-saves.json preserves existing export/import contract and normalizes rep+
+  const meta = {
+    format: 'isaac-recomp-saves/1',
+    slot: 1,
+    files: [{
+      key: `${helpers.SAVE_SLOT_DIR}rep+persistentgamedata1.dat`,
+      src: 'documents/my games/binding of isaac repentance+/rep+persistentgamedata1.dat',
+      name: 'documents/my games/binding of isaac repentance+/rep+persistentgamedata1.dat',
+    }],
+  };
+  const plannedMeta = helpers.planSlotZipImport([
+    { name: 'isaac-saves.json', bytes: new TextEncoder().encode(JSON.stringify(meta)) },
+    { name: 'documents/my games/binding of isaac repentance+/rep+persistentgamedata1.dat', bytes: dgRepPlus },
+  ], 2, []);
+  assert.equal(plannedMeta.length, 1);
+  assert.equal(plannedMeta[0].key, `${helpers.SAVE_SLOT_DIR}persistentgamedata3.dat`);
+  assert.equal(plannedMeta[0].src, 'documents/my games/binding of isaac repentance+/persistentgamedata3.dat');
+
+  // 6. ?saves=1 dialog change handler ignores #import-file events owned by EDIT FILE > IMPORT FILE
+  assert.ok(play.includes('if (!savesDialog.open) return;'), 'saves dialog listener skips EDIT FILE import events');
+});

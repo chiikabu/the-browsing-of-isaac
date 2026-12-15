@@ -186,6 +186,29 @@ test('the menu reader reports each screen with the cursor measured for it', () =
   assert.equal(readMenu(m.G).seedEntry, false);
   m.put(menu + 0x40, MENU.STATS);
   assert.deepEqual(readMenu(m.G), { screen: MENU.STATS, viewY: -1180 });
+  // Issue #49: MENU.EASTER_EGGS = 6 (Menu_SpecialSeeds at +0x251c)
+  assert.equal(MENU.EASTER_EGGS, 6);
+  const eeVec = 0x900000;
+  m.put(menu + 0x40, MENU.EASTER_EGGS);
+  m.putFloat(menu + 0x48, -1357);
+  m.put(menu + 0x251c + 0x0c, 3);
+  m.putFloat(menu + 0x251c + 0x18, 1350);
+  m.put(menu + 0x251c + 0x160, eeVec);
+  m.put(menu + 0x251c + 0x164, eeVec + 4 * 0x28);
+  [[2, 0], [1, 20], [0, 35], [3, 60]].forEach(([kind, y], i) => {
+    m.put(eeVec + i * 0x28, kind);
+    m.putFloat(eeVec + i * 0x28 + 8, y);
+  });
+  assert.deepEqual(readMenu(m.G), {
+    screen: MENU.EASTER_EGGS,
+    viewY: -1357,
+    cursor: 3,
+    rows: [
+      { index: 0, kind: 2, y: 68 },
+      { index: 1, kind: 1, y: 88 },
+      { index: 3, kind: 3, y: 128 },
+    ],
+  });
 });
 
 test('the pause reader reports the paper, its options cursor and the eased scroll', () => {

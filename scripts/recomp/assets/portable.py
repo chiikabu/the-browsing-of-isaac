@@ -56,7 +56,7 @@ import urllib.request
 MIB = 1 << 20
 PAGE = "play.html"
 TOP_FILES = ("boot.wasm", "isaac.segs.bin", "boot-trail.json")
-MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "coop.mjs", "coop_menu.mjs", "play.mjs")
+MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_keyboard.mjs", "touch_controls.mjs", "coop.mjs", "coop_menu.mjs", "play.mjs")
 # the archives the engine reads as 1 MiB windows (boot_web.mjs LAZY_ARCHIVES)
 WINDOWED = ("resources/packed/music.a", "resources/packed/videos.a",
             "resources/packed/afterbirth.a", "resources/packed/afterbirthp.a")
@@ -65,11 +65,29 @@ WINDOW = MIB                   # the engine's window, and the range granularity
 # Window recipes (recipe.py): a window of a version-0 archive shipped as its entries' plain
 # bytes, PCM coded losslessly, rebuilt by isaacRecipeDecode. The page defines the function
 # globally ahead of the provider, which hands its source text to the reader Worker too.
-RECIPE_JS = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "recipe.js"),
-                 encoding="utf-8").read()
+WEB_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web"))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+RECIPE_JS = open(os.path.join(WEB_DIR, "recipe.js"), encoding="utf-8").read()
+SW_JS_PATH = os.path.join(WEB_DIR, "sw.js")
+SW_JS = open(SW_JS_PATH, encoding="utf-8").read()
+MANIFEST_PATH = os.path.join(REPO_ROOT, "manifest.webmanifest")
 LOADER_GIF_NAME = "loader-isaac.gif"
-LOADER_GIF_CACHE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..",
-                                             ".scratch", "loader-assets"))
+LOADER_GIF_CACHE = os.path.abspath(os.path.join(REPO_ROOT, ".scratch", "loader-assets"))
+
+
+def emit_offline_shell_files(out_dir: str, include_manifest: bool = True) -> list[str]:
+    """Emit sw.js (and manifest.webmanifest when available) alongside Option A HTMLs (Issue #48)."""
+    os.makedirs(out_dir, exist_ok=True)
+    emitted = []
+    sw_out = os.path.join(out_dir, "sw.js")
+    with open(sw_out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(SW_JS)
+    emitted.append(sw_out)
+    if include_manifest and os.path.isfile(MANIFEST_PATH):
+        man_out = os.path.join(out_dir, "manifest.webmanifest")
+        shutil.copyfile(MANIFEST_PATH, man_out)
+        emitted.append(man_out)
+    return emitted
 
 
 def keystream_key(seed: bytes) -> bytes:
@@ -1421,7 +1439,7 @@ MODULE_LOADER_JS = r"""
   // blob URL, and a blob's imports do not resolve relative to the page -- so the
   // sources are rewritten to import from the map before they are turned into blobs.
   var src = window.__isaacModules, url = {};
-  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'coop.mjs', 'coop_menu.mjs', 'boot_web.mjs', 'play.mjs'];
+  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_keyboard.mjs', 'touch_controls.mjs', 'coop.mjs', 'coop_menu.mjs', 'boot_web.mjs', 'play.mjs'];
   for (var i = 0; i < order.length; i++) {
     var name = order[i];
     var text = src[name].replace(/(["'])\.\/([A-Za-z0-9_.-]+\.mjs)\1/g, function (_m, _q, dep) {
@@ -1661,6 +1679,7 @@ def cmd_chunks(args) -> int:
     html = inject_at_end(inject_at_end(html, head), tail)
     with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
+    emit_offline_shell_files(out_dir)
     raw = a_len + b_len
     print("chunks: %d files in %s (%s on disk, %s raw)" % (n_a + n_b, data_dir, human(written[0]), human(raw)))
     print("  read whole, gzipped : %d x %s  (%s)" % (n_a, human(a_size), human(a_len)))

@@ -76,7 +76,7 @@ test('the page: the console is off until asked for, and its switch is the game\'
   const page = src('web', 'play.mjs'), boot = src('web', 'boot_web.mjs');
   assert.match(page, /'EnableDebugConsole=0', 'MaxScale=99'/, 'a first visit gets it off, as the game ships it');
   assert.ok(!/EnableDebugConsole=1/.test(page), 'nothing on the page turns it on unasked');
-  assert.ok(page.includes('const consoleUsable = !(coarsePointer || params.get(\'touch\') === \'1\');'), 'not offered where there are no keys to type with');
+  assert.ok(page.includes('const consoleUsable = true;'), 'offered on desktop and touch now that touch ships a built-in keyboard (Issue #50)');
   assert.ok(page.includes("setIniOption(text, 'EnableDebugConsole', on ? 1 : 0)"), 'the stored options.ini follows the row');
   // the two bytes: the Manager at [0x00c7169c]; Options.EnableDebugConsole +0x2a398 (the game's Lua setter 0x00897370),
   // Options.StreamerMode +0x2a3e0 (what the row with id 22 toggles, 0x009b2f11)

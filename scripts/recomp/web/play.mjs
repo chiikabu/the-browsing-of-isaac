@@ -285,6 +285,108 @@ if (runtimeError) {
 if (portable && typeof portable.progress === 'function' && window.__isaacPortableData)
   window.__isaacPortableData.onProgress = render;
 
+// ---- Issue #48: self-updating Service Worker for offline fresh navigation ----
+function shouldRegisterServiceWorker(loc) {
+  if (!loc) return false;
+  const proto = String(loc.protocol || '').toLowerCase();
+  const host = String(loc.hostname || '').toLowerCase();
+  if (proto === 'file:' || proto === 'about:' || proto === 'blob:' || proto === 'data:') return false;
+  if (host === 'cdn.jsdelivr.net' || host.endsWith('.jsdelivr.net')) return false;
+  if (proto === 'https:') return !!host;
+  if (proto === 'http:') return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  return false;
+}
+if (typeof window !== 'undefined') window.isaacShouldRegisterSw = shouldRegisterServiceWorker;
+
+function registerOfflineServiceWorker() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator || !navigator.serviceWorker
+      || typeof navigator.serviceWorker.register !== 'function') return;
+    if (!shouldRegisterServiceWorker(location)) return;
+    if (params.get('sw') === '0') return;
+    const swUrl = new URL('./sw.js', document.baseURI);
+    if (location.origin && swUrl.origin !== location.origin) return;
+    let synced = false;
+    const syncPayload = () => {
+      if (synced) return;
+      const ctrl = navigator.serviceWorker.controller;
+      if (!ctrl || typeof ctrl.postMessage !== 'function') return;
+      synced = true;
+      const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+      const activeBases = [];
+      const warmUrls = [];
+      const probeUrls = [];
+      if (pdata && Array.isArray(pdata.streams)) {
+        for (let s = 0; s < pdata.streams.length; s++) {
+          const st = pdata.streams[s];
+          const base = st && (st.base || pdata.base);
+          if (!base) continue;
+          try {
+            const resolved = new URL(base.replace(/\/+$/, '') + '/', document.baseURI).href;
+            if (!activeBases.includes(resolved)) activeBases.push(resolved);
+            if (st.gz && Array.isArray(st.stored)) {
+              for (let i = 0; i < st.stored.length; i++) {
+                const v = st.v && st.v[i];
+                warmUrls.push(resolved + st.tag + i + '.bin' + (v ? '?v=' + v : ''));
+              }
+            } else if (!st.gz && Array.isArray(st.stored) && st.stored.length && portable && portable.ranges && portable.ranges()) {
+              const n = st.stored.length;
+              const picks = [0, Math.floor(n / 3), Math.floor((2 * n) / 3), n - 1]
+                .filter((val, idx, arr) => val >= 0 && val < n && arr.indexOf(val) === idx);
+              for (const i of picks) {
+                const v = st.v && st.v[i];
+                const u = resolved + st.tag + i + '.bin' + (v ? '?v=' + v : '');
+                probeUrls.push({ url: u, start: 0, end: 1023 }, { url: u, start: 512, end: 1535 });
+              }
+            }
+          } catch { /* ignore invalid base */ }
+        }
+      }
+      try {
+        ctrl.postMessage({
+          type: 'ISAAC_SYNC',
+          shellUrl: location.href,
+          activeBases,
+          warmUrls,
+          probeUrls,
+        });
+      } catch { /* SW gone */ }
+    };
+    const scheduleSync = () => {
+      const readyP = portable && portable.ready ? portable.ready.catch(() => {}) : Promise.resolve();
+      readyP.then(() => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        syncPayload();
+      });
+    };
+    if (typeof navigator.serviceWorker.addEventListener === 'function') {
+      navigator.serviceWorker.addEventListener('controllerchange', scheduleSync, { once: true });
+    }
+    navigator.serviceWorker.register(swUrl.href, { updateViaCache: 'none' }).then((reg) => {
+      if (!reg) return;
+      if (reg.waiting && typeof reg.waiting.postMessage === 'function') {
+        try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+      }
+      if (typeof reg.addEventListener === 'function') {
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw || typeof nw.addEventListener !== 'function') return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+            }
+          });
+        });
+      }
+      if (navigator.serviceWorker.controller) scheduleSync();
+      else if (navigator.serviceWorker.ready && typeof navigator.serviceWorker.ready.then === 'function') {
+        navigator.serviceWorker.ready.then(scheduleSync).catch(() => {});
+      }
+    }).catch(() => { /* SW unavailable or blocked */ });
+  } catch { /* zero errors when Service Worker API is unavailable */ }
+}
+registerOfflineServiceWorker();
+
 // ---- manifest + index: the totals, the versions ------------------------------
 let manifest = null;
 if (portable) manifest = portable.manifest || null;
@@ -1288,8 +1390,42 @@ function checkReady() {
 // menu opens over the game with the game's own art, font and sounds
 // (menu_overlay.mjs). Export and import work the saves store for that file's
 // persistentgamedata / gamestate; Delete hands the flow back to the engine.
-const slotPattern = (slot) => new RegExp(`(^|/)(rep_)?(persistentgamedata|gamestate)${slot + 1}\\.dat$`, 'i');
-const renumber = (name, slot) => name.replace(/(persistentgamedata|gamestate)\d(\.dat)$/i, (m, a, b) => `${a}${slot + 1}${b}`);
+const SAVE_SLOT_DIR = 'c:/isaac/documents/my games/binding of isaac repentance+/';
+const slotPattern = (slot) => new RegExp(`(^|/)(rep[+_])?(persistentgamedata|gamestate)${slot + 1}\\.dat$`, 'i');
+const renumber = (name, slot) => name.replace(/(^|\/)(?:rep[+_])?(persistentgamedata|gamestate)\d(\.dat)$/i, (m, p, a, b) => `${p}${a}${slot + 1}${b}`);
+function planSlotZipImport(entries, slot, existing) {
+  const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
+  const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
+  const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
+  const zipSaveRe = /(^|\/)(rep[+_])?(persistentgamedata|gamestate)(\d)\.dat$/i;
+  const items = [];
+  const external = new Map();
+  for (const e of entries) {
+    const norm = String(e.name || '').replace(/\\/g, '/');
+    if (norm === 'isaac-saves.json' || /(^|\/)save_backups\//i.test(norm)) continue;
+    const m = zipSaveRe.exec(norm);
+    if (!m) continue;
+    const f = byName.get(e.name) || byName.get(norm);
+    if (f) {
+      // whatever file number the export carried, it lands in THIS file's slot
+      items.push({ key: renumber(f.key || norm, slot), src: renumber(f.src || norm, slot), bytes: e.bytes });
+      continue;
+    }
+    // External ZIP (e.g. Steam Repentance/Rep+ Dead God archive without isaac-saves.json):
+    // map into the active slot's native Repentance+ save path, preferring rep+/unprefixed over rep_.
+    const kind = saveFileKind(e.bytes);
+    if (!kind) continue;
+    const prefix = (m[2] || '').toLowerCase();
+    const score = (prefix === 'rep_' ? 1 : 2) * 10 + (Number(m[4]) === slot + 1 ? 2 : Number(m[4]) === 1 ? 1 : 0);
+    const prev = external.get(kind);
+    if (!prev || score > prev.score) external.set(kind, { score, bytes: e.bytes });
+  }
+  for (const [kind, pick] of external) {
+    const hit = existing.find((it) => new RegExp(`(^|/)${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
+    items.push({ key: hit ? hit.key : `${SAVE_SLOT_DIR}${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: pick.bytes });
+  }
+  return items;
+}
 async function exportSlot(slot) {
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
@@ -1322,23 +1458,15 @@ async function importSlot(slot) {
     const items = [];
     if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
       const entries = await unzip(buf.buffer);
-      const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
-      const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
-      const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
-      for (const e of entries) {
-        if (e.name === 'isaac-saves.json' || !/(persistentgamedata|gamestate)\d\.dat$/i.test(e.name)) continue;
-        const f = byName.get(e.name);
-        // whatever file number the export carried, it lands in THIS file's slot
-        items.push({ key: renumber(f && f.key ? f.key : e.name, slot), src: renumber(f && f.src ? f.src : e.name, slot), bytes: e.bytes });
-      }
+      items.push(...planSlotZipImport(entries, slot, existing));
     } else {
       // a bare .dat: this file's persistentgamedata (or gamestate), told by its first
       // bytes. The picker has no accept list (an iPhone's would grey a .dat out), so
       // whatever else is chosen stops here instead of being written over a save.
       const kind = saveFileKind(buf);
       if (!kind) throw new Error('NOT A SAVE FILE');
-      const hit = existing.find((it) => new RegExp(`${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
-      items.push({ key: hit ? hit.key : `c:/isaac/documents/my games/binding of isaac repentance+/${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
+      const hit = existing.find((it) => new RegExp(`(^|/)${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
+      items.push({ key: hit ? hit.key : `${SAVE_SLOT_DIR}${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
     }
     if (!items.length) throw new Error('NOTHING TO IMPORT');
     await writeSaves(db, items, false);
@@ -1773,7 +1901,9 @@ const CONSOLE_ROW_FRAMES = [
   { layer: 13, was: [128, 64, 112, 16, -54, 19, 1, 1, 16, 16], now: [0, 160, 96, 32, -38, 12, 1, 1, 16, 16] },   // the name
   { layer: 5, was: [235, 24, 18, 22, -69, 18, 1, 1, 16, 16], now: [235, 24, 18, 22, -57, 17, 1, 1, 16, 16] },     // the cursor
 ];
-const consoleUsable = !(coarsePointer || params.get('touch') === '1');
+// Issue #50: touch devices now ship a built-in keyboard (touch_keyboard.mjs),
+// so the native CONSOLE Options row is usable on desktop and touch alike.
+const consoleUsable = true;
 const consoleOn = () => !!(window.isaacOption && window.isaacOption.get('console'));
 async function storeConsoleOption(on) {
   const db = await openStore();
@@ -2174,6 +2304,9 @@ $('export-json').addEventListener('click', async () => {
 });
 $('import-btn').addEventListener('click', () => $('import-file').click());
 $('import-file').addEventListener('change', async (ev) => {
+  // EDIT FILE > IMPORT FILE shares #import-file while the ?saves=1 dialog is closed;
+  // do not double-import raw ZIP entries when importSlot() owns the chooser.
+  if (!savesDialog.open) return;
   const file = ev.target.files && ev.target.files[0];
   if (!file) return;
   try {
@@ -2224,6 +2357,8 @@ $('reset-saves').addEventListener('click', async () => {
 touchControls = createTouchControls({
   readState: readTouchState,
   emit: (name, down) => { if (window.isaacInjectKey) window.isaacInjectKey(name, down, 'touch'); },
+  emitKbd: (name, down) => { if (window.isaacInjectKey) window.isaacInjectKey(name, down, 'touch-kbd'); },
+  emitMouse: (gx, gy, btn, down) => { if (window.isaacInjectMouse) window.isaacInjectMouse(gx, gy, btn, down); },
   onGesture: () => { if (moduleRef) unlockAudio(moduleRef, false); },
   guest: () => window.isaacGuest || null,
   onMenuTap: pageMenuTap,
@@ -2239,6 +2374,17 @@ window.isaacTouchSticks = {
   setLocked: (on) => (touchControls && typeof touchControls.setSticksLocked === 'function' ? touchControls.setSticksLocked(on) : false),
   toggle: () => toggleTouchSticksLocked(),
   state: () => (touchControls && typeof touchControls.stickState === 'function' ? touchControls.stickState() : null),
+};
+window.isaacTouchKeyboard = {
+  open: () => (touchControls && typeof touchControls.openKeyboard === 'function' ? touchControls.openKeyboard() : false),
+  close: () => (touchControls && typeof touchControls.closeKeyboard === 'function' ? touchControls.closeKeyboard() : false),
+  toggle: () => (touchControls && typeof touchControls.toggleKeyboard === 'function' ? touchControls.toggleKeyboard() : false),
+  isOpen: () => !!(touchControls && typeof touchControls.isKeyboardOpen === 'function' && touchControls.isKeyboardOpen()),
+  isMouseMode: () => !!(touchControls && typeof touchControls.isMouseMode === 'function' && touchControls.isMouseMode()),
+  setMouseMode: (on) => (touchControls && typeof touchControls.setMouseMode === 'function' ? touchControls.setMouseMode(on) : false),
+  getMouseButton: () => (touchControls && typeof touchControls.getMouseButton === 'function' ? touchControls.getMouseButton() : 0),
+  setMouseButton: (btn) => (touchControls && typeof touchControls.setMouseButton === 'function' ? touchControls.setMouseButton(btn) : 0),
+  state: () => (touchControls && typeof touchControls.keyboardState === 'function' ? touchControls.keyboardState() : null),
 };
 window.addEventListener('pagehide', (ev) => {
   if (!ev.persisted) {

@@ -2313,6 +2313,16 @@ export function createModUpdater(opts) {
 
   function start() {
     if (running) return running;
+    // Issue #48: short-circuit immediately when offline so boot never opens IDB
+    // or waits on the 2.5 s modUpdateWaitMs cap before seeding local mods.
+    const nav = o.navigator !== undefined ? o.navigator : (typeof navigator !== 'undefined' ? navigator : null);
+    if (nav && nav.onLine === false) {
+      st.state = 'offline';
+      log('[mods] offline: the installed mods are not checked against the catalogue this start');
+      earlyDone();
+      running = Promise.resolve();
+      return running;
+    }
     running = pass().catch((e) => { st.state = 'error'; log(`[mods] the update check stopped: ${e.message}`); })
       .finally(() => earlyDone());
     return running;

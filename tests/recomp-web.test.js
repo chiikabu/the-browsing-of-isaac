@@ -1722,3 +1722,88 @@ test('R40 #47: boot_web.mjs serves unpacked mod assets via JS-backed lazy ranged
   assert.ok(boot.includes('if (isRgonPeek || bytes.length < 4096)') && boot.includes('ok = seedLazyMod(path, bytes);'),
     'large/non-rgon mod files seed lazily outside Wasm linear memory with OOM fallback');
 });
+
+test('R41 #50: boot_web.mjs F5-F12 + nav keys, direct mousedown coords, isaacInjectMouse LMB/RMB, and bundling', () => {
+  const page = liveInputPage();
+
+  // 1. F5-F12 and Insert/Delete/Home/End/PageUp/PageDown map cleanly on physical & injected paths
+  const expectedKeys = [
+    ['F5', 'f5', 0x74, 0x3F],
+    ['F6', 'f6', 0x75, 0x40],
+    ['F7', 'f7', 0x76, 0x41],
+    ['F8', 'f8', 0x77, 0x42],
+    ['F9', 'f9', 0x78, 0x43],
+    ['F10', 'f10', 0x79, 0x44],
+    ['F11', 'f11', 0x7A, 0x57],
+    ['F12', 'f12', 0x7B, 0x58],
+    ['Insert', 'insert', 0x2D, 0x152],
+    ['Delete', 'delete', 0x2E, 0x153],
+    ['Home', 'home', 0x24, 0x147],
+    ['End', 'end', 0x23, 0x14F],
+    ['PageUp', 'pageup', 0x21, 0x149],
+    ['PageDown', 'pagedown', 0x22, 0x151],
+  ];
+  for (const [code, name, vk, sc] of expectedKeys) {
+    page.key(code, true);
+    page.key(code, false);
+    assert.deepEqual(page.drain(), [[1, vk, sc, 1], [1, vk, sc, 0]], `physical ${code}`);
+    page.inject(name, true, 'touch-kbd');
+    page.inject(name, false, 'touch-kbd');
+    assert.deepEqual(page.drain(), [[1, vk, sc, 1], [1, vk, sc, 0]], `injected ${name}`);
+  }
+
+  // 2. Direct mousedown/mouseup emits [2, x, y, 0] immediately before [3, btn, down, 0] (no stale coords)
+  // liveInputPage rect is { left: 10, top: 20, width: 960, height: 540 }
+  page.canvas.dispatch('mousedown', { clientX: 490, clientY: 290, button: 0, preventDefault() {} });
+  page.canvas.dispatch('mouseup', { clientX: 490, clientY: 290, button: 0, preventDefault() {} });
+  assert.deepEqual(page.drain(), [
+    [2, 480, 270, 0],
+    [3, 0, 1, 0],
+    [2, 480, 270, 0],
+    [3, 0, 0, 0],
+  ], 'direct canvas mousedown/mouseup emits coords before button edge');
+
+  page.canvas.dispatch('mousedown', { clientX: 250, clientY: 155, button: 2, preventDefault() {} });
+  page.canvas.dispatch('mouseup', { clientX: 250, clientY: 155, button: 2, preventDefault() {} });
+  assert.deepEqual(page.drain(), [
+    [2, 240, 135, 0],
+    [3, 1, 1, 0],
+    [2, 240, 135, 0],
+    [3, 1, 0, 0],
+  ], 'direct canvas right-click maps button 2 -> native RMB 1 with coords first');
+
+  // 3. window.isaacInjectMouse maps 480x270 -> 960x540, emits [2, cx, cy, 0] before [3, btn, down, 0], supports LMB 0 and RMB 2
+  assert.equal(typeof page.window.isaacInjectMouse, 'function');
+  page.window.isaacInjectMouse(240, 135, 0, true);
+  page.window.isaacInjectMouse(240, 135, 0, false);
+  assert.deepEqual(page.drain(), [
+    [2, 480, 270, 0],
+    [3, 0, 1, 0],
+    [2, 480, 270, 0],
+    [3, 0, 0, 0],
+  ], 'isaacInjectMouse LMB emits scaled coords before click');
+
+  page.window.isaacInjectMouse(120, 67.5, 2, true);
+  page.window.isaacInjectMouse(120, 67.5, 2, false);
+  assert.deepEqual(page.drain(), [
+    [2, 240, 135, 0],
+    [3, 1, 1, 0],
+    [2, 240, 135, 0],
+    [3, 1, 0, 0],
+  ], 'isaacInjectMouse RMB (btn=2) emits scaled coords before native RMB (1)');
+
+  // Move-only (no button) and clamping
+  page.window.isaacInjectMouse(-20, 500);
+  assert.deepEqual(page.drain(), [[2, 0, 540, 0]], 'move-only clamps to canvas bounds');
+
+  // 4. Bundling & play wiring invariants
+  const portable = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'portable.py'), 'utf8');
+  const ship = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'ship.py'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  assert.ok(portable.includes('"touch_keyboard.mjs", "touch_controls.mjs"'), 'portable.py MODULES includes touch_keyboard.mjs');
+  assert.ok(portable.includes("'touch_keyboard.mjs', 'touch_controls.mjs'"), 'portable.py MODULE_LOADER_JS orders touch_keyboard.mjs before touch_controls.mjs');
+  assert.ok(ship.includes('"touch_keyboard.mjs", "touch_controls.mjs"'), 'ship.py PAGE_FILES includes touch_keyboard.mjs');
+  assert.ok(play.includes('const consoleUsable = true;') && play.includes('window.isaacTouchKeyboard = {'), 'play.mjs enables console on touch and exposes isaacTouchKeyboard');
+  assert.ok(html.includes('.touch-kbd-drawer') && html.includes('.touch-kbd-toggle'), 'play.html styles touch keyboard drawer and HUD toggle');
+});

@@ -27,6 +27,7 @@
 // Every action is one of the game's keyboard keys, paced on native frames by
 // touch_input.mjs. Guest state comes from touch_game.mjs, read-only.
 import { createTouchInput, twinAction, createStickDirection } from './touch_input.mjs';
+import { createTouchKeyboard } from './touch_keyboard.mjs';
 import { parseBmfont } from './menu_overlay.mjs';
 import {
   GAME_W, GAME_H, MENU, POCKET_ACTIVE, POCKET_PILL, PLAYER_JACOB, PLAYER_ESAU, PLAYER_FORGOTTEN, PLAYER_SOUL,
@@ -165,9 +166,62 @@ export const barDrawKey = (plan, pressed, scale, upright, mode, cinematic) => JS
 // The menu screens that get the corner BACK sticker: every screen that has
 // somewhere to go back to and no BACK paper of its own (the file screen draws
 // one; the title has nowhere to go).
-export const BACK_SCREENS = new Set([MENU.GAME, MENU.CHARACTER, MENU.CHALLENGES, MENU.STATS, MENU.OPTIONS, MENU.MODS, MENU.ONLINE]);
+export const BACK_SCREENS = new Set([MENU.GAME, MENU.CHARACTER, MENU.EASTER_EGGS, MENU.CHALLENGES, MENU.STATS, MENU.OPTIONS, MENU.MODS, MENU.ONLINE]);
 export const backShown = (mode, state, screen) => mode === 'menu' && !!state && !state.running && !state.cutscene
   && (state.menu === 'edit-file' || (typeof state.menu !== 'string' && BACK_SCREENS.has(screen)));
+
+// Where a tap on Character Select (480x270 game px) lands (issue #49):
+//   - top-left [E] Normal <-> Tainted swap (native gx 24..82, gy 26..80, padded clear of carousel)
+//   - top-right [Tab] Seed Entry (native gx 330..466, gy 20..109)
+//   - mid-right Difficulty list (NORMAL / HARD / GREED / GREEDIER)
+//   - bottom-right [Q] Easter Eggs (native gx 368..444, gy 218..258; widens left to ~332 when xN active)
+//   - bottom-left Back [Escape], centre Confirm, left/right carousel arrows.
+export function characterMenuAction(gx, gy, seedEntry = false) {
+  if (seedEntry) {
+    return gx >= 140 && gx < 320 && gy < 140 ? { kind: 'keyboard' } : { kind: 'key', key: 'escape' };
+  }
+  if (gx >= 10 && gx < 110 && gy >= 10 && gy < 100) return { kind: 'key', key: 'e' };
+  if (gx >= 340 && gx < 475 && gy >= 25 && gy < 108) return { kind: 'seed' };
+  if (gx >= 350 && gx < 480 && gy >= 112 && gy < 208) {
+    return { kind: 'difficulty', target: Math.max(0, Math.min(3, Math.round((gy - 136) / 21))) };
+  }
+  if (gx >= 330 && gx < 466 && gy >= 210 && gy < 268) return { kind: 'key', key: 'q' };
+  if (gx < 120 && gy >= 205) return { kind: 'key', key: 'escape' };
+  if (gx >= 205 && gx < 275 && gy >= 60 && gy < 175) return { kind: 'confirm' };
+  if (gx >= 120 && gx < 205 && gy >= 40 && gy < 200) return { kind: 'key', key: 'left' };
+  if (gx >= 275 && gx < 350 && gy >= 40 && gy < 200) return { kind: 'key', key: 'right' };
+  return null;
+}
+
+// Nearest visible row on the Easter Eggs paper (MENU.EASTER_EGGS = 6) within reach.
+export function easterEggsRowAt(rows, gy, reach = 12) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  let best = null, distance = Infinity;
+  for (const row of rows) {
+    if (!row || row.y < 36 || row.y > 256) continue;
+    const d = Math.abs(gy - row.y);
+    if (d < distance) { best = row; distance = d; }
+  }
+  return distance <= reach ? best : null;
+}
+
+// Corner BACK sticker placement: below the stage upright, top-left in landscape --
+// except on Character Select, where top-left holds the [E] Tainted/Normal swap icon,
+// so BACK sits in the empty bottom-left corner (matching File Select's native BACK).
+export function computeBackRect({ sw, sh, box, innerWidth, portrait, screen }) {
+  let w, x, y;
+  if (portrait) {
+    w = Math.max(60, Math.min(84, innerWidth * 0.18));
+    x = 12;
+    y = box.y + box.h + 12;
+  } else {
+    w = Math.max(52, (sw / 2) * box.s);
+    x = box.x + 6 * box.s;
+    const h = w * sh / sw;
+    y = screen === MENU.CHARACTER ? box.y + box.h - h - 6 * box.s : box.y + 6 * box.s;
+  }
+  return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(w * sh / sw) };
+}
 
 // The row a tap at gy is for: the nearest, if it is within reach.
 export function nearestRow(rows, gy, reach) {
@@ -181,7 +235,7 @@ export function nearestRow(rows, gy, reach) {
 // the row already chosen.
 export const rowTapConfirms = (target, cursor, pitchCss) => target === cursor || pitchCss >= FINGER;
 
-export function createTouchControls({ readState, readFrame, emit, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
+export function createTouchControls({ readState, readFrame, emit, emitMouse, emitKbd, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
   const preference = new URLSearchParams(location.search).get('touch');
   if (preference === '0') {
     return {
@@ -191,6 +245,15 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
       setSticksLocked() { return false; },
       toggleSticksLocked() { return false; },
       stickState: () => null,
+      isKeyboardOpen: () => false,
+      openKeyboard() { return false; },
+      closeKeyboard() { return false; },
+      toggleKeyboard() { return false; },
+      isMouseMode: () => false,
+      setMouseMode() { return false; },
+      getMouseButton: () => 0,
+      setMouseButton() { return 0; },
+      keyboardState: () => null,
     };
   }
   const coarse = window.matchMedia('(pointer: coarse)');
@@ -257,6 +320,36 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
   const input = createTouchInput({ readFrame: () => state.frame, emit });
   const gesture = () => { if (onGesture) onGesture(); };
   const vibrate = (ms) => { if (ms > 0 && options && options.rumble && navigator.vibrate) { try { navigator.vibrate(ms); } catch { /* not allowed yet */ } } };
+  const sendMouse = (gx, gy, btn, down) => {
+    if (typeof emitMouse === 'function') emitMouse(gx, gy, btn, down);
+    else if (typeof window !== 'undefined' && typeof window.isaacInjectMouse === 'function') window.isaacInjectMouse(gx, gy, btn, down);
+  };
+  const sendKbdKey = (name, down) => {
+    if (typeof emitKbd === 'function') emitKbd(name, down);
+    else if (typeof window !== 'undefined' && typeof window.isaacInjectKey === 'function') window.isaacInjectKey(name, down, 'touch-kbd');
+    else if (typeof emit === 'function') emit(name, down);
+  };
+  const keyboard = createTouchKeyboard({
+    container: root,
+    emitKey: sendKbdKey,
+    emitMouse: sendMouse,
+    readFrame: () => (typeof readFrame === 'function' ? readFrame()
+      : (typeof window !== 'undefined' && typeof window.isaacFrame === 'number' ? window.isaacFrame : state.frame)),
+    onGesture: gesture,
+    onChange: () => {
+      root.classList.toggle('is-mouse-mode', keyboard.isMouseMode());
+      root.classList.toggle('is-kbd-open', keyboard.isOpen());
+      if (keyboard.isMouseMode()) {
+        for (const stick of Object.values(sticks)) {
+          if (stick.pointer !== null) releaseStick(stick);
+          else restStick(stick);
+        }
+      } else {
+        restSticks();
+      }
+      markDirty();
+    },
+  });
 
   // ---- art ------------------------------------------------------------------
   const art = { ready: false, hud: null, img: {}, font: null };
@@ -512,6 +605,18 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     draw('pause', hudBox.pause);
     if (twin) draw('twin', hudBox.twin);
   }
+  function drawKeyboard() {
+    const inRun = mode === 'game' || (mode === 'menu' && !!state.running && !!state.paused);
+    const visible = available && !state.cinematic && !state.cutscene && typeof state.menu !== 'string';
+    const twin = inRun && twinRole() ? hudBox.twin : null;
+    keyboard.syncLayout({
+      visible,
+      box: visible ? stageBox() : null,
+      pauseBox: hudBox.pause,
+      twinBox: twin,
+      inRun,
+    });
+  }
   const pointersHold = (kind) => [...pointers.values()].some((p) => p.hot === kind);
   function twinRole() {
     const list = run ? run.players : [];
@@ -572,7 +677,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
   // knob follows to the rim, and a thumb past the rim drags the base behind it. In
   // locked mode (issue #29) both sticks stay fixed at their home positions in both
   // landscape and portrait so thumb drift never hits the screen edge.
-  const resting = () => mode === 'game' && (portrait() || sticksLocked);
+  const resting = () => mode === 'game' && !keyboard.isMouseMode() && (portrait() || sticksLocked);
   function safeInsets() {
     if (cachedInsets) return cachedInsets;
     try {
@@ -623,7 +728,12 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     if (!sticksLocked && (res.bx !== stick.bx || res.by !== stick.by)) placeStick(stick, res.bx, res.by);
     stick.x = res.nx; stick.y = res.ny;
     setKnob(stick, res.dx, res.dy);
-    input.setKeys(stick === sticks.fire ? 'touch:fire' : 'touch:move', stick.dir.keys(stick.x, stick.y));
+    const keys = stick.dir.keys(stick.x, stick.y);
+    if (keys.length) {
+      const p = pointers.get(stick.pointer);
+      if (p) p.stickActive = true;
+    }
+    input.setKeys(stick === sticks.fire ? 'touch:fire' : 'touch:move', keys);
   }
   function restStick(stick) {
     if (resting()) { const home = stickHome(stick); placeStick(stick, home.x, home.y); setKnob(stick, 0, 0); }
@@ -744,27 +854,33 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
         return true;
       }
       case MENU.CHARACTER: {
-        // The seed paper: a tap on it brings the keyboard back, anywhere else cancels.
-        if (seedEntryOpen()) {
-          if (gx >= 140 && gx < 320 && gy < 140) summonKeyboard();
-          else input.tap('touch:menu', 'escape');
-          return true;
-        }
-        if (gx >= 340 && gx < 475 && gy >= 30 && gy < 105) {
+        const action = characterMenuAction(gx, gy, seedEntryOpen());
+        if (!action) return true;
+        if (action.kind === 'keyboard') summonKeyboard();
+        else if (action.kind === 'seed') {
           input.tap('touch:menu', 'tab');
           // A phone shows its keyboard only for a focus made inside the tap.
           summonKeyboard();
+        } else if (action.kind === 'difficulty') {
+          walk(screen, (m) => m.difficulty, action.target, upDown, null);
+        } else if (action.kind === 'confirm') {
+          confirm();
+        } else if (action.kind === 'key') {
+          input.tap('touch:menu', action.key);
+        }
+        return true;
+      }
+      case MENU.EASTER_EGGS: {
+        // The Easter Eggs paper spans gx 75..410, gy 36..256; taps outside stay inert
+        // (the corner BACK sticker, two-finger tap, or Confirm returns to Character Select).
+        if (gx < 75 || gx >= 410 || gy < 36 || gy >= 256) return true;
+        const target = easterEggsRowAt(menu.rows, gy);
+        if (target) {
+          const confirmKey = rowTapConfirms(target.index, menu.cursor, 16 * stageBox().s) ? 'enter' : null;
+          walk(screen, (m) => m.cursor, target.index, upDown, confirmKey);
           return true;
         }
-        if (gx >= 350 && gx < 480 && gy >= 112 && gy < 200) {
-          const target = Math.max(0, Math.min(3, Math.round((gy - 136) / 21)));
-          walk(screen, (m) => m.difficulty, target, upDown, null);
-          return true;
-        }
-        if (gx < 120 && gy >= 205) { input.tap('touch:menu', 'escape'); return true; }
-        if (gx >= 205 && gx < 275 && gy >= 60 && gy < 175) { confirm(); return true; }
-        if (gx >= 120 && gx < 205 && gy >= 40 && gy < 200) { input.tap('touch:menu', 'left'); return true; }
-        if (gx >= 275 && gx < 350 && gy >= 40 && gy < 200) { input.tap('touch:menu', 'right'); return true; }
+        if (!menu.rows || !menu.rows.length) confirm();
         return true;
       }
     }
@@ -814,10 +930,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
   const backOn = () => available && !!backArt() && backShown(mode, state, menu.screen);
   function backPlace() {
     const [, , sw, sh] = backArt(), box = stageBox();
-    let w, x, y;
-    if (portrait()) { w = Math.max(60, Math.min(84, innerWidth * 0.18)); x = 12; y = box.y + box.h + 12; }
-    else { w = Math.max(52, (sw / 2) * box.s); x = box.x + 6 * box.s; y = box.y + 6 * box.s; }
-    return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(w * sh / sw) };
+    return computeBackRect({ sw, sh, box, innerWidth, portrait: portrait(), screen: menu.screen });
   }
   const backHit = (cx, cy) => backOn() && inside(backPlace(), cx, cy, 10);
   function goBack() {
@@ -921,6 +1034,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
   function reset() {
     nav = null;
     input.reset();
+    keyboard.reset();
     for (const pointer of pointers.values()) {
       try { if (root.hasPointerCapture(pointer.id)) root.releasePointerCapture(pointer.id); } catch { /* gone */ }
     }
@@ -997,6 +1111,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     }
     drawBar();
     drawHud();
+    drawKeyboard();
     drawBack();
     placePad();
     // The game's own rumble, whatever drives the run.
@@ -1024,6 +1139,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
 
   function pointerDown(event) {
     if (event.button !== 0) return;
+    if (keyboard.ownsTarget(event.target)) return;
     markDirty();
     refresh();
     if (!available) return;
@@ -1035,6 +1151,19 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     const pointer = { id, owner: `touch:pointer:${id}`, sx: cx, sy: cy, x: cx, y: cy, at: performance.now(), moved: false };
     try { root.setPointerCapture(id); } catch { /* synthetic */ }
     pointers.set(id, pointer);
+    const box = stageBox();
+    const [gx, gy] = toGame(box, cx, cy);
+    const onStage = gx >= 0 && gx < GAME_W && gy >= 0 && gy < GAME_H;
+    if (keyboard.isMouseMode()) {
+      if (onStage) {
+        pointer.mouse = { btn: keyboard.getMouseButton(), gx, gy };
+        keyboard.mouse.down(gx, gy, pointer.mouse.btn, id);
+        vibrate(10);
+      } else {
+        pointers.delete(id);
+      }
+      return;
+    }
     if (mode === 'menu') {
       if (pointers.size === 1 && backHit(cx, cy)) { pointer.back = true; vibrate(10); return; }
       if (pointers.size === 1 && pad.pointer === null && padHit(cx, cy)) { pointer.pad = true; holdPad(pointer, cx, cy); return; }
@@ -1043,14 +1172,12 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
       if (pointers.size === 2) pointer.second = true;
       return;
     }
-    const box = stageBox();
-    const [gx, gy] = toGame(box, cx, cy);
     const item = barHit(cx, cy);
     const onLockedStick = sticksLocked && !state.cinematic && Object.values(sticks).some((st) => {
       const h = stickHome(st);
       return Math.hypot(cx - h.x, cy - h.y) <= STICK_RADIUS * 1.15;
     });
-    const rawHot = item || state.cinematic ? null : (gx >= 0 && gx < GAME_W && gy >= 0 && gy < GAME_H ? hotspotAt(gx, gy, box.s) : null);
+    const rawHot = item || state.cinematic ? null : (onStage ? hotspotAt(gx, gy, box.s) : null);
     const hot = onLockedStick && (rawHot === 'trinket' || rawHot === 'pocket') ? null : rawHot;
     if (item || hot) {
       pointer.barItem = item;
@@ -1062,6 +1189,31 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
       barKey = '';
       return;
     }
+    // Portrait keeps sticks in the deck below the picture: forward non-HUD stage touches as mouse clicks.
+    if (portrait() && cy < box.y + box.h) {
+      if (onStage && !state.cinematic) {
+        pointer.mouse = { btn: 0, gx, gy };
+        keyboard.mouse.down(gx, gy, 0, id);
+        vibrate(10);
+        return;
+      }
+      pointers.delete(id);
+      return;
+    }
+    // Landscape locked sticks: taps well clear of both fixed sticks click the stage directly.
+    if (sticksLocked && onStage && !state.cinematic) {
+      const nearLocked = Object.values(sticks).some((st) => {
+        const h = stickHome(st);
+        return Math.hypot(cx - h.x, cy - h.y) <= STICK_RADIUS * 1.65;
+      });
+      if (!nearLocked) {
+        pointer.mouse = { btn: 0, gx, gy };
+        keyboard.mouse.down(gx, gy, 0, id);
+        vibrate(10);
+        return;
+      }
+    }
+    if (onStage && !state.cinematic) pointer.stageTap = { gx, gy };
     startStick(pointer, cx, cy, box);
   }
   function startStick(pointer, cx, cy, box) {
@@ -1097,6 +1249,14 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     event.stopPropagation();
     pointer.x = event.clientX; pointer.y = event.clientY;
     if (Math.hypot(pointer.x - pointer.sx, pointer.y - pointer.sy) > TAP_SLOP) pointer.moved = true;
+    if (pointer.mouse) {
+      const [gx, gy] = toGame(stageBox(), pointer.x, pointer.y);
+      const cgx = Math.max(0, Math.min(GAME_W, gx));
+      const cgy = Math.max(0, Math.min(GAME_H, gy));
+      pointer.mouse.gx = cgx; pointer.mouse.gy = cgy;
+      keyboard.mouse.move(cgx, cgy, pointer.id);
+      return;
+    }
     // A held stick only changes which keys are down: the frame the last tick
     // read is good enough, and a phone sends a move every few milliseconds.
     if (pointer.stick) { moveStick(pointer.stick, pointer.x, pointer.y); return; }
@@ -1137,7 +1297,20 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     markDirty();
     try { if (root.hasPointerCapture(pointer.id)) root.releasePointerCapture(pointer.id); } catch { /* gone */ }
     refresh();
-    if (pointer.stick) { releaseStick(pointer.stick); return; }
+    if (pointer.mouse) {
+      const [gx, gy] = toGame(stageBox(), pointer.x, pointer.y);
+      const cgx = Math.max(0, Math.min(GAME_W, gx));
+      const cgy = Math.max(0, Math.min(GAME_H, gy));
+      keyboard.mouse.up(cgx, cgy, pointer.id);
+      return;
+    }
+    if (pointer.stick) {
+      const quickTap = pointer.stageTap && !pointer.moved && !pointer.stickActive
+        && (performance.now() - pointer.at < 260) && !state.cinematic;
+      releaseStick(pointer.stick);
+      if (quickTap) keyboard.mouse.tap(pointer.stageTap.gx, pointer.stageTap.gy, 0);
+      return;
+    }
     if (pointer.back) {
       // a press that slid off the sticker is no press
       if (available && mode === 'menu' && backHit(pointer.x, pointer.y)) goBack();
@@ -1173,6 +1346,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
     if (!pointer) return;
     pointers.delete(event.pointerId);
     clearTimeout(pointer.holdTimer);
+    if (pointer.mouse) keyboard.mouse.cancel(pointer.id);
     if (pointer.stick) releaseStick(pointer.stick);
     if (pointer.pad) { pad.pointer = null; pad.dir = null; restPad(); }
     input.release(pointer.owner);
@@ -1264,6 +1438,15 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
       move: { bx: sticks.move.bx, by: sticks.move.by, x: sticks.move.x, y: sticks.move.y, held: sticks.move.pointer !== null, shown: sticks.move.el.classList.contains('is-shown'), home: stickHome(sticks.move) },
       fire: { bx: sticks.fire.bx, by: sticks.fire.by, x: sticks.fire.x, y: sticks.fire.y, held: sticks.fire.pointer !== null, shown: sticks.fire.el.classList.contains('is-shown'), home: stickHome(sticks.fire) },
     }),
+    isKeyboardOpen: () => keyboard.isOpen(),
+    openKeyboard: () => keyboard.open(),
+    closeKeyboard: () => keyboard.close(),
+    toggleKeyboard: () => keyboard.toggle(),
+    isMouseMode: () => keyboard.isMouseMode(),
+    setMouseMode: (on) => keyboard.setMouseMode(on),
+    getMouseButton: () => keyboard.getMouseButton(),
+    setMouseButton: (btn) => keyboard.setMouseButton(btn),
+    keyboardState: () => keyboard.state(),
     destroy() {
       if (destroyed) return;
       destroyed = true;
@@ -1276,6 +1459,7 @@ export function createTouchControls({ readState, readFrame, emit, onGesture, gue
         delete art.img[key];
       }
       reset();
+      keyboard.destroy();
       root.remove();
       hud.remove();
       document.documentElement.classList.remove('isaac-touch', 'isaac-touch-ready');

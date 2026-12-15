@@ -242,3 +242,14 @@ test('R33 RGON APIs implement ColorParams, CopyStatusEffects, and verified FF me
   assert.ok(playerLua.includes('method(P, "GetHeldEntity"') && playerLua.includes('+ 0x1410'),
     'EntityPlayer:GetHeldEntity uses verified v1.9.7.17 offset 0x1410 (0x140c + 4)');
 });
+
+test('R41 (#51): api_data.lua never locks named achievements of mods hidden from REPENTOGON by the gate', () => {
+  const dataLua = readFileSync(join(rgon, 'api_data.lua'), 'utf8');
+  assert.ok(dataLua.includes('local function mod_gated_out(src)')
+    && dataLua.includes('allow[src:lower()] == false'),
+    'mod_gated_out checks explicit gate rejection (R.Allowed[dir] == false) so content-only mods (nil) stay gated');
+  assert.ok(dataLua.includes('if mod_gated_out(x.sourceid) then return true end'),
+    'character_unlocked treats characters from gated-out mods as unlocked');
+  const gatedChecks = [...dataLua.matchAll(/if mod_gated_out\(e\.sourceid\) then/g)];
+  assert.ok(gatedChecks.length >= 3, 'build_gates skips players, items/trinkets/cards/pills, and challenges of gated-out mods');
+});

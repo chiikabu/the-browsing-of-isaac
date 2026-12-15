@@ -556,9 +556,20 @@ local function player_xml(pt)
   local set = XN.PLAYER and entries(XN.PLAYER)
   return set and set.by_id[pt] or nil
 end
+-- Mods hidden from REPENTOGON by rgon.lua's gate (R.Allowed[dir] == false)
+-- execute their non-REPENTOGON Lua fallback and never call TryUnlock() on
+-- their achievements.xml entries. Leaving their XML achievement fields at the
+-- game's vanilla value (0 = unlocked) prevents the layer from permanently
+-- locking every gated-out dual-mode mod's characters, items, and challenges.
+local function mod_gated_out(src)
+  local allow = R.Allowed
+  return type(allow) == "table" and type(src) == "string" and allow[src:lower()] == false
+end
+
 local function character_unlocked(pt)
   local x = player_xml(pt)
   if not x then return true end
+  if mod_gated_out(x.sourceid) then return true end
   local a = x.achievement or x.hideachievement
   if a == nil or a == "" then return true end
   return achieved(a)
@@ -567,7 +578,7 @@ T.character_unlocked = character_unlocked
 
 local gates                   -- achievement id -> { { at = address, kind = name } } (the value fields)
 local hides                   -- achievement id -> { player config address } (hidden flags)
-local gate_count = 0
+local gate_count, gate_skipped = 0, 0
 local said_odd = {}
 local function want(id) return mathtype(id) == "integer" and id >= 0 end
 local function add_gate(id, at, kind)
@@ -591,7 +602,7 @@ local function lookup(f, ...)
   return nil
 end
 local function build_gates()
-  gates, hides, gate_count = {}, {}, 0
+  gates, hides, gate_count, gate_skipped = {}, {}, 0, 0
   player_rows = {}
   local cfg = Isaac.GetItemConfig()
   local function named(text)
@@ -607,13 +618,17 @@ local function build_gates()
       local at = pt and player_config(pt)
       if at and player_rows[pt] == nil then player_rows[pt] = e end
       if at then
-        local id = named(e.achievement or e.hideachievement)
-        if id then add_gate(id, at + P_ACH, "a player's achievement") end
-        if e.hideachievement and e.hideachievement ~= "" then
-          local hid = xml_achievement(e.hideachievement)
-          if hid then
-            hides[hid] = hides[hid] or {}
-            hides[hid][#hides[hid] + 1] = at
+        if mod_gated_out(e.sourceid) then
+          if named(e.achievement or e.hideachievement) then gate_skipped = gate_skipped + 1 end
+        else
+          local id = named(e.achievement or e.hideachievement)
+          if id then add_gate(id, at + P_ACH, "a player's achievement") end
+          if e.hideachievement and e.hideachievement ~= "" then
+            local hid = xml_achievement(e.hideachievement)
+            if hid then
+              hides[hid] = hides[hid] or {}
+              hides[hid][#hides[hid] + 1] = at
+            end
           end
         end
       end
@@ -626,10 +641,14 @@ local function build_gates()
       local id = e.sourceid and named(e.achievement)
       local name = e[key or "name"]
       if id and name then
-        local n = lookup(find, name)
-        local it = n and get(n)
-        local at = it and ptr(it) or 0
-        if at ~= 0 then add_gate(id, at + field, what) end
+        if mod_gated_out(e.sourceid) then
+          gate_skipped = gate_skipped + 1
+        else
+          local n = lookup(find, name)
+          local it = n and get(n)
+          local at = it and ptr(it) or 0
+          if at ~= 0 then add_gate(id, at + field, what) end
+        end
       end
     end
   end
@@ -647,15 +666,19 @@ local function build_gates()
     local list = e.sourceid and e.name and e.achievements
     local cid = list and lookup(Isaac.GetChallengeIdByName, e.name)
     if cid and c0 + (cid + 1) * CHALLENGE_SIZE <= c1 then
-      local at = c0 + cid * CHALLENGE_SIZE
-      local v0, v1 = r32(at + C_ACH), r32(at + C_ACH + 4)
-      local i = 0
-      for piece in (list .. ","):gmatch("([^,]*),") do
-        if v0 + i * 4 < v1 then
-          local id = named(piece)
-          if id then add_gate(id, v0 + i * 4, "a challenge's achievement") end
+      if mod_gated_out(e.sourceid) then
+        gate_skipped = gate_skipped + 1
+      else
+        local at = c0 + cid * CHALLENGE_SIZE
+        local v0, v1 = r32(at + C_ACH), r32(at + C_ACH + 4)
+        local i = 0
+        for piece in (list .. ","):gmatch("([^,]*),") do
+          if v0 + i * 4 < v1 then
+            local id = named(piece)
+            if id then add_gate(id, v0 + i * 4, "a challenge's achievement") end
+          end
+          i = i + 1
         end
-        i = i + 1
       end
     end
   end
@@ -693,7 +716,11 @@ function T.achievements_ready()
   apply_all()
   local n = 0
   for _ in pairs(hides) do n = n + 1 end
-  log(string.format("named achievements: %d field(s) of the game's content follow a mod's achievement, %d hidden flag(s)", gate_count, n))
+  if gate_skipped > 0 then
+    log(string.format("named achievements: %d field(s) of the game's content follow a mod's achievement, %d hidden flag(s) (%d skipped for mod(s) hidden from REPENTOGON)", gate_count, n, gate_skipped))
+  else
+    log(string.format("named achievements: %d field(s) of the game's content follow a mod's achievement, %d hidden flag(s)", gate_count, n))
+  end
 end
 T.achievement_gates = function() return gates, hides end
 T.achievements_built = function() return gates ~= nil end
