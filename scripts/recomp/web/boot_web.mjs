@@ -229,8 +229,12 @@ const cfg = {
     try {
       const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
       const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-      if (dm > 0 && dm <= 2) cfg.ENV.ISAAC_LOW_RAM = '2';
-      else if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) cfg.ENV.ISAAC_LOW_RAM = '1';
+      const memStats = typeof window !== 'undefined' ? window.isaacWasmMemoryStats : null;
+      if ((dm > 0 && dm <= 2) || cfg.isaacEscalatedLowRam === '2' || (memStats && memStats.maximumMiB > 0 && memStats.maximumMiB <= 320)) {
+        cfg.ENV.ISAAC_LOW_RAM = '2';
+      } else if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua)) {
+        cfg.ENV.ISAAC_LOW_RAM = '1';
+      }
     } catch (e) { /* desktop defaults */ }
     for (const [k, v] of params) if (k.startsWith('ISAAC_')) cfg.ENV[k] = v;
   }],
@@ -1078,11 +1082,19 @@ function startReader() {
   if (pdata && pdata.base && params.get('wincache') !== '0' && typeof caches !== 'undefined')
     w.postMessage({ decodedCache: { name: 'isaac-win-' + pdata.base, prefix: 'isaac-win-' } });
   // round 96: helpers decode the packed windows beside the reader (its source
-  // above); ?decoders=0 keeps every decode on the reader, as rounds 56-95 did
+  // above); ?decoders=0 keeps every decode on the reader, as rounds 56-95 did.
+  // Issue #52: skip helper Worker isolates on LOW_RAM>=2, <=4 GB ChromeOS, or
+  // tightly capped Wasm memory (<=320 MiB) to save ~32-128 MiB of V8 isolate RAM.
   const asked = params.get('decoders'), cores = Number(navigator.hardwareConcurrency) || 2;
   const dmReader = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
-  const maxDecoders = dmReader > 0 && dmReader <= 2 ? 0 : (dmReader > 0 && dmReader <= 4 ? 1 : 4);
+  const uaReader = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+  const lowRamEnv = Number((cfg.ENV && cfg.ENV.ISAAC_LOW_RAM) || cfg.isaacEscalatedLowRam || 0);
+  const memCapLow = !!(typeof window !== 'undefined' && window.isaacWasmMemoryStats && window.isaacWasmMemoryStats.maximumMiB > 0 && window.isaacWasmMemoryStats.maximumMiB <= 320);
+  const noHelpers = lowRamEnv >= 2 || memCapLow || (dmReader > 0 && dmReader <= 2)
+    || (dmReader > 0 && dmReader <= 4 && /CrOS/i.test(uaReader));
+  const maxDecoders = noHelpers ? 0 : (dmReader > 0 && dmReader <= 4 ? 1 : 4);
   const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(maxDecoders, cores - 2));
+  window.isaacReaderDecoders = decoders;
   if (decoders) w.postMessage({ helpers: decoders });
   trailKept = list.length;
   reader = w;
@@ -1311,7 +1323,19 @@ window.isaacPreloadStats = () => {
     glDrip,
   };
 };
-startReader();
+// Issue #52: on low-RAM / mobile / ChromeOS devices, defer spawning the reader
+// Worker (and its V8 isolate) until after WebAssembly.Memory + Module(cfg) succeed.
+const deferReaderForLowRam = (() => {
+  try {
+    const p = params.get('ISAAC_LOW_RAM');
+    if (p === '0') return false;
+    if (p === '1' || p === '2') return true;
+    const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua);
+  } catch { return false; }
+})();
+if (!deferReaderForLowRam) startReader();
 window.addEventListener('pagehide', () => { flushSaves(); writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
 // Issue #47: JS-backed lazy ranged mod files keep unpacked mod assets outside
 // Wasm linear memory (0 bytes of Wasm malloc, 1 shared Uint8Array across both
@@ -1754,6 +1778,7 @@ try {
   window.isaacDone = { error: `instantiate: ${e.message}` };
   throw e;
 }
+if (deferReaderForLowRam && !reader) startReader();
 
 // Round 87: the page can read guest memory, because in this port a guest VA IS
 // a wasm linear-memory address -- `isaac_g(va)` is the identity (isaac_host.h),

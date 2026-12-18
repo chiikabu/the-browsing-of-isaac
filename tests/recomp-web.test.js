@@ -1289,10 +1289,10 @@ test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memo
     assert.equal(compileStreamingCalls, 1);
     assert.deepEqual(streamedBytes, [0, 97, 115, 109, 1, 0, 0, 0, 1, 2, 3, 4]);
     assert.equal(window.isaacWasmStreamed, true);
-    assert.deepEqual(memAttempts, [[3584, 16384], [3072, 12288], [2560, 8192]]);
+    assert.deepEqual(memAttempts, [[2560, 12288], [2560, 8192], [2304, 6144]]);
     assert.ok(cfg.wasmMemory instanceof FakeMemory);
     assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
-      initialPages: 2560, maximumPages: 8192, initialMiB: 160, maximumMiB: 512, lowRam: true, lowRamTier: 1, retries: 2,
+      initialPages: 2304, maximumPages: 6144, initialMiB: 144, maximumMiB: 384, lowRam: true, lowRamTier: 1, retries: 2,
     });
     assert.equal(startPrefetchCalls, 0, 'Stream B prefetch stays deferred during compile & memory allocation');
 
@@ -1709,8 +1709,8 @@ test('R39 #40/#41/#42: 2 GB 128 MiB Wasm cascade, offline mod-blame prevention, 
   assert.ok(boot.includes('[mods] offline: skipped uncached mod file ${src}'), 'boot_web.mjs skips uncached offline packed mod files without fatal lazy pread FAILED');
   assert.ok(boot.includes('M.isaacYieldMcRun = 0;') && boot.includes('work < 15 || lowRamYield || mcRun >= 1'),
     'boot_web.mjs caps consecutive MessageChannel yields at 1 and yields to rAF on low-RAM');
-  assert.ok(play.includes('ambTier < 2') && play.includes('ambTier === 1 ? 24 : 8'),
-    'play.mjs disables #ambient on <=2 GB and throttles 4 GB mobile #ambient to every 24th present');
+  assert.ok(play.includes('lowRamTier() < 2') && play.includes('lowRamTier() === 1 ? 24 : 8'),
+    'play.mjs disables #ambient on <=2 GB (or escalated low-RAM) and throttles 4 GB mobile #ambient to every 24th present');
 });
 
 test('R40 #47: boot_web.mjs serves unpacked mod assets via JS-backed lazy ranged pread (zero Wasm malloc)', () => {
@@ -1806,4 +1806,119 @@ test('R41 #50: boot_web.mjs F5-F12 + nav keys, direct mousedown coords, isaacInj
   assert.ok(ship.includes('"touch_keyboard.mjs", "touch_controls.mjs"'), 'ship.py PAGE_FILES includes touch_keyboard.mjs');
   assert.ok(play.includes('const consoleUsable = true;') && play.includes('window.isaacTouchKeyboard = {'), 'play.mjs enables console on touch and exposes isaacTouchKeyboard');
   assert.ok(html.includes('.touch-kbd-drawer') && html.includes('.touch-kbd-toggle'), 'play.html styles touch keyboard drawer and HUD toggle');
+});
+
+test('R42 #52: 4 GB ARM Chromebook Wasm cascade down to 128/128 MiB, pre-compile Memory reservation, LOW_RAM=2 escalation, and deferred low-RAM reader', async () => {
+  const source = playSourceForVm();
+
+  // 1. CrOS 4 GB (tier 1) cascades all the way down to 128/128 MiB (2048/2048 pages),
+  //    reserves WebAssembly.Memory BEFORE compilePortableWasm(), and auto-escalates ISAAC_LOW_RAM=2.
+  {
+    const { elements, document } = buildPlayDom();
+    const order = [];
+    const memAttempts = [];
+    const fakeModule = { tag: 'cros-4gb' };
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => { order.push('bytesFor'); return new Uint8Array(16); },
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) {
+      if (memAttempts.length === 0) order.push('memory');
+      memAttempts.push([desc.initial, desc.maximum]);
+      if (desc.maximum > 2048) throw new RangeError('WebAssembly.Memory(): could not allocate memory');
+      this.desc = desc;
+    }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 4, hardwareConcurrency: 8, userAgent: 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36', onLine: true },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: {
+        Suspending() {}, promising: (fn) => fn,
+        Memory: FakeMemory, Module: FakeModule,
+        compile: async () => { order.push('compile'); return fakeModule; },
+      },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    const cfg = { ENV: {} };
+    await window.isaacPageHooks.prepareWasm(cfg);
+    assert.deepEqual(order, ['memory', 'bytesFor', 'compile'], 'reserves WebAssembly.Memory BEFORE compiling boot.wasm');
+    assert.deepEqual(memAttempts, [
+      [2560, 12288], [2560, 8192], [2304, 6144], [2048, 5120], [2048, 4096],
+      [2048, 3584], [2048, 3072], [2048, 2560], [2048, 2304], [2048, 2048],
+    ], '4 GB tier cascades cleanly from 160/768 MiB down to 128/128 MiB');
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 2048, maximumPages: 2048, initialMiB: 128, maximumMiB: 128, lowRam: true, lowRamTier: 2, retries: 9,
+    });
+    assert.equal(cfg.ENV.ISAAC_LOW_RAM, '2', 'maximumMiB <= 320 auto-escalates ISAAC_LOW_RAM=2');
+    assert.equal(elements.get('error').hidden, true);
+  }
+
+  // 2. Retryable non-RangeError memory error cascades, and total exhaustion includes actionable tip
+  {
+    const { elements, document } = buildPlayDom();
+    let tries = 0;
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => new Uint8Array(16),
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function AlwaysOomMemory() {
+      tries += 1;
+      throw new Error('could not allocate memory');
+    }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 2, userAgent: 'Chrome/150', onLine: true },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: { Suspending() {}, promising: (fn) => fn, Memory: AlwaysOomMemory, Module: FakeModule, compile: async () => ({}) },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    await assert.rejects(() => window.isaacPageHooks.prepareWasm({}), /tried 160\/512 down to 128\/128 MiB.*closing other tabs/);
+    assert.equal(tries, 9, 'cascades through all 9 tiers on /could not allocate/i errors');
+    assert.equal(elements.get('error').hidden, false);
+  }
+
+  // 3. boot_web.mjs defers startReader() on low-RAM/CrOS until after Module(cfg) and caps CrOS 4 GB / <=320 MiB decoders to 0
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  assert.ok(boot.includes('if (!deferReaderForLowRam) startReader();'), 'eager startReader() guarded by !deferReaderForLowRam');
+  const modIdx = boot.indexOf('m = await Module(cfg);');
+  const postIdx = boot.indexOf('if (deferReaderForLowRam && !reader) startReader();');
+  assert.ok(modIdx > 0 && postIdx > modIdx, 'deferred startReader() runs after Module(cfg) succeeds');
+  assert.ok(boot.includes('/CrOS/i.test(uaReader)') && boot.includes('memCapLow'),
+    'helper decoder workers are capped to 0 on <=4 GB CrOS and <=320 MiB memory caps');
 });

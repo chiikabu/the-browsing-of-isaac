@@ -554,7 +554,7 @@ function isLowRamDevice() {
   try {
     const dm = deviceMemoryGb();
     const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua);
   } catch { return false; }
 }
 function lowRamTier() {
@@ -564,6 +564,8 @@ function lowRamTier() {
   if (p === '1') return 1;
   const dm = deviceMemoryGb();
   if (dm > 0 && dm <= 2) return 2;
+  const st = typeof window !== 'undefined' && window.isaacWasmMemoryStats;
+  if (st && st.maximumMiB > 0 && st.maximumMiB <= 320) return 2;
   return isLowRamDevice() ? 1 : 0;
 }
 function moduleImportsMemory(mod) {
@@ -576,31 +578,49 @@ function moduleImportsMemory(mod) {
 function createAdaptiveWasmMemory() {
   const tier = lowRamTier();
   const lowRam = tier >= 1;
-  // R39 (#41): compact 128 MiB (2048-page) Wasm module min lets 2 GB Android
-  // tablets cascade cleanly down to 128/256 MiB without RangeError OOM while
-  // keeping desktop (> 4 GB) at 384/2047 MiB unchanged.
+  // R39/R42 (#41/#52): cascade every tier smoothly all the way down to
+  // 128/128 MiB (2048/2048 pages, the exact module min) so 4 GB ARM Chromebooks
+  // and 2 GB Android tablets with constrained 32-bit VA space never OOM on
+  // WebAssembly.Memory(), while desktop (> 4 GB) stays at 384/2047 MiB.
+  const lowTail = [
+    { initial: 2560, maximum: 8192 },  // 160 / 512 MiB
+    { initial: 2304, maximum: 6144 },  // 144 / 384 MiB
+    { initial: 2048, maximum: 5120 },  // 128 / 320 MiB
+    { initial: 2048, maximum: 4096 },  // 128 / 256 MiB
+    { initial: 2048, maximum: 3584 },  // 128 / 224 MiB
+    { initial: 2048, maximum: 3072 },  // 128 / 192 MiB
+    { initial: 2048, maximum: 2560 },  // 128 / 160 MiB
+    { initial: 2048, maximum: 2304 },  // 128 / 144 MiB
+    { initial: 2048, maximum: 2048 },  // 128 / 128 MiB
+  ];
   const tiers = tier >= 2
-    ? [{ initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }]
+    ? lowTail
     : tier === 1
-      ? [{ initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }]
-      : [{ initial: 6144, maximum: 32767 }, { initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }];
+      ? [{ initial: 2560, maximum: 12288 }, ...lowTail]
+      : [{ initial: 6144, maximum: 32767 }, { initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, ...lowTail];
   let lastErr = null;
   for (let i = 0; i < tiers.length; i++) {
     const t = tiers[i];
     try {
       const mem = new WebAssembly.Memory(t);
+      const maxMiB = Math.floor(t.maximum / 16);
+      const effTier = (params.get('ISAAC_LOW_RAM') == null && maxMiB <= 320) ? 2 : tier;
       window.isaacWasmMemoryStats = {
         initialPages: t.initial, maximumPages: t.maximum,
-        initialMiB: t.initial / 16, maximumMiB: Math.floor(t.maximum / 16),
-        lowRam, lowRamTier: tier, retries: i,
+        initialMiB: t.initial / 16, maximumMiB: maxMiB,
+        lowRam: lowRam || effTier >= 1, lowRamTier: effTier, retries: i,
       };
       return mem;
     } catch (e) {
       lastErr = e;
-      if (!(e instanceof RangeError || (e && e.name === 'RangeError'))) throw e;
+      const msg = (e && e.message) ? String(e.message) : '';
+      const retryable = e instanceof RangeError || (e && e.name === 'RangeError') || /could not allocate|out of memory/i.test(msg);
+      if (!retryable) throw e;
     }
   }
-  throw lastErr || new RangeError('WebAssembly.Memory allocation failed');
+  const hi = tiers[0], lo = tiers[tiers.length - 1];
+  const baseMsg = (lastErr && lastErr.message) || 'WebAssembly.Memory allocation failed';
+  throw new RangeError(`${baseMsg} (tried ${hi.initial / 16}/${Math.floor(hi.maximum / 16)} down to ${lo.initial / 16}/${Math.floor(lo.maximum / 16)} MiB; try closing other tabs and reloading)`);
 }
 let compiledWasm = null;
 async function compilePortableWasm() {
@@ -638,9 +658,25 @@ async function compilePortableWasm() {
 hooks.prepareWasm = async (cfg) => {
   if (!portable) return;
   try {
+    // Issue #52: reserve contiguous WebAssembly.Memory BEFORE compiling the
+    // 45 MB boot.wasm so Liftoff machine-code buffers cannot fragment constrained
+    // 32-bit ChromeOS / Android virtual address space first.
+    let preMem = null;
+    if (!cfg.wasmMemory && typeof WebAssembly.Memory === 'function') {
+      preMem = createAdaptiveWasmMemory();
+    }
     compiledWasm = await compilePortableWasm();
-    if (compiledWasm && !cfg.wasmMemory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(compiledWasm)) {
+    if (compiledWasm && !cfg.wasmMemory && preMem && moduleImportsMemory(compiledWasm)) {
+      cfg.wasmMemory = preMem;
+    } else if (compiledWasm && !cfg.wasmMemory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(compiledWasm)) {
       cfg.wasmMemory = createAdaptiveWasmMemory();
+    } else if (preMem && (!compiledWasm || !moduleImportsMemory(compiledWasm))) {
+      preMem = null;
+    }
+    if (window.isaacWasmMemoryStats && window.isaacWasmMemoryStats.maximumMiB <= 320 && params.get('ISAAC_LOW_RAM') == null) {
+      if (cfg.ENV) cfg.ENV.ISAAC_LOW_RAM = '2';
+      else cfg.isaacEscalatedLowRam = '2';
+      syncAmbient();
     }
   } catch (e) {
     const rawMsg = (e && e.message) || String(e);
@@ -1013,10 +1049,8 @@ let syncAmbient = () => {};
     const g = el.getContext('2d');
     if (!g) return;
     const srcCanvas = $('canvas');
-    const ambTier = lowRamTier();
-    const ambStep = ambTier === 1 ? 24 : 8;
     let on = false, dirty = false;
-    const wanted = () => ambTier < 2 && gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
+    const wanted = () => lowRamTier() < 2 && gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
     syncAmbient = () => {
       on = wanted();
       if (on) dirty = true;
@@ -1026,6 +1060,7 @@ let syncAmbient = () => {};
       if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
       if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
       if (!on) return;
+      const ambStep = lowRamTier() === 1 ? 24 : 8;
       if (dirty || (ambStep === 8 ? (n & 7) === 0 : (n % ambStep) === 0)) {
         dirty = false;
         try { g.drawImage(srcCanvas, 0, 0, el.width, el.height); } catch { /* not drawable yet */ }
