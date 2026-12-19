@@ -793,6 +793,135 @@ L_0040e036: ;
   ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
   MEMW32(ESP, ((uint32_t)0x40e03bu));
 """),
+    # ---- Release 43 block patches (issue #53) -------------------------------
+    # ModManager::LoadShaders (0x008f4a30) initializes each parsed mod shader's
+    # render-target Image SmartPointer ([shader+0x68]) to NULL via 0x00709150,
+    # and only 0x008f7c40 allocates it. Two of its four callers -- Lua reset
+    # (0x008f8c00) and the Mods-menu reset path (0x009b23a0) -- never call
+    # 0x008f7c40 (nor set game+0x26534 = 1). Then on the next rendered frame:
+    # 0x008f7420 pushes NULL (safe: 0x00a18300 checks for NULL), and 0x008f74c0
+    # pops it and calls [ecx]->vtable+0x14 with ecx == 0 -> indirect call to
+    # 0x00000000 from 0x008f7688.
+    # Fix at all three points: create missing shader RTs right after
+    # 0x008f4a30 in 0x008f8c00 and 0x009b23a0, lazily before 0x008f7420 pushes
+    # RTs, and guard the virtual call in 0x008f74c0 (callee 0x00a128f0 is ret 0xc).
+    ("0x008f742e",
+     "  RECOMP_VA(0x8f742eu);\n  uba00_4 = MEMR32(EAX);\n  EDI = uba00_4;\n",
+     """  RECOMP_VA(0x8f742eu);
+  /* LIFT-PATCH 0x008f742e (issue #53): lazily allocate missing mod shader RT images via 0x008f7c40 before pushing RTs. */
+  if (EAX != 0u && MEMR32(0xc79110u) != 0u && MEMR32(0xc79114u) != 0u) {
+    uint32_t _m_it = MEMR32(EAX);
+    uint32_t _m_end = MEMR32((uint32_t)(EAX + 4u));
+    int _need_rt = 0;
+    while (_m_it != 0u && _m_it != _m_end && !_need_rt) {
+      uint32_t _mod = MEMR32(_m_it);
+      if (_mod != 0u && MEMR8((uint32_t)(_mod + 0xfdu)) != 0u) {
+        uint32_t _head = MEMR32((uint32_t)(_mod + 0xe4u));
+        uint32_t _node = _head ? MEMR32(_head) : 0u;
+        while (_node != 0u && _node != _head) {
+          uint32_t _sh = MEMR32((uint32_t)(_node + 8u));
+          if (_sh != 0u && MEMR32((uint32_t)(_sh + 0x68u)) == 0u) {
+            _need_rt = 1;
+            break;
+          }
+          _node = MEMR32(_node);
+        }
+      }
+      _m_it = (uint32_t)(_m_it + 4u);
+    }
+    if (_need_rt) {
+      extern void sub_008f7c40(CpuState *restrict);
+      uint32_t _mod_mgr = EAX;
+      ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+      MEMW32(ESP, ((uint32_t)0x8f742eu));
+      s->EBP = EBP;
+      s->ESP = ESP;
+      s->ECX = _mod_mgr;
+      s->EAX = _mod_mgr;
+      s->EBX = EBX;
+      s->ESI = ESI;
+      s->EDI = EDI;
+      s->EDX = EDX;
+      sub_008f7c40(s); if (recomp_jmp_pending) recomp_run_pending(s);
+      EBP = s->EBP;
+      ESP = s->ESP;
+      ECX = s->ECX;
+      EBX = s->EBX;
+      ESI = s->ESI;
+      EDI = s->EDI;
+      EDX = s->EDX;
+      EAX = _mod_mgr;
+    }
+  }
+  uba00_4 = MEMR32(EAX);
+  EDI = uba00_4;
+"""),
+    ("0x008f7681",
+     "  RECOMP_VA(0x8f7681u);\n  uba00_4 = MEMR32(ECX);\n  EAX = uba00_4;\n",
+     """  RECOMP_VA(0x8f7681u);
+  /* LIFT-PATCH 0x008f7681 (issue #53): never indirect-call through a NULL shader RT image; 0x00a128f0 is ret 0xc. */
+  if (ECX == 0u) {
+    ESP = (uint32_t)(ESP + ((uint32_t)0xcu));
+    EAX = 0u;
+    goto L_008f7688;
+  }
+  uba00_4 = MEMR32(ECX);
+  EAX = uba00_4;
+"""),
+    ("0x008f8c55",
+     "L_008f8c55: ;\n  RECOMP_VA(0x8f8c55u);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x8f8c5au));\n",
+     """L_008f8c55: ;
+  RECOMP_VA(0x8f8c55u);
+  /* LIFT-PATCH 0x008f8c55 (issue #53): allocate mod shader RT images after Lua reset reloads shaders.xml (0x008f4a30). */
+  if (EDI != 0u && MEMR32(0xc79110u) != 0u && MEMR32(0xc79114u) != 0u) {
+    extern void sub_008f7c40(CpuState *restrict);
+    ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+    MEMW32(ESP, ((uint32_t)0x8f8c55u));
+    s->ECX = EDI;
+    s->ESP = ESP;
+    s->ESI = ESI;
+    s->EDI = EDI;
+    s->EAX = EAX;
+    sub_008f7c40(s); if (recomp_jmp_pending) recomp_run_pending(s);
+    ECX = s->ECX;
+    ESP = s->ESP;
+    ESI = s->ESI;
+    EDI = s->EDI;
+    EAX = s->EAX;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x8f8c5au));
+"""),
+    ("0x009b24fa",
+     "L_009b24fa: ;\n  RECOMP_VA(0x9b24fau);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x9b24ffu));\n",
+     """L_009b24fa: ;
+  RECOMP_VA(0x9b24fau);
+  /* LIFT-PATCH 0x009b24fa (issue #53): allocate mod shader RT images after Mods-menu reset reloads shaders.xml (0x008f4a30). */
+  if (ESI != 0u && MEMR32(0xc79110u) != 0u && MEMR32(0xc79114u) != 0u) {
+    extern void sub_008f7c40(CpuState *restrict);
+    ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+    MEMW32(ESP, ((uint32_t)0x9b24fau));
+    s->EBP = EBP;
+    s->ESP = ESP;
+    s->EAX = EAX;
+    s->EBX = EBX;
+    s->ESI = ESI;
+    s->EDI = EDI;
+    s->ECX = ESI;
+    s->EDX = EDX;
+    sub_008f7c40(s); if (recomp_jmp_pending) recomp_run_pending(s);
+    EBP = s->EBP;
+    ESP = s->ESP;
+    EAX = s->EAX;
+    EBX = s->EBX;
+    ESI = s->ESI;
+    EDI = s->EDI;
+    ECX = s->ECX;
+    EDX = s->EDX;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x9b24ffu));
+"""),
 ]
 
 
