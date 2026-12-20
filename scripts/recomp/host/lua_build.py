@@ -50,7 +50,7 @@ import tarfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pe import OUT_DIR, REPO_ROOT  # noqa: E402
+from pe import OUT_DIR, REPO_ROOT, PE, TARGET  # noqa: E402
 from build_selftest import find_emcc  # noqa: E402
 
 INPUT_DIR = REPO_ROOT / "tools"      # private input root (gitignored), like the game binary
@@ -130,6 +130,62 @@ def _patch_exact(text, old, new, label):
     return text.replace(old, new, 1)
 
 
+def _write_leaf_bytes(dst: Path) -> None:
+    """Keep the small getter bodies which memimage strips from .text.
+
+    Query the hash-checked PE for candidate signatures. The host validates
+    opcode, ModRM, displacement and ret at the actual upvalue address.
+    Standalone Lua builds without the private inputs can decode live bytes.
+    """
+    bodies = {}
+    if TARGET.is_file():
+        pe = PE()
+        sha = hashlib.sha256(pe.data).hexdigest()[:12]
+        index = REPO_ROOT / "output" / "decomp" / sha / "index" / "pe-index.sqlite"
+        if index.is_file():
+            patterns = [op + operand + "c3" for op in ("8b", "8a", "0fb6", "d9")
+                        for operand in ("01", "41??", "81????????")]
+            query = REPO_ROOT / "scripts" / "decomp" / "tools" / "pequery.py"
+            result = subprocess.check_output(
+                [sys.executable, str(query), "batch", " ;; ".join("sig " + p for p in patterns)],
+                text=True)
+            if "stopping at" in result:
+                raise SystemExit("truncated PE getter signature query")
+            for line in result.splitlines():
+                if line.startswith("== sig "):
+                    size = len(line.split()[-1]) // 2
+                elif line.startswith("0x"):
+                    # The inferred containing function can include other
+                    # registered entries (e.g. 0x456740 within 0x456720).
+                    va = int(line.split()[0], 16)
+                    bodies[va] = pe.read_at_va(va, size)
+            bodies[0x006a9c10] = pe.read_at_va(0x006a9c10, 18)
+        else:
+            print("PE index absent, using live getter bytes only (npm run decomp:index)")
+    print("saved Lua getter candidates:", len(bodies))
+    rows = [f"  {{0x{va:08x}u, {len(code)}, {{{', '.join(map(str, code))}}}}},"
+            for va, code in sorted(bodies.items())]
+    dst.write_text("""/* Generated for stripped guest images. */
+#include <stdint.h>
+#include <string.h>
+static const struct { uint32_t va; uint8_t size, code[18]; } leaves[] = {
+""" + "\n".join(rows) + """
+  {0xffffffffu, 0, {0}}
+};
+const uint8_t *isaac_lua_saved_leaf(uint32_t fn, const uint8_t *live) {
+  static const uint8_t zero[18] = {0};
+  unsigned lo = 0, hi = sizeof leaves / sizeof leaves[0] - 1;
+  while (lo < hi) {
+    unsigned mid = (lo + hi) / 2;
+    if (leaves[mid].va < fn) lo = mid + 1;
+    else hi = mid;
+  }
+  if (leaves[lo].va != fn || memcmp(live, zero, leaves[lo].size)) return NULL;
+  return leaves[lo].code;
+}
+""", encoding="utf-8")
+
+
 def _generate_patched_src(csrc: Path, psrc: Path) -> None:
     """Copy upstream Lua 5.3.3 sources into build/src/ and apply VM/runtime
     hot-path patches. Leaves tools/lua-5.3.3/ completely untouched and
@@ -141,14 +197,14 @@ def _generate_patched_src(csrc: Path, psrc: Path) -> None:
             if not dst.exists() or dst.read_bytes() != src.read_bytes():
                 shutil.copy2(src, dst)
 
-    # 1. ltable.h: reserve unused bit 7 (0x80) of Table->flags for luabridge
-    #    monitored metatables/tables so ANY Lua or C mutation (or GC free)
-    #    invalidates host_lua_gcstate's (mt, TString*) index cache in O(1).
+    # 1. TM_INDEX..TM_EQ occupy bits 0..5. Luabridge depends on every
+    #    class-table write, but only lightuserdata keys in the registry.
     t = (csrc / "ltable.h").read_text(encoding="utf-8")
     t = _patch_exact(
         t,
         "#define invalidateTMcache(t)\t((t)->flags = 0)",
         """#define LUA_TABLE_LB_MONITORED 0x80u
+#define LUA_TABLE_LB_REG_MONITORED 0x40u
 extern void isaac_lua_cache_invalidate(void);
 static inline void isaac_lua_check_lb_mutate(Table *t) {
   if (__builtin_expect((t->flags & LUA_TABLE_LB_MONITORED) != 0u, 0)) {
@@ -156,37 +212,56 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
     isaac_lua_cache_invalidate();
   }
 }
-#define LUA_CHECK_LB_MUTATE(t) isaac_lua_check_lb_mutate(t)
-#define invalidateTMcache(t) (isaac_lua_check_lb_mutate(t), (t)->flags = 0)""",
+static inline void isaac_lua_check_lb_mutate_key(Table *t, const TValue *key) {
+  if (__builtin_expect((t->flags & (LUA_TABLE_LB_MONITORED | LUA_TABLE_LB_REG_MONITORED)) != 0u, 0)) {
+    if (ttislightuserdata(key)) {
+      t->flags &= cast_byte(~(LUA_TABLE_LB_MONITORED | LUA_TABLE_LB_REG_MONITORED));
+      isaac_lua_cache_invalidate();
+    }
+    else isaac_lua_check_lb_mutate(t);
+  }
+}
+static inline void isaac_lua_check_lb_free(Table *t) {
+  if (t->flags & (LUA_TABLE_LB_MONITORED | LUA_TABLE_LB_REG_MONITORED))
+    isaac_lua_cache_invalidate();
+}
+#define invalidateTMcache(t) (isaac_lua_check_lb_mutate(t), (t)->flags &= LUA_TABLE_LB_REG_MONITORED)""",
         "ltable.h:invalidateTMcache",
     )
     (psrc / "ltable.h").write_text(t, encoding="utf-8")
 
-    # 2. ltable.c: start fresh tables with bit 7 cleared (0x7f keeps all TM_INDEX..TM_EQ
-    #    fasttm absence bits 0..5 set), and hook luaH_free / luaH_set / luaH_setint.
+    # 2. Start fresh tables with both monitors clear.
     t = (csrc / "ltable.c").read_text(encoding="utf-8")
     t = _patch_exact(
         t,
         "  t->flags = cast_byte(~0);\n",
-        "  t->flags = cast_byte(0x7fu);\n",
+        "  t->flags = cast_byte(0x3fu);\n",
         "ltable.c:luaH_new_flags",
     )
     t = _patch_exact(
         t,
         "void luaH_free (lua_State *L, Table *t) {\n",
-        "void luaH_free (lua_State *L, Table *t) {\n  LUA_CHECK_LB_MUTATE(t);\n",
+        "void luaH_free (lua_State *L, Table *t) {\n  isaac_lua_check_lb_free(t);\n",
         "ltable.c:luaH_free",
     )
-    t = _patch_exact(
-        t,
-        "TValue *luaH_set (lua_State *L, Table *t, const TValue *key) {\n",
-        "TValue *luaH_set (lua_State *L, Table *t, const TValue *key) {\n  LUA_CHECK_LB_MUTATE(t);\n",
-        "ltable.c:luaH_set",
-    )
+    # A growing luaL_ref array can rehash every existing registry key.
+    # Relocating the same hash entries must bypass the write monitor.
+    resize = "void luaH_resize (lua_State *L, Table *t, unsigned int nasize,"
+    setter = "TValue *luaH_set (lua_State *L, Table *t, const TValue *key)"
+    slot = "static " + setter.replace("luaH_set", "lb_setslot")
+    t = _patch_exact(t, resize, slot + ";\n\n" + resize, "ltable.c:slot_decl")
+    t = _patch_exact(t, "luaH_set(L, t, gkey(old))", "lb_setslot(L, t, gkey(old))",
+                     "ltable.c:rehash")
+    t = _patch_exact(t, setter + " {", setter + """ {
+  isaac_lua_check_lb_mutate_key(t, key);
+  return lb_setslot(L, t, key);
+}
+
+""" + slot + " {", "ltable.c:luaH_set")
     t = _patch_exact(
         t,
         "void luaH_setint (lua_State *L, Table *t, lua_Integer key, TValue *value) {\n",
-        "void luaH_setint (lua_State *L, Table *t, lua_Integer key, TValue *value) {\n  LUA_CHECK_LB_MUTATE(t);\n",
+        "void luaH_setint (lua_State *L, Table *t, lua_Integer key, TValue *value) {\n  isaac_lua_check_lb_mutate(t);\n",
         "ltable.c:luaH_setint",
     )
     (psrc / "ltable.c").write_text(t, encoding="utf-8")
@@ -205,11 +280,15 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
         setobj2t(L, cast(TValue *,slot), v), \\
         1)))""",
         """#define luaV_fastset(L,t,k,slot,f,v) \\
+  luaV_fastset_checked(L,t,k,slot,f,v,isaac_lua_check_lb_mutate_key(hvalue(t), k))
+#define luaV_fastset_nonptr(L,t,k,slot,f,v) \\
+  luaV_fastset_checked(L,t,k,slot,f,v,isaac_lua_check_lb_mutate(hvalue(t)))
+#define luaV_fastset_checked(L,t,k,slot,f,v,check) \\
   (!ttistable(t) \\
    ? (slot = NULL, 0) \\
    : (slot = f(hvalue(t), k), \\
      ttisnil(slot) ? 0 \\
-     : (LUA_CHECK_LB_MUTATE(hvalue(t)), \\
+     : (check, \\
         luaC_barrierback(L, hvalue(t), v), \\
         setobj2t(L, cast(TValue *,slot), v), \\
         1)))""",
@@ -241,6 +320,11 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
     # 5. lgc.c: avoid -fno-strict-aliasing reloads inside traversestrongtable
     #    and inline fast marking of short strings (80%+ of Fiend Folio table keys).
     t = (csrc / "lgc.c").read_text(encoding="utf-8")
+    # Raw lookups also cache tables with metatables. Weak values can be
+    # removed without going through any of the ordinary Lua setters.
+    clear = "if (!ttisnil(gval(n)) && iscleared(g, gval(n))) {"
+    t = _patch_exact(t, clear, clear + "\n        isaac_lua_check_lb_mutate_key(h, gkey(n));",
+                     "lgc.c:clearvalues")
     t = _patch_exact(
         t,
         """static void traversestrongtable (global_State *g, Table *h) {
@@ -260,7 +344,7 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
   }
 }""",
         """static void traversestrongtable (global_State *g, Table *h) {
-  Node *n, *limit = gnodelast(h);
+  Node *n = gnode(h, 0), *limit = gnodelast(h);
   TValue *arr = h->array;
   unsigned int i, asize = h->sizearray;
   lu_mem str_trav = 0;
@@ -276,7 +360,7 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
       }
     }
   }
-  for (n = gnode(h, 0); n < limit; n++) {  /* traverse hash part */
+  for (; n < limit; n++) {  /* traverse hash part */
     checkdeadkey(n);
     TValue *val = gval(n);
     if (ttisnil(val))  /* entry is empty? */
@@ -348,12 +432,70 @@ static inline void isaac_lua_check_lb_mutate(Table *t) {
 }""",
         "lgc.c:sweeplist",
     )
+    # Marking links objects and updates colors, but cannot resize the
+    # traversed object. Snapshot loop bounds/pointers only until marking
+    # finishes (in particular, read stacksize again after shrinkstack).
+    t = _patch_exact(t, "  markobjectN(g, f->source);", """  const int nk = f->sizek, nu = f->sizeupvalues;
+  const int np = f->sizep, nl = f->sizelocvars;
+  TValue *k = f->k;
+  Upvaldesc *up = f->upvalues;
+  Proto **p = f->p;
+  LocVar *vars = f->locvars;
+  markobjectN(g, f->source);""", "lgc.c:proto_arrays")
+    for field, bound, array, local in (
+        ("sizek", "nk", "k", "k"), ("sizeupvalues", "nu", "upvalues", "up"),
+        ("sizep", "np", "p", "p"), ("sizelocvars", "nl", "locvars", "vars"),
+    ):
+        t = _patch_exact(t, f"i < f->{field};", f"i < {bound};", "lgc.c:" + field)
+        t = _patch_exact(t, f"f->{array}[i]", f"{local}[i]", "lgc.c:" + array)
+    for kind in ("C", "L"):
+        head = f"static lu_mem traverse{kind}closure (global_State *g, {kind}Closure *cl) {{\n"
+        start, end = t.index(head), t.index("\n}", t.index(head))
+        body = t[start:end]
+        if body.count("cl->nupvalues") != 2:
+            raise SystemExit(f"unexpected traverse{kind}closure upvalue bounds")
+        updated = body.replace("cl->nupvalues", "count")
+        locals_ = "  const int count = cl->nupvalues;\n"
+        if kind == "L":
+            updated = _patch_exact(updated, "g->gcstate != GCSinsideatomic", "!atomic_phase",
+                                   "lgc.c:upvalue_phase")
+            locals_ += "  const int atomic_phase = g->gcstate == GCSinsideatomic;\n"
+        t = _patch_exact(t, body, updated.replace(head, head + locals_), "lgc.c:" + kind)
+    t = _patch_exact(t, "  for (; o < th->top; o++)", """  StkId top = th->top;
+  for (; o < top; o++)""", "lgc.c:thread_top")
+
+    # One gray object per debt check, just like singlestep. Keep runtilstate's
+    # phase checks and the atomic/sweep/finalizer paths unchanged.
+    head = "static lu_mem singlestep (lua_State *L) {"
+    t = _patch_exact(t, head, """static inline lu_mem propagatestep (global_State *g) {
+  g->GCmemtrav = 0;
+  lua_assert(g->gray);
+  propagatemark(g);
+  if (g->gray == NULL) g->gcstate = GCSatomic;
+  return g->GCmemtrav;
+}
+
+""" + head, "lgc.c:propagatestep")
+    t = _patch_exact(t, """    case GCSpropagate: {
+      g->GCmemtrav = 0;
+      lua_assert(g->gray);
+      propagatemark(g);
+       if (g->gray == NULL)  /* no more gray objects? */
+        g->gcstate = GCSatomic;  /* finish propagate phase */
+      return g->GCmemtrav;  /* memory traversed in this step */
+    }""", "    case GCSpropagate: return propagatestep(g);", "lgc.c:propagate")
+    t = _patch_exact(t, "    lu_mem work = singlestep(L);",
+                     "    lu_mem work = g->gcstate == GCSpropagate ? propagatestep(g) : singlestep(L);",
+                     "lgc.c:step")
     (psrc / "lgc.c").write_text(t, encoding="utf-8")
 
     # 6. lvm.c: local pc register, inline short-string/array-int table get/set,
     #    VM-level monitored userdata __index fastpath, inline OP_EQ/OP_LT/OP_LE,
     #    inline fast OP_CALL (Lua-to-Lua & Lua-to-C), OP_RETURN, and OP_TFORCALL.
     t = (csrc / "lvm.c").read_text(encoding="utf-8")
+    t = _patch_exact(t, "        invalidateTMcache(h);",
+                     "        isaac_lua_check_lb_mutate_key(h, key);\n        invalidateTMcache(h);",
+                     "lvm.c:luaV_finishset")
     t = _patch_exact(
         t,
         """/* execute a jump instruction */
@@ -420,6 +562,19 @@ void luaV_execute (lua_State *L) {
 extern lua_CFunction isaac_lua_ipairsaux_fn;
 extern lua_CFunction isaac_lua_next_fn;
 
+/* res precedes first and may overlap it. Move forward, then pad. A C
+ * function may have moved the stack, so callers reload both addresses. */
+static inline void vm_fixed_results(lua_State *L, StkId res, StkId first, int n, int wanted) {
+  if (wanted) {
+    if (n > 0) { setobjs2s(L, res, first); }
+    else { setnilvalue(res); }
+    if (wanted == 2) {
+      if (n > 1) { setobjs2s(L, res + 1, first + 1); }
+      else { setnilvalue(res + 1); }
+    }
+  }
+}
+
 static __attribute__((noinline)) const TValue *vm_getshortstr_chain(Node *n, TString *key) {
   for (;;) {
     const TValue *gk = gkey(n);
@@ -440,10 +595,18 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_getshortstr(T
   int nx = gnext(n);
   if (__builtin_expect(nx == 0, 1))
     return luaO_nilobject;
+  n += nx;
+  gk = gkey(n);
+  if (ttisshrstring(gk) && eqshrstr(tsvalue(gk), key))
+    return gval(n);
+  nx = gnext(n);
+  if (!nx) return luaO_nilobject;
   return vm_getshortstr_chain(n + nx, key);
 }
 
-static __attribute__((always_inline)) inline const TValue *vm_fast_get(Table *t, const TValue *key) {
+/* RK fields are C for reads/SELF and B for writes. Register keys also
+ * include array indices; avoid the generic hash dispatch for both forms. */
+static __attribute__((always_inline)) inline const TValue *vm_fast_getrk(Table *t, const TValue *key) {
   if (__builtin_expect(ttisshrstring(key), 1))
     return vm_fast_getshortstr(t, tsvalue(key));
   if (ttisinteger(key)) {
@@ -455,7 +618,8 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_get(Table *t,
   return luaH_get(t, key);
 }
 
-static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table *t, TString *key) {
+static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table *t, const TValue *rc) {
+  TString *key = tsvalue(rc);
   if (__builtin_expect(key->tt == LUA_TSHRSTR, 1))
     return vm_fast_getshortstr(t, key);
   return luaH_getstr(t, key);
@@ -505,7 +669,7 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table 
 */
 #define gettableProtected(L,t,k,v)  { const TValue *slot; \\
   if (__builtin_expect(ttistable(t), 1)) { \\
-    slot = vm_fast_get(hvalue(t), k); \\
+    slot = vm_fast_getrk(hvalue(t), k); \\
     if (__builtin_expect(!ttisnil(slot), 1)) { setobj2s(L, v, slot); } \\
     else Protect(luaV_finishget(L,t,k,v,slot)); \\
   } else if (ttisfulluserdata(t) && ttisshrstring(k) && L->hookmask == 0 && \\
@@ -519,7 +683,7 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table 
 
 /* same for 'luaV_settable' */
 #define settableProtected(L,t,k,v) { const TValue *slot; \\
-  if (!luaV_fastset(L,t,k,slot,vm_fast_get,v)) \\
+  if (!luaV_fastset(L,t,k,slot,vm_fast_getrk,v)) \\
     Protect(luaV_finishset(L,t,k,v,slot)); }
 
 
@@ -611,7 +775,7 @@ void luaV_execute (lua_State *L) {
         TString *key = tsvalue(rc);  /* key must be a string */
         setobjs2s(L, ra + 1, rb);
         if (ttistable(rb)) {
-          aux = vm_fast_getstr(hvalue(rb), key);
+          aux = vm_fast_getstr(hvalue(rb), rc);
           if (__builtin_expect(!ttisnil(aux), 1)) { setobj2s(L, ra, aux); }
           else Protect(luaV_finishget(L, rb, rc, ra, aux));
         } else if (ttisfulluserdata(rb) && key->tt == LUA_TSHRSTR && L->hookmask == 0 &&
@@ -852,12 +1016,8 @@ void luaV_execute (lua_State *L) {
               nci->callstatus = 0;
               L->ci = nci;
               int n = (*f)(L);
-              if (__builtin_expect(L->hookmask == 0 && (nresults == 0 || nresults == 1), 1)) {
-                StkId res = nci->func;
-                if (nresults == 1) {
-                  if (n == 0) { setnilvalue(res); }
-                  else { setobjs2s(L, res, L->top - n); }
-                }
+              if (__builtin_expect(L->hookmask == 0 && nresults >= 0 && nresults <= 2, 1)) {
+                vm_fixed_results(L, nci->func, L->top - n, n, nresults);
                 L->ci = ci;
                 L->top = ci->top;
                 base = ci->u.l.base;
@@ -1012,13 +1172,10 @@ void luaV_execute (lua_State *L) {
         int b = GETARG_B(i);
         if (__builtin_expect(!(ci->callstatus & CIST_FRESH) && L->hookmask == 0 && cl->p->sizep == 0, 1)) {
           int wanted = ci->nresults;
-          if (wanted == 0 || wanted == 1) {
+          if (wanted == 0 || wanted == 1 ||
+              (wanted == 2 && !cl->p->is_vararg && !(ci->callstatus & CIST_TAIL))) {
             int nres = (b != 0 ? b - 1 : cast_int(L->top - ra));
-            StkId res = ci->func;
-            if (wanted == 1) {
-              if (nres == 0) { setnilvalue(res); }
-              else { setobjs2s(L, res, ra); }
-            }
+            vm_fixed_results(L, ci->func, ra, nres, wanted);
             ci = L->ci = ci->previous;
             L->top = ci->top;
             goto newframe;
@@ -1480,12 +1637,17 @@ static int luaB_ipairs (lua_State *L) {""",
     # 8. lapi.c: invalidate monitored-table cache if lua_setmetatable attaches
     #    a metatable to a monitored table (e.g. making it weak via __mode).
     t = (csrc / "lapi.c").read_text(encoding="utf-8")
+    # auxsetstr and lua_seti pass a TString* and lua_Integer respectively,
+    # so neither can be tested as a TValue* or change a registry pointer key.
+    for key in ("str", "n"):
+        t = _patch_exact(t, f"luaV_fastset(L, t, {key},", f"luaV_fastset_nonptr(L, t, {key},",
+                         "lapi.c:fastset_" + key)
     t = _patch_exact(
         t,
         """    case LUA_TTABLE: {
       hvalue(obj)->metatable = mt;""",
         """    case LUA_TTABLE: {
-      LUA_CHECK_LB_MUTATE(hvalue(obj));
+      isaac_lua_check_lb_mutate(hvalue(obj));
       hvalue(obj)->metatable = mt;""",
         "lapi.c:lua_setmetatable",
     )
@@ -1594,7 +1756,9 @@ __attribute__((weak)) lua_CFunction isaac_lua_next_fn = NULL;
         encoding="utf-8",
     )
 
-    units = [("lua_core", unity_c), ("lua_hooks_weak", weak_c)] + [
+    leaves_c = build / "lb_leaves.c"
+    _write_leaf_bytes(leaves_c)
+    units = [("lua_core", unity_c), ("lua_hooks_weak", weak_c), ("lb_leaves", leaves_c)] + [
         (name, psrc / (name + ".c")) for name in STDLIBS
     ]
     for name, src_file in units:

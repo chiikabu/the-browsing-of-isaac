@@ -402,7 +402,8 @@ test('round 84: the page menu is what the game screen cannot do', () => {
   // folder chooser cannot pick a file, so a drop is the way in that takes both
   assert.match(mods, /export async function entriesFromDrop\(dt\)/);
   assert.match(mods, /window\.addEventListener\('drop', \(ev\) => \{/);
-  assert.match(mods, /if \(!paper\.isOpen\(\)\) return;/, 'and only while the menu is up');
+  assert.match(mods, /if \(!acceptsDrop\(\)\) return;/, 'and only while the menu is up');
+  assert.match(mods, /const acceptsDrop = \(\) => paper\.isOpen\(\) \|\| \(browser && browser\.isOpen\(\)\);/);
   assert.match(mods, /message: message \|\| 'OR DROP A FOLDER OR \.ZIP HERE'/);
   assert.doesNotMatch(mods, /label: 'IMPORT A FOLDER'/);
 });
@@ -784,4 +785,138 @@ test('R40 #43: setModEnabled matches mod IDs case-insensitively when fs_key lowe
   assert.equal(records.get('ExternalItemDescriptions').enabled, false, 'lowercased disable.it id disables mixed-case mod');
   await setModEnabled(fakeDb, 'externalitemdescriptions', true);
   assert.equal(records.get('ExternalItemDescriptions').enabled, true, 'lowercased id re-enables mixed-case mod');
+});
+﻿
+test('R44 packed and stage budgets follow hard memory ceilings and explicit tiers', async () => {
+  const { packedBudget, stagePrefetchBudget } = await import('../scripts/recomp/web/mods.mjs');
+  const before = { window: globalThis.window, location: globalThis.location };
+  try {
+    globalThis.window = {};
+    globalThis.location = { search: '?ISAAC_LOW_RAM=1' };
+    assert.equal(packedBudget(16).holdBytes, 96 << 20);
+    assert.equal(stagePrefetchBudget(16).budgetBytes, 8 << 20);
+    globalThis.location.search = '?ISAAC_LOW_RAM=2';
+    assert.equal(stagePrefetchBudget(16).modWarmBytes, 0);
+    assert.equal(packedBudget(16).holdBytes, 24 << 20);
+    globalThis.location.search = '?ISAAC_LOW_RAM=0';
+    assert.equal(packedBudget(16).holdBytes, 192 << 20);
+    window.isaacWasmMemoryStats = { maximumMiB: 320 };
+    assert.equal(packedBudget(16).warmBytes, 0);
+    assert.equal(stagePrefetchBudget(16).budgetBytes, 4 << 20);
+  } finally {
+    for (const [key, v] of Object.entries(before)) if (v === undefined) delete globalThis[key]; else globalThis[key] = v;
+  }
+});
+
+test('R44 floor warm targets the requested cache entries and discovers a later fill', async () => {
+  const { createPackedMods } = await import('../scripts/recomp/web/mods.mjs');
+  let enumerated = 0, stored = null;
+  const probes = [];
+  const pm = createPackedMods({ store: {
+    names: async () => { enumerated++; return new Set(); },
+    getCached: async (name) => { probes.push(name); return stored; },
+  } });
+  await pm.add('a', '/', { packs: [['a.pk', 8, 'lazy'], ['b.pk', 8, 'lazy']], f: [] });
+  assert.equal((await pm.warmFloor(['a.pk'])).packs, 0);
+  stored = new Uint8Array(8);
+  assert.equal((await pm.warmFloor(['a.pk'])).packs, 1);
+  assert.equal(enumerated, 0);
+  assert.deepEqual(probes, ['a.pk', 'a.pk']);
+});
+
+test('R44 changing mod DB versions releases the connection and replacement handles transaction errors and declines', async () => {
+  const { openModDb, replaceMod } = await import('../scripts/recomp/web/mods.mjs');
+  const previous = globalThis.indexedDB;
+  let closed = 0;
+  const req = { result: { close() { closed++; }, objectStoreNames: { contains: () => true } } };
+  try {
+    globalThis.indexedDB = { open: () => req };
+    const opened = openModDb();
+    req.onsuccess();
+    const db = await opened;
+    db.onversionchange();
+    assert.equal(closed, 1);
+    const read = { result: { id: 'x' } };
+    const tx = { objectStore: () => ({ get: () => read }), abort() { tx.onerror(); tx.onabort(); } };
+    db.transaction = () => tx;
+    const failed = replaceMod(db, 'x', () => ({}));
+    tx.onerror({ target: { error: new Error('quota') } });
+    await assert.rejects(Promise.race([failed, new Promise(setImmediate)]), /quota/);
+    const declined = replaceMod(db, 'x', () => null);
+    read.onsuccess();
+    assert.equal(await declined, null);
+  } finally {
+    if (previous === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = previous;
+  }
+});
+
+test('R44 early downloader wake cancels its default offline nap', async () => {
+  const { createPackDownloader } = await import('../scripts/recomp/web/mods.mjs');
+  const timers = new Map();
+  const { setTimeout, clearTimeout } = globalThis;
+  try {
+    globalThis.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+    globalThis.clearTimeout = (id) => timers.delete(id);
+    const dl = createPackDownloader({
+      store: { names: async () => new Set() }, mods: () => [{ id: 'm', packed: { base: '/' } }],
+      packsOf: () => [['a.pk', 4, 'lazy']], online: () => false, storage: null,
+    });
+    await dl.start();
+    assert.deepEqual([...timers.values()], [30000]);
+    dl.stop();
+    assert.equal(timers.size, 0);
+  } finally { Object.assign(globalThis, { setTimeout, clearTimeout }); }
+});
+
+test('R44 mod WAV rehydration isolates detached input, bounds decoder contexts, and handles unaligned headers', async () => {
+  const { decodeAudioWav } = await import('../scripts/recomp/web/mods.mjs');
+  const previous = globalThis.OfflineAudioContext;
+  const created = [], closed = [];
+  globalThis.OfflineAudioContext = class {
+    constructor(ch, length, rate) {
+      created.push(rate);
+      if (rate !== 8000) this.close = () => { closed.push(rate); return Promise.reject(new Error('already gone')); };
+    }
+    decodeAudioData(buf) {
+      assert.deepEqual([...new Uint8Array(buf)], [11, 12]);
+      structuredClone(buf, { transfer: [buf] });
+      return { length: 2, numberOfChannels: 1, getChannelData: () => [-1, 1] };
+    }
+  };
+  try {
+    for (const rate of [8000, 9000, 10000, 11000, 9000, 12000, 13000, 8000]) {
+      const header = new Uint8Array(rate === 9000 ? 45 : 44);
+      header.set(bytes('RIFF')); header.set(bytes('fmt '), 12);
+      header[16] = 16; header[20] = 1; header[22] = 1; header[34] = 16;
+      new DataView(header.buffer).setUint32(24, rate, true);
+      const stored = Uint8Array.of(1, 0, 0, 0, 7, 11, 12);
+      const wav = await decodeAudioWav(header, stored, header.length + 7);
+      assert.deepEqual([...wav.subarray(header.length)], [0, 128, 255, 127, 0, 0, 7]);
+      assert.equal(stored.length, 7);
+    }
+    assert.equal(created.length, 7);
+    assert.deepEqual(closed, [10000, 11000]);
+  } finally {
+    if (previous === undefined) delete globalThis.OfflineAudioContext;
+    else globalThis.OfflineAudioContext = previous;
+  }
+});
+﻿
+test('R44 dragover and drop are captured only by an open mod surface', () => {
+  const code = src('mods.mjs');
+  const block = code.slice(code.indexOf('  const acceptsDrop ='), code.indexOf('  // The engine scans mods/ once', code.indexOf('  const acceptsDrop =')));
+  for (const paper of [false, true]) for (const browser of [false, true, null]) {
+    const listeners = {}, dt = {};
+    let prevented = 0, dropped = null;
+    new Function('window', 'paper', 'browser', 'drop', block)(
+      { addEventListener: (type, fn) => { listeners[type] = fn; } }, { isOpen: () => paper },
+      browser == null ? null : { isOpen: () => browser }, (value) => { dropped = value; });
+    const event = { dataTransfer: dt, preventDefault() { prevented++; } };
+    listeners.dragover(event);
+    listeners.drop(event);
+    assert.equal(prevented, paper || browser ? 2 : 0);
+    assert.equal(dt.dropEffect, paper || browser ? 'copy' : undefined);
+    assert.equal(dropped, paper || browser ? dt : null);
+  }
 });

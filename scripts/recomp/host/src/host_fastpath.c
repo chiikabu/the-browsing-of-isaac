@@ -1659,7 +1659,7 @@ void isaac_fast_copy36(uint32_t self_va, uint32_t src_va) {
 
 /* 0x00a14c00: only the unchanged-value exit. The PE's 0x00a15040 lookup
  * compares each name BEFORE testing slot+4 == 1, and returns the first active
- * match. Names, vectors and objects can move or change: no pointer-key cache.
+ * match. Revalidate any cached slot against live guest memory.
  * The incoming type selects the comparison width, not the stored slot type.
  * All insertion/allocation/version/snapshot rebuilding stays in the lift. */
 static uint32_t uniform_r32(uint32_t va) {
@@ -1714,9 +1714,7 @@ static uint32_t uniform_string_room(uint32_t va, const UniformFrame *f) {
     return end - va;
 }
 
-static int uniform_name_equal(uint32_t a, uint32_t an, uint32_t b,
-                              const UniformFrame *f) {
-    uint32_t bn = uniform_string_room(b, f);
+static int uniform_name_equal(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
     uint32_t n = an < bn ? an : bn;
     const uint8_t *ap = isaac_g(a), *bp = isaac_g(b);
     for (uint32_t i = 0; i < n; ++i) {
@@ -1724,6 +1722,103 @@ static int uniform_name_equal(uint32_t a, uint32_t an, uint32_t b,
         if (!ap[i]) return 1;
     }
     return -1;  /* Let the original perform the invalid/unterminated read. */
+}
+
+/* 0xa14d3c stores a pointer to a copied C string.
+ * Cache only a lookup hint. Never retain a version, value or host pointer. */
+typedef struct {
+    uint32_t shader, name, vec_beg, vec_end, slot_va, name_bytes;
+} UniformCacheEntry;
+static UniformCacheEntry g_su_cache[256];
+
+static int uniform_cached_match(const UniformCacheEntry *e, const UniformFrame *f,
+                                int name_in_rdata) {
+    const uint32_t slot = e->slot_va, name = e->name;
+    if (slot < e->vec_beg || slot > e->vec_end - 24u || (slot - e->vec_beg) % 24u
+        || uniform_r32(slot + 4u) != 1u) return 0;
+    const uint32_t sn = uniform_r32(slot), n = e->name_bytes;
+    if (sn == name && name_in_rdata && slot == e->vec_beg) return 1;
+    /* Recheck both spans, including the NUL, even at reused addresses.
+     * Longer strings take the full bounded lookup below. */
+    if (!n || n > 64u || !uniform_range(name, n, f) || isaac_r8(name + n - 1u)) return 0;
+    if (sn != name && (!uniform_range(sn, n, f) || memcmp(isaac_g(name), isaac_g(sn), n))) return 0;
+    if (slot == e->vec_beg) return 1;
+
+    /* An earlier row could have become the first active match in place.
+     * With no guest mutation counter, bound the fast check to 64 rows.
+     * Unsafe spans and ambiguous matches take the ordered search. */
+    if (slot - e->vec_beg > 64u * 24u || (n < 8u && !uniform_range(name, 8u, f))) return 0;
+    uint64_t prefix;
+    memcpy(&prefix, isaac_g(name), 8u);
+    /* On little-endian Wasm the lowest set bit marks the first NUL's
+     * high bit. Include that byte and ignore everything after it, even
+     * if the key was shortened in place. No NUL gives an all-ones mask. */
+    const uint64_t zeros = (prefix - 0x0101010101010101ull) & ~prefix & 0x8080808080808080ull;
+    const uint64_t mask = zeros ^ (zeros - 1u);
+    uint32_t limit = f->lo < f->seh ? f->lo : f->seh;
+    if (limit > ISAAC_GUEST_LIMIT_VA) limit = ISAAC_GUEST_LIMIT_VA;
+    for (uint32_t p = e->vec_beg; p < slot; p += 24u) {
+        uint32_t prev = uniform_r32(p);
+        if (prev < 0x1000u || prev > limit - 8u) return 0;
+        uint64_t other;
+        memcpy(&other, isaac_g(prev), 8u);
+        if (((other ^ prefix) & mask) == 0u) {
+            if (zeros || n <= 8u || n > limit - prev
+                || uniform_name_equal(name + 8u, n - 8u, prev + 8u, n - 8u) != 0) return 0;
+        }
+    }
+    return 1;
+}
+
+static uint32_t uniform_find_slot(uint32_t shader, uint32_t name, uint32_t begin,
+                                  uint32_t end, const UniformFrame *f) {
+    const uint32_t h = ((shader >> 3) ^ (shader >> 12) ^ name ^ (name >> 8)) & 255u;
+    UniformCacheEntry *e = &g_su_cache[h];
+    const int name_in_rdata = name >= ISAAC_RDATA_VA && name < ISAAC_DATA_VA && uniform_range(name, 1u, f);
+    if (e->shader == shader && e->name == name && e->vec_beg == begin && e->vec_end == end
+        && uniform_cached_match(e, f, name_in_rdata)) return e->slot_va;
+
+    uint32_t name_room = 0u, name_len = 0u;
+    const uint8_t *name_p = NULL;
+    uint32_t name_prefix = 0u;
+    int have_name = 0;
+    for (uint32_t slot = begin; slot < end; slot += 24u) {
+        uint32_t sn = uniform_r32(slot);
+        int equal;
+        if (sn == name && name_in_rdata) {
+            equal = 1;
+        } else {
+            if (!have_name) {
+                name_room = uniform_string_room(name, f);
+                if (!name_room) return 0;
+                name_p = (const uint8_t *)isaac_g(name);
+                const uint8_t *name_nul = (const uint8_t *)memchr(name_p, 0, name_room);
+                if (!name_nul) return 0;
+                name_len = (uint32_t)(name_nul - name_p);
+                if (name_len >= 3u) name_prefix = uniform_r32(name);
+                have_name = 1;
+            }
+            if (sn == name) {
+                equal = 1;
+            } else {
+                uint32_t bn = uniform_string_room(sn, f);
+                if (bn > name_len && name_len >= 3u) {
+                    /* Both spans include the terminator. Reject unrelated
+                     * keys in one unaligned load before comparing the tail. */
+                    const uint8_t *bp = (const uint8_t *)isaac_g(sn);
+                    equal = uniform_r32(sn) == name_prefix &&
+                        (name_len == 3u || memcmp(bp + 4, name_p + 4, name_len - 3u) == 0);
+                } else {
+                    equal = uniform_name_equal(name, name_room, sn, bn);
+                    if (equal < 0) return 0;
+                }
+            }
+        }
+        if (!equal || uniform_r32(slot + 4u) != 1u) continue;
+        *e = (UniformCacheEntry){shader, name, begin, end, slot, have_name ? name_len + 1u : 0u};
+        return slot;
+    }
+    return 0;
 }
 
 int isaac_fast_shader_uniform(CpuState *s) {
@@ -1737,73 +1832,41 @@ int isaac_fast_shader_uniform(CpuState *s) {
     uint32_t end = uniform_r32(s->ECX + 0x38u);
     if (end <= begin || (end - begin) % 24u
         || !uniform_range(begin, end - begin, &f)) return 0;
-    uint32_t name_room = 0u, name_len = 0u;
-    const uint8_t *name_p = NULL;
-    uint8_t name_c0 = 0u;
-    int have_name = 0;
-    const int name_in_rdata = (name >= 0x00b18000u && name < 0x00bfa000u && uniform_range(name, 1u, &f));
-    for (uint32_t slot = begin; slot < end; slot += 24u) {
-        uint32_t sn = uniform_r32(slot);
-        int equal;
-        if (sn == name && name_in_rdata) {
-            equal = 1;
-        } else {
-            if (!have_name) {
-                name_room = uniform_string_room(name, &f);
-                if (!name_room) return 0;
-                name_p = (const uint8_t *)isaac_g(name);
-                const uint8_t *name_nul = (const uint8_t *)memchr(name_p, 0, name_room);
-                if (!name_nul) return 0;
-                name_len = (uint32_t)(name_nul - name_p);
-                name_c0 = name_p[0];
-                have_name = 1;
-            }
-            if (sn == name) {
-                equal = 1;
-            } else {
-                uint32_t bn = uniform_string_room(sn, &f);
-                if (bn > name_len) {
-                    const uint8_t *bp = (const uint8_t *)isaac_g(sn);
-                    equal = (bp[0] == name_c0 && (name_len == 0u || memcmp(bp + 1, name_p + 1, name_len) == 0));
-                } else {
-                    equal = uniform_name_equal(name, name_room, sn, &f);
-                    if (equal < 0) return 0;
-                }
-            }
-        }
-        if (!equal || uniform_r32(slot + 4u) != 1u) continue;
-        uint32_t versions = uniform_r32(slot + 12u);
-        uint32_t vend = uniform_r32(slot + 16u);
-        if (vend <= versions || (vend - versions) % 4u
-            || !uniform_range(versions, vend - versions, &f)) return 0;
-        uint32_t latest = uniform_r32(vend - 4u);
-        if (!uniform_range(latest, size, &f)) return 0;
-        const uint8_t *lp = (const uint8_t *)isaac_g(latest);
-        const uint8_t *dp = (const uint8_t *)isaac_g(data);
-        if (size == 4u) {
-            uint32_t a, b; memcpy(&a, lp, 4); memcpy(&b, dp, 4);
-            if (a != b) return 0;
-        } else if (size == 16u) {
-            uint64_t a0, a1, b0, b1;
-            memcpy(&a0, lp, 8); memcpy(&b0, dp, 8);
-            memcpy(&a1, lp + 8, 8); memcpy(&b1, dp + 8, 8);
-            if (((a0 ^ b0) | (a1 ^ b1)) != 0ull) return 0;
-        } else if (memcmp(lp, dp, size)) {
-            return 0;
-        }
-        /* All valid widths are multiples of four. The final load leaves EAX
-         * holding the last word; CMP EDI,-4 sets these six arithmetic flags.
-         * POP ECX retrieves cookie XOR aligned EBP, without a cookie call. */
-        s->EAX = uniform_r32(latest + size - 4u);
-        s->EDX = data + size;
-        s->ECX = uniform_r32(0x00bf93b4u) ^ ((s->ESP - 12u) & ~7u);
-        s->CF = s->AF = s->SF = s->OF = 0u;
-        s->PF = s->ZF = 1u;
-        s->EIP = uniform_r32(s->ESP);
-        s->ESP += 20u;
-        return 1;
+    uint32_t slot = uniform_find_slot(s->ECX, name, begin, end, &f);
+    if (!slot) return 0;
+    uint32_t versions = uniform_r32(slot + 12u);
+    uint32_t vend = uniform_r32(slot + 16u);
+    if (vend <= versions || (vend - versions) % 4u
+        || !uniform_range(versions, vend - versions, &f)) return 0;
+    uint32_t latest = uniform_r32(vend - 4u);
+    if (!uniform_range(latest, size, &f)) return 0;
+    const uint8_t *lp = (const uint8_t *)isaac_g(latest);
+    const uint8_t *dp = (const uint8_t *)isaac_g(data);
+    if (size == 4u) {
+        uint32_t a, b; memcpy(&a, lp, 4); memcpy(&b, dp, 4);
+        if (a != b) return 0;
+    } else if (size == 8u || size == 12u) {
+        uint64_t a, b; memcpy(&a, lp, 8); memcpy(&b, dp, 8);
+        if (a != b || (size == 12u && uniform_r32(latest + 8u) != uniform_r32(data + 8u))) return 0;
+    } else if (size == 16u) {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, lp, 8); memcpy(&b0, dp, 8);
+        memcpy(&a1, lp + 8, 8); memcpy(&b1, dp + 8, 8);
+        if (((a0 ^ b0) | (a1 ^ b1)) != 0ull) return 0;
+    } else if (memcmp(lp, dp, size)) {
+        return 0;
     }
-    return 0;
+    /* All valid widths are multiples of four. The final load leaves EAX
+     * holding the last word; CMP EDI,-4 sets these six arithmetic flags.
+     * POP ECX retrieves cookie XOR aligned EBP, without a cookie call. */
+    s->EAX = uniform_r32(latest + size - 4u);
+    s->EDX = data + size;
+    s->ECX = uniform_r32(0x00bf93b4u) ^ ((s->ESP - 12u) & ~7u);
+    s->CF = s->AF = s->SF = s->OF = 0u;
+    s->PF = s->ZF = 1u;
+    s->EIP = uniform_r32(s->ESP);
+    s->ESP += 20u;
+    return 1;
 }
 
 /* Mode 2 snapshots live uniform state, not the original's dead stack scratch:
@@ -2644,13 +2707,15 @@ int isaac_fast_has_collectible(uint32_t self, int32_t id, uint32_t ignore_mod) {
     if (ptype <= 18u && ((1u << ptype) & ((1u << 2) | (1u << 5) | (1u << 6) | (1u << 8)
                                          | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 18))))
         return -1;
-    switch (id) {
-    case 0x003: case 0x009: case 0x03b: case 0x076: case 0x099: case 0x0b6:
-    case 0x0e0: case 0x0e7: case 0x101: case 0x131: case 0x139: case 0x147:
-    case 0x148: case 0x14a: case 0x23a: case 0x254:
-        return -1;
-    default: break;
-    }
+    /* One byte lookup for the sparse exceptions. Mod IDs above the last
+     * exception stay on the ordinary path without indexing the table. */
+    static const uint8_t special[] = {
+        [0x003] = 1, [0x009] = 1, [0x03b] = 1, [0x076] = 1,
+        [0x099] = 1, [0x0b6] = 1, [0x0e0] = 1, [0x0e7] = 1,
+        [0x101] = 1, [0x131] = 1, [0x139] = 1, [0x147] = 1,
+        [0x148] = 1, [0x14a] = 1, [0x23a] = 1, [0x254] = 1
+    };
+    if ((uint32_t)id < sizeof special && special[id]) return -1;
     /* 0x00770a7e -> 0x007db860 can only return > 8 when innate byte [0x8f] > 8. */
     const uint32_t ib = isaac_r32(self + 0x1fd4u), ie = isaac_r32(self + 0x1fd8u);
     if (ie > ib && (ie - ib) > 0x8fu) {
@@ -2793,8 +2858,7 @@ int isaac_fast_sp_dtor(uint32_t self) {
  * (releasing dst's previous handle). Declines whenever dst/src overlap a
  * handle, a handle is non-standard, or the release would drop refcount to 1
  * (where 0x00a12240 owner-check invokes 0x00a121b0) or 0 (destruction). */
-int isaac_fast_sp_assign(uint32_t dst, uint32_t src) {
-    if (!fast_guest_ok(dst, 8u) || !fast_guest_ok(src, 8u)) return 0;
+static int sp_assign_in_range(uint32_t dst, uint32_t src) {
     const uint32_t old_h = isaac_r32(dst + 4u);
     const uint32_t new_ptr = isaac_r32(src), new_h = isaac_r32(src + 4u);
     if (old_h == new_h) {
@@ -2871,6 +2935,11 @@ int isaac_fast_sp_assign(uint32_t dst, uint32_t src) {
     return 1;
 }
 
+int isaac_fast_sp_assign(uint32_t dst, uint32_t src) {
+    if (!fast_guest_ok(dst, 8u) || !fast_guest_ok(src, 8u)) return 0;
+    return sp_assign_in_range(dst, src);
+}
+
 /* ---- Global texture multimap (0x00c37988) O(1) gen-checked cache ---------
  * 0x00a66e30 accounts for 99% of std::map<u32>::find (0x00a12280) calls.
  * Only 5 mutator functions touch 0x00c37988 (0x00a11f30, 0x00a120f0,
@@ -2938,7 +3007,7 @@ static uint32_t texmap_rbtree_next(uint32_t node) {
 
 /* QuadBatch::SetTexture/State (0x00a66e30): ECX = self, [esp+4] = tex_ptr, ret 4. */
 int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
-    if (!tex_ptr || !fast_guest_ok(self, 0x38u) || !fast_guest_ok(tex_ptr, 0x4cu))
+    if (!fast_guest_ok(self, 0x38u) || !fast_guest_ok(tex_ptr, 0x4cu))
         return 0;
     const uint32_t key = isaac_r32(tex_ptr + 0x48u);
     const uint32_t sentinel = isaac_r32(0x00c37988u);
@@ -2959,9 +3028,9 @@ int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
         for (unsigned step = 0u; step < 256u && cur != sentinel; ++step) {
             if (!fast_guest_ok(cur, 0x1cu)) return 0;
             const uint32_t ctex = isaac_r32(cur + 0x14u);
-            if (!ctex || !fast_guest_ok(ctex, 0x4cu)) return 0;
-            if (isaac_r32(ctex + 0x48u) != key) return 0;
+            /* tex_ptr was range checked and supplied key above. */
             if (ctex == tex_ptr) { node = cur; break; }
+            if (!fast_guest_ok(ctex, 0x4cu) || isaac_r32(ctex + 0x48u) != key) return 0;
             cur = texmap_rbtree_next(cur);
             if (!cur) return 0;
         }
@@ -2971,7 +3040,7 @@ int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
     }
     /* Preflight shader + uniform-id vector capacity before mutating SmartPointer. */
     const uint32_t shader = isaac_r32(0x00c379b8u);
-    if (!shader || !fast_guest_ok(shader, 0x4cu)) return 0;
+    if (!fast_guest_ok(shader, 0x4cu)) return 0;
     const uint32_t dst_vec = self + 0x28u;
     const uint32_t src_vec = shader + 0x40u;
     uint32_t src_beg = 0u, dst_beg = 0u, src_bytes = 0u;
@@ -2991,7 +3060,9 @@ int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
                 return 0;
         }
     }
-    if (!isaac_fast_sp_assign(self + 8u, node + 0x14u)) return 0;
+    /* Both eight-byte fields are inside the validated self and node spans.
+     * Handle, mutex and reference-count checks still run on every call. */
+    if (!sp_assign_in_range(self + 8u, node + 0x14u)) return 0;
     const uint32_t b0 = isaac_r32(0x00c79900u);
     const uint32_t b1 = isaac_r32(0x00c79904u);
     const uint32_t b2 = isaac_r32(0x00c79908u);

@@ -10,7 +10,7 @@
 import Module from './boot.mjs';
 import { openModDb, seedMods, putModState, setModEnabled, underMods, isImportMark, disableTarget,
          listMods, isPacked, createPackStore, createPackedMods, packedBudget, packedIndex, createPackDownloader, createModScan,
-         stagePrefetchBudget, createStageTrails, matchFloorPacks } from './mods.mjs';
+         stagePrefetchBudget, createStageTrails, matchFloorPacks, effectiveLowRamTier } from './mods.mjs';
 import { createPads, createPadGate, rumble } from './gamepad.mjs';
 
 const logEl = document.getElementById('log');
@@ -122,6 +122,11 @@ window.isaacSetGuestPaused = (paused) => {
 function wrapYieldImport(info) {
   const env = info && info.env;
   if (!env || !env.__asyncjs__isaac_yield_js || typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function') return;
+  // The timeout owns the outstanding callback, even on a high-refresh display.
+  const animationTick = (ms) => new Promise((resolve) => {
+    const rafId = requestAnimationFrame((ts) => { clearTimeout(timer); resolve(ts); });
+    const timer = setTimeout(() => { cancelAnimationFrame(rafId); resolve(null); }, ms);
+  });
   env.__asyncjs__isaac_yield_js = new WebAssembly.Suspending(async (work) => {
     if (window.isaacGuestPaused) {
       await new Promise((resolve) => {
@@ -142,21 +147,11 @@ function wrapYieldImport(info) {
       // frames exceed 15 ms — always yield to rAF on low-RAM devices and cap
       // consecutive MessageChannel yields at 1 so the compositor & touch queue run.
       M.isaacYieldMcRun = 0;
-      let rafTs = 0, timedOut = false;
-      await new Promise((resolve) => {
-        let done = false;
-        const timer = setTimeout(() => {
-          if (done) return;
-          done = true;
-          timedOut = true;
-          M.isaacYieldNoRaf = (M.isaacYieldNoRaf | 0) + 1;
-          if (typeof window !== 'undefined') window.isaacYieldNoRaf = M.isaacYieldNoRaf;
-          resolve();
-        }, 250);
-        requestAnimationFrame((ts) => { rafTs = ts; });
-        requestAnimationFrame(() => { if (done) return; done = true; clearTimeout(timer); resolve(); });
-      });
-      if (!timedOut && rafTs > 0) {
+      let rafTs = await animationTick(250);
+      if (rafTs === null) {
+        M.isaacYieldNoRaf = (M.isaacYieldNoRaf | 0) + 1;
+        window.isaacYieldNoRaf = M.isaacYieldNoRaf;
+      } else if (rafTs > 0) {
         if (M.isaacRafLast > 0) {
           const rdt = rafTs - M.isaacRafLast;
           if (rdt >= 1.5 && rdt <= 25.0) {
@@ -175,24 +170,15 @@ function wrapYieldImport(info) {
             let guard = 0;
             while (rafTs + period * 0.5 < M.isaacNextPresentTs && guard++ < 8) {
               const prevTs = rafTs;
-              await new Promise((resolve) => {
-                let done2 = false;
-                const t2 = setTimeout(() => { if (done2) return; done2 = true; resolve(); }, 100);
-                requestAnimationFrame((ts2) => {
-                  if (done2) return;
-                  done2 = true;
-                  clearTimeout(t2);
-                  rafTs = ts2;
-                  const stepDt = ts2 - prevTs;
-                  if (stepDt >= 1.5 && stepDt <= 25.0) {
-                    M.isaacRafPeriod = M.isaacRafPeriod * 0.75 + stepDt * 0.25;
-                    period = M.isaacRafPeriod;
-                    if (stepDt >= 14.5) M.isaacHighHz = 0;
-                  }
-                  resolve();
-                });
-              });
-              if (rafTs <= prevTs) break;
+              const ts2 = await animationTick(100);
+              if (ts2 === null || ts2 <= prevTs) break;
+              rafTs = ts2;
+              const stepDt = ts2 - prevTs;
+              if (stepDt >= 1.5 && stepDt <= 25.0) {
+                M.isaacRafPeriod = M.isaacRafPeriod * 0.75 + stepDt * 0.25;
+                period = M.isaacRafPeriod;
+                if (stepDt >= 14.5) M.isaacHighHz = 0;
+              }
             }
             M.isaacRafLast = rafTs;
             M.isaacNextPresentTs += STEP;
@@ -226,17 +212,9 @@ const cfg = {
     // a live page (ISAAC_YIELD=1) with no budget plays until it is closed
     cfg.ENV.ISAAC_MAX_FRAMES = params.get('frames') || (params.get('ISAAC_YIELD') === '1' ? '100000000' : '5');
     cfg.ENV.ISAAC_LOG_TIME = '1';
-    try {
-      const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
-      const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-      const memStats = typeof window !== 'undefined' ? window.isaacWasmMemoryStats : null;
-      if ((dm > 0 && dm <= 2) || cfg.isaacEscalatedLowRam === '2' || (memStats && memStats.maximumMiB > 0 && memStats.maximumMiB <= 320)) {
-        cfg.ENV.ISAAC_LOW_RAM = '2';
-      } else if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua)) {
-        cfg.ENV.ISAAC_LOW_RAM = '1';
-      }
-    } catch (e) { /* desktop defaults */ }
     for (const [k, v] of params) if (k.startsWith('ISAAC_')) cfg.ENV[k] = v;
+    // Apply the final tier after URL defaults so a tight reservation stays safe.
+    cfg.ENV.ISAAC_LOW_RAM = String(readerPolicy.tier);
   }],
 };
 // ---- controllers -----------------------------------------------------------------------
@@ -385,11 +363,11 @@ function requestPersistentStorage() {
     }
   } catch (e) { /* best effort */ }
 }
-function mirrorSaveToLocalStorage(slot, key, src, bytes) {
+function mirrorSaveToLocalStorage(slot, key, src, bytes, pending = false) {
   if (!slot || !bytes || bytes.byteLength > SAVE_LS_MAX) return;
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(SAVE_LS_PREFIX + slot, JSON.stringify({ key, src: src || '', b64: b64encSave(bytes), ts: Date.now() }));
+    localStorage.setItem(SAVE_LS_PREFIX + slot, JSON.stringify({ key, src: src || '', b64: b64encSave(bytes), ts: Date.now(), pending }));
   } catch (e) { /* quota or private mode */ }
 }
 function clearSaveMirror(slot) {
@@ -407,7 +385,7 @@ function readSaveMirrors() {
       if (!doc || typeof doc.key !== 'string' || typeof doc.b64 !== 'string') continue;
       const bytes = b64decSave(doc.b64);
       if (!isValidPersistentSave(bytes)) continue;
-      out.push({ slot, key: doc.key, src: doc.src || '', bytes });
+      out.push({ slot, key: doc.key, src: doc.src || '', bytes, pending: doc.pending === true });
     } catch (e) { /* ignore malformed mirror */ }
   }
   return out;
@@ -442,25 +420,66 @@ function openSaveDb() {
     }, reject);
   });
 }
-let saveDb = null, persisted = 0, unlinked = 0;
+let saveDb = null, persisted = 0, unlinked = 0, saveFlush = null, saveError = null;
 const persistPending = [];
+function validSaveKey(key) {
+  return typeof key === 'string' && key.trim().length > 0 && !key.includes('\0') && !key.startsWith(SAVE_BAK_PREFIX);
+}
+function refuseSave(key, reason) {
+  log(`  [saves] REFUSED ${reason} for ${typeof key === 'string' ? key : '(invalid path)'}`);
+  return false;
+}
+// Validate before acknowledging the operation to MoveFileExA. Each queued
+// write owns a snapshot, independent of both the caller and Wasm memory.
+function queueSave(key, src, bytes, from = null) {
+  if (!validSaveKey(key) || !bytes) return refuseSave(key, 'invalid write');
+  const slot = persistentSaveSlot(key, src);
+  if (slot && !isValidPersistentSave(bytes))
+    return refuseSave(key, `corrupt/truncated write (${bytes.byteLength} bytes)`);
+  if (from === key) return true;
+  if (modsOn && (underMods(key) || (from && underMods(from)))) {
+    if (from && (!underMods(key) || !underMods(from))) return refuseSave(key, 'cross-store rename');
+    modKeyTaken(key, () => bytes);
+    if (from) modKeyTaken(from, null);
+    return true;
+  }
+  if (!persistOn || !saveDb) return refuseSave(key, 'save store unavailable');
+  persistPending.push({ key, src, bytes, slot, from });
+  persisted += 1;
+  if (from) unlinked += 1;
+  if (slot) {
+    mirrorSaveToLocalStorage(slot, key, src, bytes, true);
+    requestPersistentStorage();
+  }
+  flushSaves();
+  return true;
+}
+function copySaveBytes(bytes) {
+  if (!ArrayBuffer.isView(bytes) || bytes.buffer.detached) return null;
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice();
+}
+window.isaacPersist = (key, bytes) => queueSave(key, '', copySaveBytes(bytes));
+window.isaacPersistRename = (from, key, bytes) => {
+  if (!validSaveKey(from)) return refuseSave(key, 'invalid rename source');
+  return queueSave(key, '', copySaveBytes(bytes), from);
+};
 cfg.isaacPersist = (key, src, ptr, len) => {
   if (modKeyTaken(key, () => m.HEAPU8.slice(ptr, ptr + len))) return 1;
   if (!persistOn) return 0;
+  if (!Number.isInteger(ptr) || !Number.isInteger(len) || ptr < 0 || len < 0 || ptr + len > m.HEAPU8.length)
+    return refuseSave(key, 'invalid buffer');
   const bytes = m.HEAPU8.slice(ptr, ptr + len);      // a copy: the guest buffer is freed after the call
-  persistPending.push({ key, src, bytes });
-  persisted += 1;
-  flushSaves();
-  return 1;
+  return queueSave(key, src, bytes);
 };
 cfg.isaacUnlink = (key, src) => {
   if (modKeyTaken(key, null)) return 1;
-  if (!persistOn) return 0;
-  persistPending.push({ key, src, bytes: null });
+  if (!persistOn || !saveDb || !validSaveKey(key)) return 0;
+  persistPending.push({ key, src, bytes: null, slot: persistentSaveSlot(key, src) });
   unlinked += 1;
   flushSaves();
   return 1;
 };
+window.isaacPersistDelete = (key) => !!cfg.isaacUnlink(key, '');
 // Anything the game writes under mods/ belongs to the mods store. The one file
 // that is not stored at all is the sentinel's: the mods menu writes a disable.it
 // into mods/importmod/ when Enter selects that row, and that write IS the button.
@@ -484,46 +503,67 @@ function modKeyTaken(key, take) {
   if (modDb) putModState(modDb, key, bytes).catch((e) => log(`  mod state write FAILED: ${e.message}`));
   return true;
 }
-function flushSaves() {
-  if (!saveDb || !persistPending.length) return;
-  let tx, st;
-  try {
-    tx = saveDb.transaction(SAVE_STORE, 'readwrite');
-    st = tx.objectStore(SAVE_STORE);
-  } catch (e) {
-    log(`  save store transaction FAILED: ${e.message}`);
-    return;
-  }
-  for (const p of persistPending.splice(0)) {
-    const slot = persistentSaveSlot(p.key, p.src);
-    if (slot) {
-      if (p.bytes) {
-        if (!isValidPersistentSave(p.bytes)) {
-          log(`  [saves] REFUSED corrupt/truncated write to ${p.key} (${p.bytes.byteLength} bytes)`);
-          continue;
+function writeSave(p) {
+  return new Promise((resolve, reject) => {
+    const tx = saveDb.transaction(SAVE_STORE, 'readwrite');
+    const st = tx.objectStore(SAVE_STORE);
+    let failure;
+    tx.oncomplete = () => resolve();
+    tx.onerror = event => { failure ||= event?.target?.error || tx.error; }; // allow the default abort
+    tx.onabort = () => reject(failure || tx.error || new Error('save transaction aborted'));
+    // Issue all dependent requests while the transaction is active. A
+    // synchronous throw after the backup put must also roll back that put.
+    function replace(prev) {
+      try {
+        if (prev && isValidPersistentSave(prev.bytes))
+          st.put({ src: prev.src || '', bytes: prev.bytes }, SAVE_BAK_PREFIX + p.key);
+        if (p.bytes) st.put({ src: p.src, bytes: p.bytes }, p.key); else st.delete(p.key);
+        if (!p.bytes && p.slot) st.delete(SAVE_BAK_PREFIX + p.key);
+        if (p.from) {
+          st.delete(p.from);
+          if (persistentSaveSlot(p.from)) st.delete(SAVE_BAK_PREFIX + p.from);
         }
-        // Issue #38: atomically preserve previous valid save in rolling backup before overwrite
-        const prevReq = st.get(p.key);
-        prevReq.onsuccess = () => {
-          const prev = prevReq.result;
-          if (prev && prev.bytes && isValidPersistentSave(prev.bytes)) {
-            st.put({ src: prev.src || '', bytes: prev.bytes }, SAVE_BAK_PREFIX + p.key);
-          }
-          st.put({ src: p.src, bytes: p.bytes }, p.key);
-        };
-        prevReq.onerror = () => { st.put({ src: p.src, bytes: p.bytes }, p.key); };
-        mirrorSaveToLocalStorage(slot, p.key, p.src, p.bytes);
-        requestPersistentStorage();
-      } else {
-        st.delete(p.key);
-        st.delete(SAVE_BAK_PREFIX + p.key);
-        clearSaveMirror(slot);
+        // Synchronous storage adapters have no transaction lifecycle.
+        if (!tx.abort) resolve();
+      } catch (e) {
+        failure = e;
+        if (tx.abort) tx.abort(); else reject(e);
       }
-      continue;
     }
-    if (p.bytes) st.put({ src: p.src, bytes: p.bytes }, p.key); else st.delete(p.key);
+    if (p.bytes && p.slot) {
+      const prev = st.get(p.key);
+      prev.onsuccess = () => replace(prev.result);
+    } else replace();
+  });
+}
+// A failed head stays queued with its bytes and mirror. A later flush
+// retries it before any subsequent write, rename or intentional delete.
+async function drainSaves() {
+  try {
+    while (persistPending.length) {
+      const p = persistPending[0];
+      await writeSave(p);
+      persistPending.shift();
+      saveError = null;
+      // An older commit must not overwrite or clear a newer pending mirror.
+      const slot = p.bytes && p.slot;
+      const removed = p.from ? persistentSaveSlot(p.from) : !p.bytes && p.slot;
+      const newer = s => persistPending.some(next => next.bytes && next.slot === s);
+      if (slot && !newer(slot)) mirrorSaveToLocalStorage(slot, p.key, p.src, p.bytes);
+      if (removed && removed !== slot && !newer(removed)) clearSaveMirror(removed);
+    }
+    return true;
+  } catch (e) {
+    saveError = String(e);
+    log(`  save store write FAILED for ${persistPending[0].key}: ${saveError}`);
+    return false;
+  } finally {
+    saveFlush = null;
   }
-  tx.onerror = () => log(`  save store write FAILED: ${tx.error}`);
+}
+function flushSaves() {
+  if (!saveFlush && persistPending.length) saveFlush = drainSaves();
+  return saveFlush || Promise.resolve(true);
 }
 function readSaves() {
   return new Promise((resolve, reject) => {
@@ -542,7 +582,7 @@ function readSaves() {
     tx.onabort = () => reject(tx.error || new Error('save read transaction aborted'));
   });
 }
-window.isaacSaveStats = () => ({ persisted, unlinked, pending: persistPending.length });
+window.isaacSaveStats = () => ({ persisted, unlinked, pending: persistPending.length, error: saveError });
 window.isaacSaveGuard = {
   isValidPersistentSave,
   persistentSaveSlot,
@@ -600,10 +640,10 @@ const cache = new Map(), inflight = new Map(), done = new Set();
 let jobs = [], ji = 0, budget = 0, held = 0, inflightBytes = 0, parallel = 4, prefetched = 0, ahead = 0;
 // Release 32: per-floor opportunistic prefetch state. stageKeys tracks cached
 // windows owned by the current floor (evicted first when a new floor arrives),
-// stageCtls holds AbortControllers for abortable in-flight stage fetches, and
+// inflight owns both speculative and promoted downloads and their decodes, and
 // recentByFile mirrors host_shims_fs.c's 32-slot per-file LRU so revisited
 // floors still prefetch windows that C evicted while skipping hot ones.
-const stageKeys = new Set(), stageCtls = new Map(), recentByFile = new Map();
+const stageKeys = new Set(), recentByFile = new Map();
 let stageJobs = [], sji = 0, stageBudget = 0, stageHeld = 0, stageInflightBytes = 0, stageParallel = 2, stageGen = 0;
 let stagePrefetched = 0, stageHits = 0, stageEvicted = 0, stageAborted = 0, stageSeen = false, urgentActive = 0;
 function markRecent(k) {
@@ -628,15 +668,22 @@ function emitStageStat() {
     aborted: stageAborted, heldBytes: stageHeld, cached: stageKeys.size,
     queued: Math.max(0, stageJobs.length - sji), budget: stageBudget, gen: stageGen } });
 }
+// Detach before abort: a demand for the same key may arrive before fetch
+// rejects, or a non-abortable decode may finish after a replacement starts.
+// Only the original completion releases its own byte reservation.
+function cancelSpeculation(key, entry) {
+  inflight.delete(key);
+  if (entry.job) stageAborted += 1;
+  if (entry.ctl) entry.ctl.abort();
+}
 function abortStageForUrgent() {
+  if (!stageInflightBytes) return;
   let changed = false;
-  for (const [k, entry] of Array.from(stageCtls.entries())) {
-    if ((inflight.get(k) | 0) > 0) continue;
-    stageCtls.delete(k);
-    stageAborted += 1;
+  for (const [k, entry] of inflight) {
+    if (!entry.job || entry.want) continue;
+    if (entry.gen === stageGen) stageJobs.splice(sji, 0, entry.job);
+    cancelSpeculation(k, entry);
     changed = true;
-    if (entry.gen === stageGen && entry.job) stageJobs.splice(sji, 0, entry.job);
-    try { entry.ctl.abort(); } catch (e2) { /* gone */ }
   }
   if (changed) emitStageStat();
 }
@@ -785,15 +832,15 @@ function addHelpers(n) {
   }
 }
 function start(key, url, len, why, want, stageJob) {
-  const isStage = why === 'stage', gen = stageGen;
-  const ctl = isStage && typeof AbortController !== 'undefined' ? new AbortController() : null;
-  if (ctl) stageCtls.set(key, { ctl, gen, job: stageJob || null });
-  inflight.set(key, want | 0); held += len; inflightBytes += len;
+  const isStage = why === 'stage';
+  const ctl = !want && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const entry = { want, ctl, job: stageJob, gen: stageGen };
+  inflight.set(key, entry); held += len; inflightBytes += len;
   if (isStage) { stageHeld += len; stageInflightBytes += len; }
   fetching += 1;
   let fetched = false;
   const landed = () => { if (!fetched) { fetched = true; fetching -= 1; pump(); } };
-  const isAborted = () => !!(ctl && ctl.signal.aborted);
+  const isAborted = () => inflight.get(key) !== entry;
   // round 70: a portable build points several windows at one large chunk and puts
   // the byte range in the fragment, which no server ever sees. A host that ignores
   // Range sends the whole chunk, so the body is cut to size here.
@@ -898,6 +945,7 @@ function start(key, url, len, why, want, stageJob) {
   const got = store && decodedState ? () => decodedHit(store, winFrom + winTake).then((hit) => (hit ? { hit } : tries())) : tries;
   got().then(async (buf) => {
     landed();
+    if (isAborted()) return null;
     if (buf && buf.hit) {
       // counted as the download it stands for, so the loading bar reads the same
       postMessage({ download: { url, from: want0, to: want1 + 1 } });
@@ -912,42 +960,56 @@ function start(key, url, len, why, want, stageJob) {
     // chunk's own start, then cut out the window
     else if (buf && want0 >= 0 && buf.byteLength > want1 - want0 + 1) buf = unscramble(buf, at >= 0 ? at - want0 : -1).slice(want0, want1 + 1);
     else if (buf && at >= 0) buf = unscramble(buf, at);
-    stageCtls.delete(key);
-    const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
+    return buf;
+  }).catch(() => null).then((buf) => {
+    landed();
+    held -= len; inflightBytes -= len;
+    if (isStage) { stageHeld -= len; stageInflightBytes -= len; }
+    if (isAborted()) { if (isStage) emitStageStat(); return; }
+    inflight.delete(key);
+    const w = entry.want;
     if (w) {
-      urgentActive = Math.max(0, urgentActive - 1);
+      urgentActive -= 1;
+      // A second caller can join an already promoted read. Clone only for
+      // additional consumers, then transfer the original to the first one.
+      if (entry.joined) for (const id of entry.joined) {
+        postMessage({ want: id, buf, hit: !!buf, stageHit: isStage && !!buf, pf: prefetched, ah: ahead });
+      }
+      if (!buf) {
+        postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+        return;
+      }
       done.add(key); markRecent(key);
       if (isStage) stageHits += 1;
-      postMessage({ want: w, buf, hit: why !== 'want', stageHit: isStage, pf: prefetched, ah: ahead }, buf ? [buf] : []);
+      postMessage({ want: w, buf, hit: why !== 'want', stageHit: isStage, pf: prefetched, ah: ahead }, [buf]);
       if (isStage) emitStageStat();
     } else if (isStage) {
-      if (buf && gen === stageGen && !isRecent(key) && !cache.has(key) && stageHeld + buf.byteLength <= stageBudget) {
+      if (buf && entry.gen === stageGen && !isRecent(key) && !cache.has(key) && stageHeld + buf.byteLength <= stageBudget) {
         cache.set(key, buf); stageKeys.add(key); held += buf.byteLength; stageHeld += buf.byteLength; stagePrefetched += 1;
       }
       emitStageStat();
-    } else if (buf && !done.has(key)) { cache.set(key, buf); held += buf.byteLength; if (why === 'trail') prefetched += 1; else ahead += 1; }
-  }).catch(() => {
-    landed();
-    stageCtls.delete(key);
-    const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
-    if (w) {
-      urgentActive = Math.max(0, urgentActive - 1);
-      postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+    } else if (buf && !done.has(key) && held + buf.byteLength <= budget) {
+      cache.set(key, buf); held += buf.byteLength;
+      if (why === 'trail') prefetched += 1; else ahead += 1;
     }
   }).finally(pump);
+}
+function fits(key, len) {
+  return Number.isSafeInteger(len) && len > 0 && held + len <= budget &&
+    !cache.has(key) && !inflight.has(key) && !done.has(key);
 }
 function pump() {
   while (fetching < parallel && ji < jobs.length && held < budget) {
     const [key, url, len] = jobs[ji++];
-    if (!cache.has(key) && !inflight.has(key) && !done.has(key)) start(key, url, len, 'trail', 0);
+    if (fits(key, len)) start(key, url, len, 'trail', 0);
   }
   // Stage-prefetch yields completely whenever an urgent engine read is active
   if (urgentActive > 0) return;
-  while (fetching < stageParallel && sji < stageJobs.length && stageHeld + stageJobs[sji][2] <= stageBudget) {
-    const job = stageJobs[sji++];
-    const [key, url, len] = job;
+  while (fetching < stageParallel && sji < stageJobs.length) {
+    const job = stageJobs[sji], [key, url, len] = job;
+    if (!Number.isSafeInteger(len) || len <= 0 || len > stageBudget) { sji++; continue; }
+    if (stageHeld + len > stageBudget) break;
+    sji++;
     if (!cache.has(key) && !inflight.has(key) && !isRecent(key)) start(key, url, len, 'stage', 0, job);
   }
 }
@@ -966,7 +1028,7 @@ onmessage = (e) => {
     return;
   }
   if (d.helpers) { addHelpers(d.helpers); return; }
-  if (d.jobs) { jobs = d.jobs; budget = d.budget; parallel = d.parallel; pump(); return; }
+  if (d.jobs) { jobs = d.jobs; ji = 0; budget = d.budget; parallel = d.parallel; pump(); return; }
   if (d.stagePrefetch) {
     stageSeen = true;
     stageGen += 1;
@@ -980,11 +1042,10 @@ onmessage = (e) => {
       if (b) { cache.delete(k); held = Math.max(0, held - b.byteLength); stageHeld = Math.max(0, stageHeld - b.byteLength); stageEvicted += 1; }
       stageKeys.delete(k);
     }
-    for (const [k, entry] of Array.from(stageCtls.entries())) {
-      if (keep.has(k) || (inflight.get(k) | 0) > 0) continue;
-      stageCtls.delete(k);
-      stageAborted += 1;
-      try { entry.ctl.abort(); } catch (e2) { /* gone */ }
+    for (const [k, entry] of inflight) {
+      if (!entry.job || entry.want) continue;
+      if (keep.has(k)) entry.gen = stageGen;
+      else cancelSpeculation(k, entry);
     }
     stageJobs = nextJobs;
     sji = 0;
@@ -996,8 +1057,14 @@ onmessage = (e) => {
     pump();
     return;
   }
-  if (d.clear) { stageKeys.clear(); stageHeld = stageInflightBytes; }
-  if (d.clear) { cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0; retiring = true; retireIdle(); return; }
+  if (d.clear) {
+    stageGen += 1; stageJobs = []; sji = 0;
+    stageKeys.clear(); stageHeld = stageInflightBytes;
+    cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0;
+    for (const [k, entry] of inflight) if (!entry.want) cancelSpeculation(k, entry);
+    retiring = true; retireIdle(); emitStageStat();
+    return;
+  }
   if (!d.want) return;
   const buf = cache.get(d.key);
   if (buf) {
@@ -1008,16 +1075,24 @@ onmessage = (e) => {
     postMessage({ want: d.want, buf, hit: true, stageHit: wasStage, pf: prefetched, ah: ahead }, [buf]);
     if (wasStage) emitStageStat();
   } else if (inflight.has(d.key)) {
-    stageCtls.delete(d.key);
-    urgentActive += 1;
-    inflight.set(d.key, d.want);
-    abortStageForUrgent();
+    const entry = inflight.get(d.key);
+    if (entry.want) {
+      if (!entry.joined) entry.joined = [];
+      entry.joined.push(d.want);
+    } else {
+      urgentActive += 1;
+      entry.want = d.want;
+      abortStageForUrgent();
+    }
   } else {
     urgentActive += 1;
     abortStageForUrgent();
     start(d.key, d.url, d.len, 'want', d.want);
   }
-  for (const [k, u, l] of d.ahead || []) if (fetching < parallel && held < budget && !cache.has(k) && !inflight.has(k) && !done.has(k)) start(k, u, l, 'ahead', 0);
+  if (d.ahead) for (const [k, u, l] of d.ahead) {
+    if (fetching >= parallel) break;
+    if (fits(k, l)) start(k, u, l, 'ahead', 0);
+  }
   pump();
 };
 `;
@@ -1027,10 +1102,22 @@ const revokeReaderUrl = () => { if (readerBlobUrl) { try { URL.revokeObjectURL(r
 // load. On a capped link (200 Mbit/s, the A/B) it competed with the boot's own
 // downloads and pushed the first frame from 6.5 s to 12-13 s; the windows it
 // serves are the title's, read after that frame anyway.
+// The module can cascade to 320 MiB or less even on a desktop. Do not
+// commit any helper isolates or speculative cache until that result is known.
+function readerLimits(tier) {
+  if (tier >= 2) return { tier, budget: 8 << 20, parallel: 2, runBytes: 0 };
+  if (tier === 1) return { tier, budget: 32 << 20, parallel: 2, runBytes: 4 << 20 };
+  return { tier, budget: READER_BUDGET, parallel: READER_PARALLEL, runBytes: 16 << 20 };
+}
+let readerPolicy;
 let trailJobs = null, trailArmed = false;
 const armTrail = (jobs) => {
+  if (runArmed) return;  // a late shipped boot trail must not restore the boot budget
   trailJobs = jobs;
-  if (trailArmed && reader && trailJobs && trailJobs.length) { reader.postMessage({ jobs: trailJobs, budget: READER_BUDGET, parallel: READER_PARALLEL }); trailJobs = null; }
+  if (trailArmed && reader && trailJobs?.length) {
+    reader.postMessage({ jobs: trailJobs, budget: readerPolicy.budget, parallel: readerPolicy.parallel });
+    trailJobs = null;
+  }
 };
 const pendingReads = new Map();                           // id -> { src, off, len, dst, resolve, t0 }
 const lazySizes = new Map();                              // src -> bytes (the instance index): read-ahead stops at a file's end
@@ -1079,7 +1166,7 @@ function startReader() {
   // round 96e: decoded Vorbis windows kept for the next visit, in a cache named
   // after the release's stream B (a portable build's base); ?wincache=0 keeps none
   const pdata = window.__isaacPortableData;
-  if (pdata && pdata.base && params.get('wincache') !== '0' && typeof caches !== 'undefined')
+  if (readerPolicy.tier < 2 && pdata && pdata.base && params.get('wincache') !== '0' && typeof caches !== 'undefined')
     w.postMessage({ decodedCache: { name: 'isaac-win-' + pdata.base, prefix: 'isaac-win-' } });
   // round 96: helpers decode the packed windows beside the reader (its source
   // above); ?decoders=0 keeps every decode on the reader, as rounds 56-95 did.
@@ -1088,12 +1175,10 @@ function startReader() {
   const asked = params.get('decoders'), cores = Number(navigator.hardwareConcurrency) || 2;
   const dmReader = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
   const uaReader = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-  const lowRamEnv = Number((cfg.ENV && cfg.ENV.ISAAC_LOW_RAM) || cfg.isaacEscalatedLowRam || 0);
-  const memCapLow = !!(typeof window !== 'undefined' && window.isaacWasmMemoryStats && window.isaacWasmMemoryStats.maximumMiB > 0 && window.isaacWasmMemoryStats.maximumMiB <= 320);
-  const noHelpers = lowRamEnv >= 2 || memCapLow || (dmReader > 0 && dmReader <= 2)
-    || (dmReader > 0 && dmReader <= 4 && /CrOS/i.test(uaReader));
-  const maxDecoders = noHelpers ? 0 : (dmReader > 0 && dmReader <= 4 ? 1 : 4);
-  const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(maxDecoders, cores - 2));
+  const noHelpers = readerPolicy.tier >= 2 || (dmReader > 0 && dmReader <= 4 && /CrOS/i.test(uaReader));
+  const maxDecoders = noHelpers ? 0 : (readerPolicy.tier === 1 || (dmReader > 0 && dmReader <= 4) ? 1 : 8);
+  const desired = asked !== null && asked !== '' ? Math.floor(Number(asked)) || 0 : Math.min(4, cores - 2);
+  const decoders = Math.max(0, Math.min(maxDecoders, desired));
   window.isaacReaderDecoders = decoders;
   if (decoders) w.postMessage({ helpers: decoders });
   trailKept = list.length;
@@ -1121,7 +1206,7 @@ function startReader() {
     }
     try { w.terminate(); } catch (e2) { /* gone */ }
   };
-  w.postMessage({ jobs: [], budget: READER_BUDGET, parallel: READER_PARALLEL });
+  w.postMessage({ jobs: [], budget: readerPolicy.budget, parallel: readerPolicy.parallel });
   if (jobs.length) armTrail(jobs);
   if (!list.length && params.get('trail') === '1') {
     // Shipped trails are opt-in: their speculative windows compete with cold
@@ -1184,13 +1269,16 @@ function armRunTrail() {
   let bytes = 0;
   for (const w of [...storedRunTrail(), ...(Array.isArray(hooks.runTrail) ? hooks.runTrail : [])]) {
     if (!Array.isArray(w) || w.length !== 3) continue;
-    const [src, off, len] = w, key = `${src}@${off}@${len}`, url = windowUrl(src, off, len);
-    if (seen.has(key) || !url || jobs.length >= RUN_TRAIL_MAX) continue;
+    const [src, off, len] = w;
+    if (jobs.length >= RUN_TRAIL_MAX || bytes >= readerPolicy.runBytes) break;
+    if (!Number.isSafeInteger(len) || len <= 0 || bytes + len > readerPolicy.runBytes) continue;
+    const key = `${src}@${off}@${len}`, url = windowUrl(src, off, len);
+    if (seen.has(key) || !url) continue;
     seen.add(key); jobs.push([key, url, len]); bytes += len;
   }
   // the boot's leftovers go (round 60's clear, early), the run's windows come in their place
   reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET + bytes });
-  if (jobs.length) reader.postMessage({ jobs, budget: READER_PLAY_BUDGET + bytes, parallel: READER_PARALLEL });
+  if (jobs.length) reader.postMessage({ jobs, budget: READER_PLAY_BUDGET + bytes, parallel: readerPolicy.parallel });
   runPrefetched = jobs.length;
 }
 let runPrefetched = 0;
@@ -1199,7 +1287,7 @@ window.isaacRunTrail = () => ({ recording: runRecording, recorded: runRecorded, 
 // Fired synchronously by host_preload.c (Module.isaacFloorHint) whenever a new
 // run or floor finishes populating its RoomDescriptor list. Never suspends JSPI,
 // never blocks Level::Init, evicts prior-floor prefetched buffers first, and
-// strictly respects navigator.deviceMemory budgets (Chromebook memcap=660 safe).
+// respects the effective Wasm and device memory budgets.
 // Release 34: key all persisted Stream B trails by Stream B identity so returning
 // visitors cleanly drop stale r14b window offsets when r34b ships.
 const TRAIL_STREAM_KEY = 'isaac-trail-stream';
@@ -1323,19 +1411,6 @@ window.isaacPreloadStats = () => {
     glDrip,
   };
 };
-// Issue #52: on low-RAM / mobile / ChromeOS devices, defer spawning the reader
-// Worker (and its V8 isolate) until after WebAssembly.Memory + Module(cfg) succeed.
-const deferReaderForLowRam = (() => {
-  try {
-    const p = params.get('ISAAC_LOW_RAM');
-    if (p === '0') return false;
-    if (p === '1' || p === '2') return true;
-    const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
-    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua);
-  } catch { return false; }
-})();
-if (!deferReaderForLowRam) startReader();
 window.addEventListener('pagehide', () => { flushSaves(); writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
 // Issue #47: JS-backed lazy ranged mod files keep unpacked mod assets outside
 // Wasm linear memory (0 bytes of Wasm malloc, 1 shared Uint8Array across both
@@ -1442,7 +1517,7 @@ cfg.isaacWantsFrame = (n) => {
   if (n === READER_CLEAR_FRAME && packedMods) packedMods.unpin();   // round 107 / R30: unpin eager packs without wiping hot decoded files
   // round 108: the boot's own reads are done: the rest of the packed mods comes in two at a time
   if (n === READER_CLEAR_FRAME && packedMods && packDownloader) packDownloader.pace(0);
-  if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
+  if (n === READER_CLEAR_FRAME && reader) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
   // Fallback release if Stream A was not already released before host boot
   if (n === READER_CLEAR_FRAME) releasePortableBoot();
   // the run's trail: fetched from here, recorded from here until the first run is
@@ -1772,13 +1847,14 @@ function releasePortableBoot() {
 let m;
 try {
   if (typeof hooks.prepareWasm === 'function') await hooks.prepareWasm(cfg);
+  readerPolicy = readerLimits(effectiveLowRamTier(params.get('ISAAC_LOW_RAM')));
   m = await Module(cfg);
 } catch (e) {
   log(`module instantiation failed: ${e.message}`);
   window.isaacDone = { error: `instantiate: ${e.message}` };
   throw e;
 }
-if (deferReaderForLowRam && !reader) startReader();
+startReader();
 
 // Round 87: the page can read guest memory, because in this port a guest VA IS
 // a wasm linear-memory address -- `isaac_g(va)` is the identity (isaac_host.h),
@@ -1968,13 +2044,17 @@ try {
     }
     const heal = [];
     const validSlots = new Set();
+    // A previously aborted write can be newer than a valid IDB primary.
+    // Keep it available for recovery without replacing committed progress.
+    const mirrors = readSaveMirrors();
+    const pendingSlots = new Set(mirrors.filter(mir => mir.pending).map(mir => mir.slot));
     // 1. Recover corrupt or missing primaries from rolling IDB backups
     for (const [k, item] of primaries) {
       const slot = persistentSaveSlot(k, item.src);
       if (!slot) continue;
       if (isValidPersistentSave(item.bytes)) {
         validSlots.add(slot);
-        mirrorSaveToLocalStorage(slot, k, item.src, item.bytes);
+        if (!pendingSlots.has(slot)) mirrorSaveToLocalStorage(slot, k, item.src, item.bytes);
       } else {
         const bak = backups.get(k);
         if (bak && isValidPersistentSave(bak.bytes)) {
@@ -1983,7 +2063,7 @@ try {
           primaries.set(k, fixed);
           validSlots.add(slot);
           heal.push(fixed);
-          mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+          if (!pendingSlots.has(slot)) mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
         } else {
           log(`  [saves] skipping corrupt ${k} (${item.bytes ? item.bytes.byteLength : 0} B) with no valid rolling backup`);
           primaries.delete(k);
@@ -1999,10 +2079,10 @@ try {
       primaries.set(origKey, fixed);
       validSlots.add(slot);
       heal.push(fixed);
-      mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+      if (!pendingSlots.has(slot)) mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
     }
     // 2. Recover missing slots from localStorage mirror (protects against origin IDB wipe)
-    for (const mir of readSaveMirrors()) {
+    for (const mir of mirrors) {
       if (validSlots.has(mir.slot)) continue;
       log(`  [saves] recovered slot ${mir.slot} (${mir.key}, ${mir.bytes.byteLength} B) from localStorage backup`);
       const fixed = { key: mir.key, src: mir.src || '', bytes: mir.bytes };

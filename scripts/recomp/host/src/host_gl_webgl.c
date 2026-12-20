@@ -51,9 +51,38 @@
 static int g_tex_band_mode = -1;
 static int g_gl_low_ram = -1;
 static uint32_t g_tex_uploads, g_tex_banded, g_tex_bands;
-/* round 118: the RGBA bytes handed to glTexImage2D with pixels, kept or uploaded (host_img_keep.c sizes an image by them) */
-static uint64_t g_tex_image_bytes;
+/* Image retention is charged once at submission, including deferred images.
+ * Track the RGBA equivalent separately from the source format and from
+ * actual transfers (which can occur much later, or widen RGB to RGBA). */
+static uint64_t g_tex_image_bytes, g_tex_rgba_bytes, g_tex_upload_bytes;
 uint64_t isaac_gl_tex_image_bytes(void) { return g_tex_image_bytes; }
+static uint32_t tex_bpp(uint32_t format, uint32_t type) {
+    switch (type) {
+    case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1: return 2u;
+    case GL_UNSIGNED_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_24_8:
+    case GL_UNSIGNED_INT_10F_11F_11F_REV: case GL_UNSIGNED_INT_5_9_9_9_REV: return 4u;
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8u;
+    }
+    uint32_t channels;
+    switch (format) {
+    case GL_RED: case GL_RED_INTEGER: case GL_DEPTH_COMPONENT:
+    case GL_LUMINANCE: case GL_ALPHA: channels = 1u; break;
+    case GL_RG: case GL_RG_INTEGER: case GL_LUMINANCE_ALPHA: channels = 2u; break;
+    case GL_RGB: case GL_RGB_INTEGER: channels = 3u; break;
+    default: channels = 4u; break;
+    }
+    switch (type) {
+    case GL_HALF_FLOAT: case GL_SHORT: case GL_UNSIGNED_SHORT: return channels * 2u;
+    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: return channels * 4u;
+    default: return channels;
+    }
+}
+static void tex_note_image(uint32_t w, uint32_t h, uint32_t format, uint32_t type) {
+    uint64_t pixels = (uint64_t)w * h;
+    g_tex_image_bytes += pixels * tex_bpp(format, type);
+    g_tex_rgba_bytes += pixels * 4u;
+}
 static int tex_band_mode(void) {
     if (g_tex_band_mode < 0) { const char *e = getenv("ISAAC_GL_TEX_BAND"); g_tex_band_mode = (e && *e == '0') ? 0 : 1; }
     return g_tex_band_mode;
@@ -496,6 +525,9 @@ void isaac_web_gl_report(void) {
     isaac_log("[isaac][gl] web backend: %u GL calls, %u GL errors, %u frames presented",
               g_gl_calls, g_gl_errors, g_present_count);
     isaac_glc_report();
+    isaac_log("[isaac][gl] texture bytes: %llu submitted (%llu RGBA equivalent), %llu transferred",
+              (unsigned long long)g_tex_image_bytes, (unsigned long long)g_tex_rgba_bytes,
+              (unsigned long long)g_tex_upload_bytes);
     isaac_log("[isaac][gl] texture uploads: %u, %u of them in bands of %u MB (%u bands)%s",
               g_tex_uploads, g_tex_banded, tex_band_bytes() >> 20, g_tex_bands, tex_band_mode() ? "" : " -- ISAAC_GL_TEX_BAND=0");
     isaac_log("[isaac][gl] redundant state calls skipped: useProgram %u, activeTexture %u, bindTexture %u, blend %u, viewport %u, "
@@ -529,8 +561,10 @@ void isaac_web_gl_report(void) {
  * which a kept texture gets its pixels, into whatever is bound on the active unit. */
 static void tex_upload(uint32_t target, uint32_t level, uint32_t ifmt, uint32_t w, uint32_t h,
                        uint32_t border, uint32_t format, uint32_t type, const uint8_t *px) {
-    uint32_t bpp = type != GL_UNSIGNED_BYTE ? 0u : format == GL_RGBA ? 4u : format == GL_RGB ? 3u :
-                   format == GL_LUMINANCE_ALPHA ? 2u : (format == GL_LUMINANCE || format == GL_ALPHA) ? 1u : 0u;
+    uint32_t bpp = tex_bpp(format, type);
+    if (px) g_tex_upload_bytes += (uint64_t)w * h * bpp;
+    if (type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_RGB &&
+        format != GL_LUMINANCE_ALPHA && format != GL_LUMINANCE && format != GL_ALPHA)) bpp = 0;
     const uint32_t band_bytes = tex_band_bytes();
     if (tex_band_mode() && px && bpp && w > 0 && h > 1 && (uint64_t)w * (uint64_t)h * bpp > (uint64_t)band_bytes) {
         uint32_t row = (w * bpp + 3u) & ~3u;
@@ -559,6 +593,7 @@ static void lazy_upload(uint32_t target, uint32_t level, uint32_t ifmt, uint32_t
     } else if (y == 0 && rows == h) {
         tex_upload(target, level, ifmt, w, h, border, format, type, px);
     } else {
+        g_tex_upload_bytes += (uint64_t)w * rows * tex_bpp(format, type);
         glTexSubImage2D(target, (GLint)level, 0, (GLint)y, (GLsizei)w, (GLsizei)rows, format, type, px);
         ++g_tex_bands;
     }
@@ -669,6 +704,7 @@ static void tex_sub_rgb_as_rgba(uint32_t name, uint32_t x, uint32_t y, uint32_t 
         isaac_gl_rgb_rows_to_rgba(px + (size_t)r * src_row, w, n, align, g_rgb_widen_buf);
         glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)x, (GLint)(y + r), (GLsizei)w, (GLsizei)n, GL_RGBA, GL_UNSIGNED_BYTE, g_rgb_widen_buf);
     }
+    g_tex_upload_bytes += (uint64_t)w * h * 4u;
     ++g_rgb_widened;
     if (!g_rgb_widen_logged) {
         g_rgb_widen_logged = 1;
@@ -1273,7 +1309,7 @@ GLFN(glTexImage2D) {
     isaac_glc_tex_image(A(0));
     isaac_glc_tex_shape(A(0), A(1), A(2), A(3), A(4));
     ++g_tex_uploads;
-    if (A(8)) g_tex_image_bytes += (uint64_t)A(3) * A(4) * 4u;
+    if (A(8)) tex_note_image(A(3), A(4), A(6), A(7));
     if (A(0) == GL_TEXTURE_2D) {
         uint32_t name = tex2d_bound();
         if (name) gls_fbo_att_drop_obj(1, name);
@@ -1323,6 +1359,7 @@ GLFN(glTexSubImage2D) {
             RET0;
         }
     }
+    if (A(8)) g_tex_upload_bytes += (uint64_t)A(4) * A(5) * tex_bpp(A(6), A(7));
     glTexSubImage2D(A(0), (GLint)A(1), (GLint)A(2), (GLint)A(3), (GLsizei)A(4), (GLsizei)A(5),
                     A(6), A(7), AP(8));
     RET0;

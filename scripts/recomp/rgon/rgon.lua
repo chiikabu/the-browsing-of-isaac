@@ -26,18 +26,24 @@ local call, cfn, obj, hook, f2i, i2f, log = B.call, B.cfn, B.obj, B.hook, B.f2i,
 -- a hook from a fault of anything else, and then which hook.
 do
   local only = B.env("ISAAC_RGON_HOOKS")
-  if only == "0" then
-    hook = function() end
-    log("ISAAC_RGON_HOOKS=0: no hook is armed; the callbacks that need one will not fire")
-  elseif only then
-    local ranges, arm_slot = {}, B.hook
+  if only then
+    local ranges = {}
     for a, b in only:gmatch("(%d+)%-(%d+)") do ranges[#ranges + 1] = { tonumber(a), tonumber(b) } end
-    hook = function(slot, before, after)
-      for _, r in ipairs(ranges) do
-        if slot >= r[1] and slot <= r[2] then return arm_slot(slot, before, after) end
+    local function restrict_slots(install)
+      return function(slot, ...)
+        for _, r in ipairs(ranges) do
+          if slot >= r[1] and slot <= r[2] then return install(slot, ...) end
+        end
       end
     end
-    log("ISAAC_RGON_HOOKS=" .. only .. ": only those hook slots are armed")
+    -- Either entry point can arm a lifted wrapper independently.
+    hook = restrict_slots(hook)
+    if B.hook_col_pre then B.hook_col_pre = restrict_slots(B.hook_col_pre) end
+    if only == "0" then
+      log("ISAAC_RGON_HOOKS=0: no hook is armed; the callbacks that need one will not fire")
+    else
+      log("ISAAC_RGON_HOOKS=" .. only .. ": only those hook slots are armed")
+    end
   end
 end
 local rawget, rawset, type, pairs, ipairs, getmetatable, tostring, select = rawget, rawset, type, pairs, ipairs, getmetatable, tostring, select
@@ -224,7 +230,7 @@ end
 -- How a hook fires its callback. api_callbacks.lua replaces the runner with one
 -- that follows REPENTOGON's rules (run_by_rule); without that part, the game's.
 local RunWithParam = Isaac.RunCallbackWithParam
-local run_by_rule
+local run_by_rule, wants_cb
 local function run(id, param, ...)
   return (run_by_rule or RunWithParam)(id, param, ...)
 end
@@ -235,22 +241,89 @@ local SLOT = {
   LevelSetStage = 6, MusicPlay = 7, MusicCrossfade = 8, SfxPlay = 9, GameEnd = 10,
 }
 local HOOKS = {}                -- slot -> { ids = {...}, before = f, after = f }
+local defer_disarm = {}         -- slot -> function(mark) -> bool (keep armed while in-flight)
 local function define(slot, ids, before, after)
   HOOKS[slot] = { ids = ids, before = before, after = after }
   for _, id in ipairs(ids) do if id ~= ALWAYS then R.Implemented[id] = true end end
 end
+local function arm_slot(slot)
+  local h = HOOKS[slot]
+  if not h then return end
+  local on = false
+  for _, id in ipairs(h.ids) do
+    if listening[id] then on = true break end
+  end
+  -- A PRE-only collision keeps both handlers available for C stack overflow.
+  -- Its empty POST filter normally prevents either from being called.
+  local defer = defer_disarm[slot]
+  if on or (defer and defer(true)) then
+    hook(slot, h.before, h.after)
+  else
+    hook(slot, nil, nil)
+  end
+end
 arm = function(changed)
   for slot, h in pairs(HOOKS) do
     local hit = changed == nil
-    local on = false
-    for _, id in ipairs(h.ids) do
-      if id == changed then hit = true end
-      if listening[id] then on = true end
+    if not hit then
+      for _, id in ipairs(h.ids) do
+        if id == changed then hit = true break end
+      end
     end
-    if hit then
-      if on then hook(slot, h.before, h.after) else hook(slot, nil, nil) end
+    if hit then arm_slot(slot) end
+  end
+end
+
+local function make_pool(slot)
+  local depth, in_pre, seq, slots, rearm_needed = 0, 0, 0, {}, false
+  defer_disarm[slot] = function(mark)
+    if depth > 0 or in_pre > 0 then
+      if mark then rearm_needed = true end
+      return true
+    end
+    return false
+  end
+  local function enter_pre() in_pre = in_pre + 1 end
+  local function leave_pre()
+    in_pre = in_pre - 1
+    if depth == 0 and in_pre == 0 and rearm_needed then
+      rearm_needed = false
+      arm_slot(slot)
     end
   end
+  local function push()
+    depth = depth + 1
+    seq = seq + 1
+    local f = slots[depth]
+    if not f then f = {} slots[depth] = f end
+    local tok = (seq << 16) | depth
+    f.tok = tok
+    return f, tok
+  end
+  local function pop(tok)
+    if mathtype(tok) ~= "integer" then return nil end
+    local d = tok & 0xffff
+    if d < 1 or d > depth then return nil end
+    local f = slots[d]
+    if not f or f.tok ~= tok then return nil end
+    local a1, a2, a3, a4, a5, a6, a7 = f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+    for i = depth, d, -1 do
+      local sf = slots[i]
+      if sf then
+        sf.tok = nil
+        sf[1], sf[2], sf[3], sf[4], sf[5], sf[6], sf[7] = nil, nil, nil, nil, nil, nil, nil
+      end
+    end
+    depth = d - 1
+    return a1, a2, a3, a4, a5, a6, a7
+  end
+  local function finish_rearm()
+    if depth == 0 and in_pre == 0 and rearm_needed then
+      rearm_needed = false
+      arm_slot(slot)
+    end
+  end
+  return enter_pre, leave_pre, push, pop, finish_rearm
 end
 
 local function bool_at(a) return r8(a) ~= 0 end
@@ -265,12 +338,11 @@ local function bool_at(a) return r8(a) ~= 0 end
 -- MC_POST_TRIGGER_COLLECTIBLE_ADDED (1053), round 109: (player, type, firstTime, wispOrInnate), param = type,
 --   after the item was added and before MC_POST_ADD_COLLECTIBLE, as REPENTOGON runs both from the end of its
 --   AddCollectible hook; wispOrInnate is false here (api_innate.lua fires it with true for an innate item)
-define(SLOT.AddCollectible, { 1004, 1005, 1053 }, function(self, esp)
-  local t, charge, first, slot, var = ri32(esp + 4), ri32(esp + 8), bool_at(esp + 12), ri32(esp + 16), ri32(esp + 20)
-  local player = wrap("EntityPlayer", self)
-  if listening[1004] then
+do
+  local ac_enter, ac_leave, ac_push, ac_pop, ac_rearm = make_pool(SLOT.AddCollectible)
+  local function ac_pre(esp, t, charge, first, slot, var, player)
     local res = run(1004, t, t, charge, first, slot, var, player)
-    if res == false then return true, 0, 0x18 end
+    if res == false then return false end
     if mathtype(res) == "integer" then
       t = res
     elseif type(res) == "table" then
@@ -281,21 +353,51 @@ define(SLOT.AddCollectible, { 1004, 1005, 1053 }, function(self, esp)
       if mathtype(res[5]) == "integer" then var = res[5] end
     end
     w32(esp + 4, t) w32(esp + 8, charge) w32(esp + 12, first and 1 or 0) w32(esp + 16, slot) w32(esp + 20, var)
+    return true, t, charge, first, slot, var
   end
-  return { t, charge, first, slot, var, player }
-end, function(self, esp, eax, a)
-  if not a then return end
-  if listening[1053] then run(1053, a[1], a[6], a[1], a[3], false) end
-  if listening[1005] then run(1005, a[1], a[1], a[2], a[3], a[4], a[5], a[6]) end
-end)
+  define(SLOT.AddCollectible, { 1004, 1005, 1053 }, function(self, esp)
+    local t, charge, first, slot, var = ri32(esp + 4), ri32(esp + 8), bool_at(esp + 12), ri32(esp + 16), ri32(esp + 20)
+    local player
+    if listening[1004] and (not wants_cb or wants_cb(1004, t)) then
+      player = wrap("EntityPlayer", self)
+      ac_enter()
+      local ok, keep, nt, nc, nf, ns, nv = pcall(ac_pre, esp, t, charge, first, slot, var, player)
+      if not ok then ac_leave() error(keep, 0) end
+      if keep == false then ac_leave() return true, 0, 0x18 end
+      t, charge, first, slot, var = nt, nc, nf, ns, nv
+      local f, tok = ac_push()
+      f[1], f[2], f[3], f[4], f[5], f[6] = t, charge, first, slot, var, player
+      ac_leave()
+      return tok
+    end
+    local f, tok = ac_push()
+    f[1], f[2], f[3], f[4], f[5], f[6] = t, charge, first, slot, var, player
+    return tok
+  end, function(self, esp, eax, tok)
+    local t, charge, first, slot, var, player = ac_pop(tok)
+    if t ~= nil then
+      local want_tca = listening[1053] and (not wants_cb or wants_cb(1053, t))
+      local want_post = listening[1005] and (not wants_cb or wants_cb(1005, t))
+      if want_tca or want_post then
+        player = player or wrap("EntityPlayer", self)
+        if want_tca then run(1053, t, player, t, first, false) end
+        if listening[1005] and (not wants_cb or wants_cb(1005, t)) then
+          run(1005, t, t, charge, first, slot, var, player)
+        end
+      end
+    end
+    ac_rearm()
+  end)
+end
 
 -- MC_PRE_ADD_TRINKET (1014)
 -- Entity_Player::AddTrinket(trinket, firstTime), thiscall, ret 8 -- 0x00771d30 (reg, asm)
 -- (player, trinket, firstTime), param = trinket
 --   -> false: not added; an integer: that trinket; a table {trinket, firstTime}
 define(SLOT.AddTrinket, { 1014 }, function(self, esp)
-  local t, first = ri32(esp + 4), bool_at(esp + 8)
-  if t <= 0 then return end
+  local t = ri32(esp + 4)
+  if t <= 0 or (wants_cb and not wants_cb(1014, t)) then return end
+  local first = bool_at(esp + 8)
   local res = run(1014, t, wrap("EntityPlayer", self), t, first)
   if res == false then return true, 0, 8 end
   if mathtype(res) == "integer" then
@@ -312,24 +414,46 @@ end, nil)
 -- before: (pickup, type, variant, subType, keepPrice, keepSeed, ignoreModifiers), no param
 --   -> false: no morph; a table of 3 {type, variant, subType} or of all 6
 -- after:  (pickup, the type, variant and subType it had BEFORE, keepPrice, keepSeed, ignoreModifiers)
-define(SLOT.PickupMorph, { 1213, 1215 }, function(self, esp)
-  local pickup = wrap("EntityPickup", self)
-  local keep = { bool_at(esp + 16), bool_at(esp + 20), bool_at(esp + 24) }
-  local was = { pickup.Type, pickup.Variant, pickup.SubType }
-  if listening[1213] then
-    local res = run(1213, nil, pickup, ri32(esp + 4), ri32(esp + 8), ri32(esp + 12), keep[1], keep[2], keep[3])
-    if res == false then return true, 0, 0x18 end
+do
+  local pm_enter, pm_leave, pm_push, pm_pop, pm_rearm = make_pool(SLOT.PickupMorph)
+  local function pm_pre(esp, pickup, kp, ks, im)
+    local res = run(1213, nil, pickup, ri32(esp + 4), ri32(esp + 8), ri32(esp + 12), kp, ks, im)
+    if res == false then return false end
     if type(res) == "table" and (#res == 3 or #res == 6) then
       for i = 1, 3 do if mathtype(res[i]) == "integer" then w32(esp + 4 * i, res[i]) end end
       if #res == 6 then
         for i = 4, 6 do if type(res[i]) == "boolean" then w32(esp + 4 * i, res[i] and 1 or 0) end end
       end
     end
+    return true
   end
-  return { pickup, was[1], was[2], was[3], keep[1], keep[2], keep[3] }
-end, function(self, esp, eax, a)
-  if a and listening[1215] then run(1215, nil, a[1], a[2], a[3], a[4], a[5], a[6], a[7]) end
-end)
+  define(SLOT.PickupMorph, { 1213, 1215 }, function(self, esp)
+    local kp, ks, im = bool_at(esp + 16), bool_at(esp + 20), bool_at(esp + 24)
+    local pickup
+    if listening[1213] then
+      pickup = wrap("EntityPickup", self)
+      pm_enter()
+      local ok, keep = pcall(pm_pre, esp, pickup, kp, ks, im)
+      if not ok then pm_leave() error(keep, 0) end
+      if keep == false then pm_leave() return true, 0, 0x18 end
+      -- Capture BEFORE fields after PRE returns (immediately before super), signed 32-bit
+      local f, tok = pm_push()
+      f[1], f[2], f[3], f[4], f[5], f[6], f[7] = pickup, ri32(self + 0x28), ri32(self + 0x2c), ri32(self + 0x30), kp, ks, im
+      pm_leave()
+      return tok
+    end
+    local f, tok = pm_push()
+    f[1], f[2], f[3], f[4], f[5], f[6], f[7] = pickup, ri32(self + 0x28), ri32(self + 0x2c), ri32(self + 0x30), kp, ks, im
+    return tok
+  end, function(self, esp, eax, tok)
+    local pickup, wt, wv, ws, kp, ks, im = pm_pop(tok)
+    if wt ~= nil and listening[1215] then
+      pickup = pickup or wrap("EntityPickup", self)
+      run(1215, nil, pickup, wt, wv, ws, kp, ks, im)
+    end
+    pm_rearm()
+  end)
+end
 
 -- MC_HUD_RENDER (1022) before the HUD is drawn, MC_POST_HUD_RENDER (1024) after
 -- HUD::Render(), thiscall, plain ret -- 0x009a3eb0 (reg, asm)
@@ -345,20 +469,41 @@ define(SLOT.HudPostUpdate, { 1021 }, function() run(1021, nil) end, nil)
 -- SFXManager::Play(id, volume, frameDelay, loop, pitch, pan), thiscall, ret 0x18 -- 0x0092dc30 (reg, asm)
 -- (id, volume, frameDelay, loop, pitch, pan), param = id
 --   before -> false: silence; a table of all six: those instead
-define(SLOT.SfxPlay, { 1030, 1031 }, function(self, esp)
-  local id, vol, delay, loop, pitch, pan = ri32(esp + 4), rf32(esp + 8), ri32(esp + 12), bool_at(esp + 16), rf32(esp + 20), rf32(esp + 24)
-  if listening[1030] then
+do
+  local sfx_enter, sfx_leave, sfx_push, sfx_pop, sfx_rearm = make_pool(SLOT.SfxPlay)
+  local function sfx_pre(esp, id, vol, delay, loop, pitch, pan)
     local res = run(1030, id, id, vol, delay, loop, pitch, pan)
-    if res == false then return true, 0, 0x18 end
+    if res == false then return false end
     if type(res) == "table" and #res == 6 then
       id, vol, delay, loop, pitch, pan = res[1] // 1, res[2] + 0.0, res[3] // 1, res[4] and true or false, res[5] + 0.0, res[6] + 0.0
       w32(esp + 4, id) wf32(esp + 8, vol) w32(esp + 12, delay) w32(esp + 16, loop and 1 or 0) wf32(esp + 20, pitch) wf32(esp + 24, pan)
     end
+    return true, id, vol, delay, loop, pitch, pan
   end
-  return { id, vol, delay, loop, pitch, pan }
-end, function(self, esp, eax, a)
-  if a and listening[1031] then run(1031, a[1], a[1], a[2], a[3], a[4], a[5], a[6]) end
-end)
+  define(SLOT.SfxPlay, { 1030, 1031 }, function(self, esp)
+    local id, vol, delay, loop, pitch, pan = ri32(esp + 4), rf32(esp + 8), ri32(esp + 12), bool_at(esp + 16), rf32(esp + 20), rf32(esp + 24)
+    if listening[1030] and (not wants_cb or wants_cb(1030, id)) then
+      sfx_enter()
+      local ok, keep, nid, nv, nd, nl, np, npan = pcall(sfx_pre, esp, id, vol, delay, loop, pitch, pan)
+      if not ok then sfx_leave() error(keep, 0) end
+      if keep == false then sfx_leave() return true, 0, 0x18 end
+      id, vol, delay, loop, pitch, pan = nid, nv, nd, nl, np, npan
+      local f, tok = sfx_push()
+      f[1], f[2], f[3], f[4], f[5], f[6] = id, vol, delay, loop, pitch, pan
+      sfx_leave()
+      return tok
+    end
+    local f, tok = sfx_push()
+    f[1], f[2], f[3], f[4], f[5], f[6] = id, vol, delay, loop, pitch, pan
+    return tok
+  end, function(self, esp, eax, tok)
+    local id, vol, delay, loop, pitch, pan = sfx_pop(tok)
+    if id ~= nil and listening[1031] and (not wants_cb or wants_cb(1031, id)) then
+      run(1031, id, id, vol, delay, loop, pitch, pan)
+    end
+    sfx_rearm()
+  end)
+end
 
 -- MC_PRE_MUSIC_PLAY (1034)
 -- MusicManager::Play(id, volume) 0x007e1d50, ::Crossfade(id, fadeRate) 0x007e1e70, thiscall, ret 8 (reg, asm)
@@ -545,52 +690,98 @@ do
   PM.GetPlayers = players
   function PM.GetNumPlayers() return Game():GetNumPlayers() end
   function PM.GetPlayer(i) return Game():GetPlayer(i or 0) end
-  function PM.FirstCollectibleOwner(id, rng, lazarusShared)
-    for _, p in ipairs(players()) do if p:HasCollectible(id, true) then return p end end
-    return nil
-  end
-  function PM.AnyoneHasCollectible(id)
-    for _, p in ipairs(players()) do if p:HasCollectible(id) then return true end end
-    return false
-  end
-  function PM.FirstTrinketOwner(id, rng, lazarusShared)
-    for _, p in ipairs(players()) do if p:HasTrinket(id, true) then return p end end
-    return nil
-  end
-  function PM.AnyoneHasTrinket(id)
-    for _, p in ipairs(players()) do if p:HasTrinket(id) then return true end end
-    return false
-  end
-  function PM.GetNumCollectibles(id)
-    local n = 0
-    for _, p in ipairs(players()) do n = n + p:GetCollectibleNum(id) end
+  local snap_buf, snap_busy = {}, false
+  local function fill_snap(g, out, n)
+    for i = 0, n - 1 do
+      if i >= g:GetNumPlayers() then return i end
+      out[i + 1] = g:GetPlayer(i)
+    end
     return n
   end
-  function PM.GetTotalTrinketMultiplier(id)
-    local n = 0
-    for _, p in ipairs(players()) do n = n + p:GetTrinketMultiplier(id) end
-    return n
+  local function snap_done(out, n, is_buf)
+    for i = 1, n do out[i] = nil end
+    if is_buf then snap_busy = false end
   end
-  function PM.FirstPlayerByType(playerType)
-    for _, p in ipairs(players()) do if p:GetPlayerType() == playerType then return p end end
+  local function run_on_players(fn, a)
+    local g = Game()
+    local n = g:GetNumPlayers()
+    local out, is_buf
+    if snap_busy then
+      out, is_buf = {}, false
+    else
+      snap_busy = true
+      out, is_buf = snap_buf, true
+    end
+    local ok, filled = pcall(fill_snap, g, out, n)
+    local res
+    if ok then ok, res = pcall(fn, out, filled, a) else res = filled end
+    snap_done(out, n, is_buf)
+    if not ok then error(res, 0) end
+    return res
+  end
+  local function q_first_col(out, n, id)
+    for i = 1, n do local p = out[i] if p and p:HasCollectible(id, true) then return p end end
     return nil
   end
+  local function q_any_col(out, n, id)
+    for i = 1, n do local p = out[i] if p and p:HasCollectible(id) then return true end end
+    return false
+  end
+  local function q_first_tri(out, n, id)
+    for i = 1, n do local p = out[i] if p and p:HasTrinket(id, true) then return p end end
+    return nil
+  end
+  local function q_any_tri(out, n, id)
+    for i = 1, n do local p = out[i] if p and p:HasTrinket(id) then return true end end
+    return false
+  end
+  local function q_num_col(out, n, id)
+    local total = 0
+    for i = 1, n do local p = out[i] if p then total = total + p:GetCollectibleNum(id) end end
+    return total
+  end
+  local function q_tri_mult(out, n, id)
+    local total = 0
+    for i = 1, n do local p = out[i] if p then total = total + p:GetTrinketMultiplier(id) end end
+    return total
+  end
+  local function q_first_type(out, n, playerType)
+    for i = 1, n do local p = out[i] if p and p:GetPlayerType() == playerType then return p end end
+    return nil
+  end
+  local function q_birthright(out, n, playerType)
+    for i = 1, n do
+      local p = out[i]
+      if p and p:GetPlayerType() == playerType and p:HasCollectible(CollectibleType.COLLECTIBLE_BIRTHRIGHT) then return true end
+    end
+    return false
+  end
+  local function q_is_coop(out, n)
+    if n <= 1 then return false end
+    local has_first, first_c = false, nil
+    for i = 1, n do
+      local p = out[i]
+      if p and p.Parent == nil then
+        local c = p.ControllerIndex
+        if not has_first then
+          has_first, first_c = true, c
+        elseif c ~= first_c then
+          return true
+        end
+      end
+    end
+    return false
+  end
+  function PM.FirstCollectibleOwner(id, rng, lazarusShared) return run_on_players(q_first_col, id) end
+  function PM.AnyoneHasCollectible(id) return run_on_players(q_any_col, id) end
+  function PM.FirstTrinketOwner(id, rng, lazarusShared) return run_on_players(q_first_tri, id) end
+  function PM.AnyoneHasTrinket(id) return run_on_players(q_any_tri, id) end
+  function PM.GetNumCollectibles(id) return run_on_players(q_num_col, id) end
+  function PM.GetTotalTrinketMultiplier(id) return run_on_players(q_tri_mult, id) end
+  function PM.FirstPlayerByType(playerType) return run_on_players(q_first_type, playerType) end
   function PM.AnyoneIsPlayerType(playerType) return PM.FirstPlayerByType(playerType) ~= nil end
-  function PM.AnyPlayerTypeHasBirthright(playerType)
-    for _, p in ipairs(players()) do
-      if p:GetPlayerType() == playerType and p:HasCollectible(CollectibleType.COLLECTIBLE_BIRTHRIGHT) then return true end
-    end
-    return false
-  end
-  function PM.IsCoopPlay()
-    local seen = {}
-    local n = 0
-    for _, p in ipairs(players()) do
-      local c = p.ControllerIndex
-      if p.Parent == nil and not seen[c] then seen[c] = true n = n + 1 end
-    end
-    return n > 1
-  end
+  function PM.AnyPlayerTypeHasBirthright(playerType) return run_on_players(q_birthright, playerType) end
+  function PM.IsCoopPlay() return run_on_players(q_is_coop) end
   if rawget(_G, "PlayerManager") == nil then
     rawset(_G, "PlayerManager", PM)
     for k in pairs(PM) do R.Implemented["PlayerManager." .. k] = true end
@@ -606,7 +797,9 @@ local T = {
   B = B, R = R, VA = VA, CLASS = CLASS, SLOT = SLOT, HOOKS = HOOKS, listening = listening,
   method = method, static = static, property = property, wrap = wrap, this = this, vt_ptr = vt_ptr,
   define = define, run = run, class_tables = class_tables, bool_at = bool_at, ALWAYS = ALWAYS,
-  rearm = function() arm(nil) end,
+  defer_disarm = defer_disarm,
+  rearm = function(changed) arm(changed) end,
+  rearm_slot = arm_slot,
 }
 for _, part in ipairs({ "api_callbacks.lua", "api_lua.lua", "api_data.lua", "api_objects.lua", "api_game.lua", "api_player.lua", "api_sprite.lua", "api_misc.lua", "api_more.lua", "api_innate.lua", "api_extra.lua", "api_hooks.lua" }) do
   local chunk, why = B.load(part)
@@ -617,6 +810,7 @@ for _, part in ipairs({ "api_callbacks.lua", "api_lua.lua", "api_data.lua", "api
     log(part .. " did not load: " .. tostring(why))
   end
   if T.run ~= run then run_by_rule = T.run end
+  if T.wants then wants_cb = T.wants end
 end
 arm(nil)
 

@@ -40,6 +40,74 @@ local chains = {}               -- slot -> { ids = {}, list = { {ids, before, af
 local slot_filter = {}          -- slot -> { off = offset, ids = { ... } } (C-side pre-filter)
 local id_to_slots = {}          -- callback id -> { slot, ... }
 local cbfilter_on = B.hook_filter ~= nil and B.env("ISAAC_RGON_CBFILTER") ~= "0"
+local col_c_on = cbfilter_on and B.hook_col_pre ~= nil and B.col_c_depth ~= nil
+                 and B.col_c_take ~= nil and B.col_c_set ~= nil
+
+local DEFAULT_META = T.DEFAULT_META or getmetatable(GetCallbacks(ModCallbacks.MC_POST_UPDATE, true))
+local DEFAULT_MATCH = T.DEFAULT_MATCH or (DEFAULT_META and rawget(DEFAULT_META, "__matchParams"))
+
+local function is_default_list(list)
+  if DEFAULT_MATCH == nil then return false end
+  local mt = getmetatable(list)
+  return mt == DEFAULT_META and mt.__matchParams == DEFAULT_MATCH
+end
+
+local function scan_list(list)
+  if not is_default_list(list) then
+    -- Custom __matchParams: conservative — treat any non-empty list as matching.
+    local has = list[1] ~= nil
+    return has, has, {}, false
+  end
+  local any, has, set = false, false, {}
+  local i = 0
+  while true do
+    i = i + 1
+    local cb = list[i]
+    if cb == nil then break end
+    has = true
+    local p = cb.Param
+    if p == nil or p == -1 or p == false then
+      any = true
+    elseif p == p then
+      set[p] = true
+    end
+  end
+  return any, has, set, true
+end
+
+local function scan_id_into(id, set)
+  local list = GetCallbacks(id, false)
+  if not is_default_list(list) then return list[1] ~= nil end
+  local j = 0
+  while true do
+    j = j + 1
+    local cb = list[j]
+    if cb == nil then break end
+    local p = cb.Param
+    if p == nil or p == -1 or p == false then return true end
+    if p == p then set[p] = true end
+  end
+  return false
+end
+
+-- The engine still runs PRE when the wrapper filter misses. Keep any
+-- physical overrides it discovered alongside the current registrations.
+-- Only the legacy bridge needs PRE interest in the Lua wrapper filter.
+local function sync_col_pre(info, off, post_params)
+  if not info.pre_active then
+    if col_c_on then B.hook_col_pre(info.slot) end
+    return false
+  end
+  local params = col_c_on and {} or post_params
+  local unkeyed = info.any_param or info.all
+  local all = scan_id_into(info.pre, params) or unkeyed
+  if info.params then
+    for param in pairs(info.params) do params[param] = true end
+  end
+  if not col_c_on then return all end
+  B.hook_col_pre(info.slot, info.pre, unkeyed and 0xffffffff or off, all, params)
+  return false
+end
 
 local function sync_slot(slot)
   local f = slot_filter[slot]
@@ -48,19 +116,13 @@ local function sync_slot(slot)
   for i = 1, #f.ids do
     local id = f.ids[i]
     if id ~= T.ALWAYS and listening[id] then
-      local list = GetCallbacks(id)
-      for j = 1, #list do
-        local p = list[j].Param
-        if p == nil or p == -1 or p == false then any = true break end
-        set[p] = true
-      end
-      if any then break end
+      if scan_id_into(id, set) then any = true break end
     end
   end
-  if not any and f.extra then
-    if f.extra.all then any = true
-    else for p in pairs(f.extra.params) do set[p] = true end end
+  if not any and f.any_if_id and listening[f.any_if_id] then
+    if GetCallbacks(f.any_if_id, false)[1] ~= nil then any = true end
   end
+  if f.collision and sync_col_pre(f.collision, f.off, set) then any = true end
   B.hook_filter(slot, f.off, any, set)
 end
 local function sync_id(id)
@@ -110,14 +172,14 @@ local function install()
             if a ~= nil then kept = kept or {} kept[i] = a end
           end
         end
-        return kept or false
+        return kept
       end
       after = function(self, esp, eax, kept)
         local out
         for i = 1, #list do
           local h = list[i]
           if h.after and any_listening(h.ids) then
-            local v = h.after(self, esp, out or eax, kept and kept[i] or nil)
+            local v = h.after(self, esp, out or eax, kept and kept[i])
             if v ~= nil then out = v end
           end
         end
@@ -143,10 +205,16 @@ local function install()
         B.hook_post_if_kept(slot, true)
       end
       if opts.filter_off ~= nil and cbfilter_on then
-        slot_filter[slot] = { off = opts.filter_off, ids = c.ids, extra = opts.extra_filter }
+        slot_filter[slot] = { off = opts.filter_off, ids = c.ids, collision = opts.collision, any_if_id = opts.any_if_id }
         for _, id in ipairs(c.ids) do
           local sl = id_to_slots[id]
           if not sl then sl = {} id_to_slots[id] = sl end
+          sl[#sl + 1] = slot
+        end
+        if opts.collision and opts.collision.pre ~= nil then
+          local pre_id = opts.collision.pre
+          local sl = id_to_slots[pre_id]
+          if not sl then sl = {} id_to_slots[pre_id] = sl end
           sl[#sl + 1] = slot
         end
       end
@@ -161,52 +229,147 @@ end
 -- before any Lua object is made the handler asks whether a function is
 -- registered for this entity's variant at all. The answer is cached until a
 -- callback is added or removed.
-local version = 0
+local interest_epoch = 0
+local interest_gen = {}
+local interest = {}
+local PRE_COLLISION = {}
+local function update_pre_collision(id)
+  local info = id ~= nil and PRE_COLLISION[id] or nil
+  if not info or not info.slot then return end
+  local active = GetCallbacks(id, false)[1] ~= nil
+  if info.pre_active ~= active then
+    info.pre_active = active
+    if not active then info.armed, info.all, info.params = false, false, nil end
+    if T.rearm_slot then T.rearm_slot(info.slot) else T.rearm() end
+  end
+end
+local function update_all_pre_collisions()
+  for id in pairs(PRE_COLLISION) do update_pre_collision(id) end
+end
+local function invalidate_id(id)
+  if id == nil then
+    interest_epoch = interest_epoch + 1
+  else
+    interest_gen[id] = (interest_gen[id] or 0) + 1
+    interest[id] = nil
+  end
+end
+local function refresh(id)
+  invalidate_id(id)
+  if id ~= nil then update_pre_collision(id) else update_all_pre_collisions() end
+  if cbfilter_on then
+    if id ~= nil then sync_id(id) else sync_all_filters() end
+  end
+end
 do
-  local function after_cb(id, ...) if cbfilter_on then sync_id(id) end return ... end
-  local function after_all(...) if cbfilter_on then sync_all_filters() end return ... end
+  local function finish_cb(id, ok, ...)
+    refresh(id)
+    if not ok then error((...), 0) end
+    return ...
+  end
+  local function finish_all(ok, ...)
+    refresh(nil)
+    if not ok then error((...), 0) end
+    return ...
+  end
   local add, remove = Isaac.AddPriorityCallback, Isaac.RemoveCallback
-  rawset(Isaac, "AddPriorityCallback", function(...)
-    version = version + 1
-    return after_cb(select(2, ...), add(...))
-  end)
-  rawset(Isaac, "RemoveCallback", function(...)
-    version = version + 1
-    return after_cb(select(2, ...), remove(...))
-  end)
+  if type(add) == "function" then
+    rawset(Isaac, "AddPriorityCallback", function(...)
+      local id = select(2, ...)
+      invalidate_id(id)
+      return finish_cb(id, pcall(add, ...))
+    end)
+  end
+  local add_cb = rawget(Isaac, "AddCallback")
+  if type(add_cb) == "function" then
+    rawset(Isaac, "AddCallback", function(...)
+      local id = select(2, ...)
+      invalidate_id(id)
+      return finish_cb(id, pcall(add_cb, ...))
+    end)
+  end
+  if type(remove) == "function" then
+    rawset(Isaac, "RemoveCallback", function(...)
+      local id = select(2, ...)
+      invalidate_id(id)
+      return finish_cb(id, pcall(remove, ...))
+    end)
+  end
   local set_state = Isaac.SetBuiltInCallbackState
   if type(set_state) == "function" then
     rawset(Isaac, "SetBuiltInCallbackState", function(id, on_flag)
       local r = set_state(id, on_flag)
-      if cbfilter_on then sync_id(id) end
+      refresh(id)
       return r
     end)
   end
   local unload = rawget(_G, "_UnloadMod")
   if type(unload) == "function" then
     rawset(_G, "_UnloadMod", function(...)
-      version = version + 1
-      return after_all(unload(...))
+      invalidate_id(nil)
+      return finish_all(pcall(unload, ...))
     end)
   end
-  T.on_list_mutated = function()
-    version = version + 1
-    if cbfilter_on then sync_all_filters() end
-  end
+  T.on_list_mutated = function(_, id) refresh(id) end
 end
-local interest = {}
+local function interest_changed(old_c, any, has, set, exact)
+  if old_c.any ~= any or old_c.has ~= has or old_c.exact ~= exact then return true end
+  for k, v in pairs(set) do if old_c.set[k] ~= v then return true end end
+  for k, v in pairs(old_c.set) do if set[k] ~= v then return true end end
+  return false
+end
+local WANTS_AUDIT = 256
 local function wants(id, param)
-  if not listening[id] then return false end
-  local c = interest[id]
-  if not c or c.v ~= version then
-    c = { v = version, any = false, set = {} }
-    for _, cb in ipairs(GetCallbacks(id)) do
-      local p = cb.Param
-      if p == nil or p == -1 or p == false then c.any = true else c.set[p] = true end
-    end
-    interest[id] = c
+  if not listening[id] then
+    -- Vanilla PRE ids are registered with the engine, outside listening[].
+    local info = PRE_COLLISION[id]
+    if not info or not info.pre_active then return false end
   end
-  return c.any or c.set[param] == true
+  local c = interest[id]
+  local g = interest_gen[id] or 0
+  if not c or c.e ~= interest_epoch or c.g ~= g or (c.exact and not is_default_list(c.list)) then
+    local list = GetCallbacks(id)
+    local any, has, set, exact = scan_list(list)
+    if c and c.exact and not exact and cbfilter_on then sync_id(id) end
+    c = { e = interest_epoch, g = g, list = list, any = any, has = has, set = set, exact = exact, neg = 0 }
+    interest[id] = c
+  elseif not c.exact then
+    if is_default_list(c.list) then
+      local any, has, set, exact = scan_list(c.list)
+      c = { e = interest_epoch, g = g, list = c.list, any = any, has = has, set = set, exact = exact, neg = 0 }
+      interest[id] = c
+    else
+      return c.list[1] ~= nil
+    end
+  end
+  if not c.exact then return c.has end
+  local hit
+  if param == nil or param == -1 or param == false then
+    hit = c.has
+  elseif param ~= param then
+    hit = c.any
+  else
+    hit = c.any or c.set[param] == true
+  end
+  if hit then return true end
+  local neg = c.neg + 1
+  if neg >= WANTS_AUDIT then
+    local list = GetCallbacks(id)
+    local any, has, set, exact = scan_list(list)
+    local changed = interest_changed(c, any, has, set, exact)
+    c = { e = interest_epoch, g = g, list = list, any = any, has = has, set = set, exact = exact, neg = 0 }
+    interest[id] = c
+    if changed then
+      if T.invalidate_list then T.invalidate_list(list) end
+      if cbfilter_on then sync_id(id) end
+    end
+    if not exact then return has end
+    if param == nil or param == -1 or param == false then return has end
+    if param ~= param then return any end
+    return any or set[param] == true
+  end
+  c.neg = neg
+  return false
 end
 T.wants = wants
 
@@ -283,11 +446,13 @@ end
 R.Extras.Misc.DecodePreCollision = decode_pre_collision
 
 -- Per-call stack for active HandleCollision frames (re-entrancy safe for nested
--- ForceCollide / secondary collisions). Filled by HandleCollision's before-hook
--- and updated by T.engine_callback for the matching (pre-id, self).
-local col_depth = 0
+-- ForceCollide / secondary collisions, including identical `self`). Each before
+-- pushes a unique packed frame token `(seq << 16) | d` with zero table
+-- allocation; after pops and clears strictly through that token's depth.
+local col_depth, col_seq = 0, 0
 local col_self, col_pre, col_answered, col_override = {}, {}, {}, {}
-local PRE_COLLISION = {}
+local col_tok, col_want_post, col_collider, col_low, col_info = {}, {}, {}, {}, {}
+local col_param, col_consumed, col_c_depth_at = {}, {}, {}
 
 for _, c in ipairs(CLASSES) do
   local zhl, cls, up, rd, col, pat, pre = c[1], c[2], c[3], c[4], c[5], c[6], c[7]
@@ -321,37 +486,88 @@ for _, c in ipairs(CLASSES) do
     if type(hs) == "string" then hs = SLOTS[hs] end
     local info = {
       slot = hs and hs[1] or nil,
-      all = false,
-      params = {},
+      pre = pre,
+      pre_active = false,
       armed = false,
+      all = false,
+      inflight = 0,
+      rearm_needed = false,
       any_param = (pre == M.MC_PRE_KNIFE_COLLISION),
     }
     if pre then PRE_COLLISION[pre] = info end
+    if info.slot and T.defer_disarm then
+      T.defer_disarm[info.slot] = function(mark)
+        if info.inflight > 0 then
+          if mark then info.rearm_needed = true end
+          return true
+        end
+        return info.pre_active == true
+      end
+    end
     on(zhl .. "::HandleCollision", { col }, function(self, esp)
       local param = r32(self + pat)
       local want_post = wants(col, param)
-      local want_ov = info.armed and (info.all or info.params[param] == true)
-      if not want_post and not want_ov then return end
+      if not want_post and not (info.pre_active and (info.any_param or wants(pre, param)
+          or info.all or (info.params and info.params[param]))) then return end
       local d = col_depth + 1
+      col_seq = col_seq == 0x1fff and 1 or col_seq + 1  -- 13 bits above the 16-bit depth
+      local tok = (col_seq << 16) | d
       col_depth = d
+      info.inflight = info.inflight + 1
       col_self[d], col_pre[d], col_answered[d], col_override[d] = self, pre, false, nil
-      if want_post then return { r32(esp + 4), bool_at(esp + 8) } end
-      return false
-    end, function(self, esp, eax, a)
-      if a == nil then return end
-      local answered, ov = false, nil
-      local d = col_depth
-      while d > 0 and col_self[d] ~= self do d = d - 1 end
-      if d > 0 then
-        answered, ov = col_answered[d], col_override[d]
-        col_depth = d - 1
+      col_tok[d], col_want_post[d], col_info[d] = tok, want_post, info
+      col_param[d], col_consumed[d] = param, false
+      if col_c_on then col_c_depth_at[d] = B.col_c_depth() end
+      if want_post then
+        col_collider[d], col_low[d] = r32(esp + 4), bool_at(esp + 8)
+      else
+        col_collider[d], col_low[d] = nil, false
       end
-      if not answered and type(a) == "table" then
-        local collider = entity(a[1])
-        if collider then run(col, r32(self + pat), wrap(cls, self), collider, a[2]) end
+      return tok
+    end, function(self, esp, eax, tok)
+      if mathtype(tok) ~= "integer" then return end
+      local d = tok & 0xffff
+      if d < 1 or d > col_depth or col_tok[d] ~= tok or col_self[d] ~= self then return end
+      local answered = col_answered[d]
+      local ov = col_override[d]
+      local want_post = col_want_post[d]
+      local collider_addr = col_collider[d]
+      local low = col_low[d]
+      local self_info = col_info[d]
+      local drain
+      for i = col_depth, d, -1 do
+        local fi = col_info[i]
+        col_self[i], col_pre[i], col_answered[i], col_override[i] = nil, nil, nil, nil
+        col_tok[i], col_want_post[i], col_collider[i], col_low[i], col_info[i] = nil, nil, nil, nil, nil
+        col_param[i], col_consumed[i], col_c_depth_at[i] = nil, nil, nil
+        if fi then
+          fi.inflight = fi.inflight - 1
+          if fi.inflight == 0 and fi.rearm_needed and fi ~= self_info then
+            drain = drain or {}
+            drain[#drain + 1] = fi
+          end
+        end
+      end
+      col_depth = d - 1
+      if drain then
+        for i = 1, #drain do
+          local fi = drain[i]
+          if fi.inflight == 0 and fi.rearm_needed then
+            fi.rearm_needed = false
+            if T.rearm_slot then T.rearm_slot(fi.slot) else T.rearm() end
+          end
+        end
+      end
+      if not answered and want_post then
+        local collider = entity(collider_addr)
+        if collider then run(col, r32(self + pat), wrap(cls, self), collider, low) end
+      end
+      if self_info and self_info.inflight == 0 and self_info.rearm_needed then
+        self_info.rearm_needed = false
+        if T.rearm_slot then T.rearm_slot(self_info.slot) else T.rearm() end
       end
       if ov ~= nil then return ov end
-    end, { filter_off = pat, post_if_kept = true, extra_filter = info })
+    end, { filter_off = pat, post_if_kept = true, collision = info })
   end
 end
 
@@ -423,17 +639,21 @@ local function player_type(a) return wrap("EntityPlayer", a):GetPlayerType() end
 -- MC_POST_TRIGGER_TRINKET_ADDED (1096): (player, trinket, firstTime), param = trinket
 --   Entity_Player::TriggerTrinketAdded(trinket, firstTime), ret 8
 on("Entity_Player::TriggerTrinketAdded", { M.MC_POST_TRIGGER_TRINKET_ADDED }, function(self, esp)
-  return { r32(esp + 4), bool_at(esp + 8) }
+  local tr = r32(esp + 4)
+  if not wants(M.MC_POST_TRIGGER_TRINKET_ADDED, tr) then return end
+  return { tr, bool_at(esp + 8) }
 end, function(self, esp, eax, a)
   if a then run(M.MC_POST_TRIGGER_TRINKET_ADDED, a[1], player(self), a[1], a[2], false) end
-end)
+end, { post_if_kept = true })
 -- MC_POST_TRIGGER_TRINKET_REMOVED (1097): (player, trinket), param = trinket
 --   Entity_Player::TriggerTrinketRemoved(trinket), ret 4
 on("Entity_Player::TriggerTrinketRemoved", { M.MC_POST_TRIGGER_TRINKET_REMOVED }, function(self, esp)
-  return { r32(esp + 4) }
-end, function(self, esp, eax, a)
-  if a then run(M.MC_POST_TRIGGER_TRINKET_REMOVED, a[1], player(self), a[1], false) end
-end)
+  local tr = r32(esp + 4)
+  if not wants(M.MC_POST_TRIGGER_TRINKET_REMOVED, tr) then return end
+  return tr
+end, function(self, esp, eax, tr)
+  if tr ~= nil then run(M.MC_POST_TRIGGER_TRINKET_REMOVED, tr, player(self), tr, false) end
+end, { post_if_kept = true })
 
 -- MC_PLAYER_INIT_PRE_LEVEL_INIT_STATS (1127): (player), param = player type
 on("Entity_Player::InitPreLevelInitStats", { M.MC_PLAYER_INIT_PRE_LEVEL_INIT_STATS }, function(self)
@@ -484,8 +704,9 @@ if type(AHT) == "table" and M.MC_PRE_PLAYER_ADD_HEARTS and M.MC_POST_PLAYER_ADD_
       on(a[1], { M.MC_PRE_PLAYER_ADD_HEARTS, M.MC_POST_PLAYER_ADD_HEARTS }, function(self, esp)
         local amount = ri32(esp + 4)
         local flag = a[3] and bool_at(esp + a[3]) or nil
-        local p = player(self)
-        if listening[M.MC_PRE_PLAYER_ADD_HEARTS] then
+        local p
+        if wants(M.MC_PRE_PLAYER_ADD_HEARTS, kind) then
+          p = player(self)
           local res = run(M.MC_PRE_PLAYER_ADD_HEARTS, kind, p, amount, kind, flag)
           if mathtype(res) == "integer" then
             amount = res
@@ -494,15 +715,19 @@ if type(AHT) == "table" and M.MC_PRE_PLAYER_ADD_HEARTS and M.MC_POST_PLAYER_ADD_
         end
         return { p, amount, flag }
       end, function(self, esp, eax, k)
-        if k and listening[M.MC_POST_PLAYER_ADD_HEARTS] then run(M.MC_POST_PLAYER_ADD_HEARTS, kind, k[1], k[2], kind, k[3]) end
-      end)
+        if k and listening[M.MC_POST_PLAYER_ADD_HEARTS] then
+          run(M.MC_POST_PLAYER_ADD_HEARTS, kind, k[1] or player(self), k[2], kind, k[3])
+        end
+      end, { post_if_kept = true })
     end
   end
 end
 
 -- MC_PRE_USE_CARD (1064): (card, player, useFlags) -> true: not used.  Entity_Player::UseCard(card, flags), ret 8
 on("Entity_Player::UseCard", { M.MC_PRE_USE_CARD }, function(self, esp)
-  if run(M.MC_PRE_USE_CARD, r32(esp + 4), ri32(esp + 4), player(self), r32(esp + 8)) == true then return true, 0 end
+  local card = r32(esp + 4)
+  if not wants(M.MC_PRE_USE_CARD, card) then return end
+  if run(M.MC_PRE_USE_CARD, card, ri32(esp + 4), player(self), r32(esp + 8)) == true then return true, 0 end
 end, nil)
 
 -- MC_POST_PLAYER_REVIVE (1482): (player), param = player type
@@ -518,24 +743,31 @@ local function head_body(fname, pre, post)
   if not pre then return end
   on(fname, { pre, post }, function(self, esp)
     local at = r32(esp + 4)
-    local pos = vec_at(at)
-    local p = player(self)
+    local px, py = rf32(at), rf32(at + 4)
     local keep
     if listening[pre] then
-      local res = run(pre, p:GetPlayerType(), p, pos)
-      if res == false then return true, 0 end
-      if type(res) == "userdata" then
-        keep = { at, r32(at), r32(at + 4) }
-        wf32(at, res.X) wf32(at + 4, res.Y)
-        pos = res
+      local p = player(self)
+      local pt = p:GetPlayerType()
+      if wants(pre, pt) then
+        local res = run(pre, pt, p, Vector(px, py))
+        if res == false then return true, 0 end
+        if type(res) == "userdata" then
+          keep = { at, r32(at), r32(at + 4) }
+          px, py = res.X, res.Y
+          wf32(at, px) wf32(at + 4, py)
+        end
       end
     end
-    return { p, pos, keep }
+    return { px, py, keep }
   end, function(self, esp, eax, k)
     if not k then return end
     if k[3] then w32(k[3][1], k[3][2]) w32(k[3][1] + 4, k[3][3]) end
-    if post and listening[post] then run(post, k[1]:GetPlayerType(), k[1], k[2]) end
-  end)
+    if post and listening[post] then
+      local p = player(self)
+      local pt = p:GetPlayerType()
+      if wants(post, pt) then run(post, pt, p, Vector(k[1], k[2])) end
+    end
+  end, { post_if_kept = true })
 end
 head_body("Entity_Player::RenderHead", M.MC_PRE_RENDER_PLAYER_HEAD, M.MC_POST_RENDER_PLAYER_HEAD)
 head_body("Entity_Player::RenderBody", M.MC_PRE_RENDER_PLAYER_BODY, M.MC_POST_RENDER_PLAYER_BODY)
@@ -585,37 +817,47 @@ if slot_obj then
   -- MC_PRE_SLOT_RENDER (1089) / MC_POST_SLOT_RENDER (1090): (slot, offset)
   on("Entity_Slot::Render", { M.MC_PRE_SLOT_RENDER, M.MC_POST_SLOT_RENDER }, function(self, esp)
     local v = r32(self + E_VARIANT)
-    local offset = vec_at(r32(esp + 4))
+    local at = r32(esp + 4)
+    local ox, oy = rf32(at), rf32(at + 4)
     if wants(M.MC_PRE_SLOT_RENDER, v) then
-      local res = run(M.MC_PRE_SLOT_RENDER, v, slot_obj(self), offset)
+      local res = run(M.MC_PRE_SLOT_RENDER, v, slot_obj(self), Vector(ox, oy))
       if res == false then return true, 0 end
     end
-    return { offset }
+    if wants(M.MC_POST_SLOT_RENDER) then return { ox, oy } end
   end, function(self, esp, eax, k)
     local v = r32(self + E_VARIANT)
-    if k and wants(M.MC_POST_SLOT_RENDER, v) then run(M.MC_POST_SLOT_RENDER, v, slot_obj(self), k[1]) end
-  end, { filter_off = E_VARIANT, post_if_kept = true })
+    if k and wants(M.MC_POST_SLOT_RENDER, v) then run(M.MC_POST_SLOT_RENDER, v, slot_obj(self), Vector(k[1], k[2])) end
+  end, { filter_off = E_VARIANT, post_if_kept = true, any_if_id = M.MC_POST_SLOT_RENDER })
   -- MC_PRE_SLOT_COLLISION (1240): (slot, collider, low) -> boolean or { Collide, SkipCollisionEffects }
   -- MC_POST_SLOT_COLLISION (1241): (slot, collider, low)
   on("Entity_Slot::HandleCollision", { M.MC_PRE_SLOT_COLLISION, M.MC_POST_SLOT_COLLISION }, function(self, esp)
     local v = r32(self + E_VARIANT)
-    local collider, low = entity(r32(esp + 4)), bool_at(esp + 8)
-    if not collider then return end
-    local ov
-    if wants(M.MC_PRE_SLOT_COLLISION, v) then
+    local want_pre = wants(M.MC_PRE_SLOT_COLLISION, v)
+    local want_post = wants(M.MC_POST_SLOT_COLLISION)
+    if not want_pre and not want_post then return end
+    local collider_addr = r32(esp + 4)
+    if collider_addr == 0 then return end
+    local low = bool_at(esp + 8)
+    local collider, ov
+    if want_pre then
+      collider = entity(collider_addr)
+      if not collider then return end
       local skip
       skip, ov = decode_pre_collision(run(M.MC_PRE_SLOT_COLLISION, v, slot_obj(self), collider, low))
       if skip then return true, ov end
     end
-    if ov ~= nil or wants(M.MC_POST_SLOT_COLLISION, v) then
-      return { collider, low, ov }
+    if ov ~= nil or wants(M.MC_POST_SLOT_COLLISION) then
+      return { collider_addr, low, ov, collider }
     end
   end, function(self, esp, eax, k)
     if not k then return end
     local v = r32(self + E_VARIANT)
-    if wants(M.MC_POST_SLOT_COLLISION, v) then run(M.MC_POST_SLOT_COLLISION, v, slot_obj(self), k[1], k[2]) end
+    if wants(M.MC_POST_SLOT_COLLISION, v) then
+      local collider = k[4] or entity(k[1])
+      if collider then run(M.MC_POST_SLOT_COLLISION, v, slot_obj(self), collider, k[2]) end
+    end
     if k[3] ~= nil then return k[3] end
-  end, { filter_off = E_VARIANT, post_if_kept = true })
+  end, { filter_off = E_VARIANT, post_if_kept = true, any_if_id = M.MC_POST_SLOT_COLLISION })
 end
 
 ------------------------------------------------------------------------------
@@ -867,12 +1109,13 @@ local function signed(v) return v >= 0x80000000 and v - 0x100000000 or v end
 -- trinkets and the null items, and taken only when it is that very address.
 local CONFIG = Isaac.GetItemConfig()
 local GETTERS = { "GetCollectible", "GetTrinket", "GetNullItem" }
+local function call_config_getter(g, id) return CONFIG[g](CONFIG, id) end
 local function item_at(a, what)
   if a == 0 then return nil end
   local ok, id = pcall(ri32, a + 4)
   if ok then
-    for _, g in ipairs(GETTERS) do
-      local ok2, it = pcall(function() return CONFIG[g](CONFIG, id) end)
+    for i = 1, #GETTERS do
+      local ok2, it = pcall(call_config_getter, GETTERS[i], id)
       if ok2 and it ~= nil and ptr(it) == a then return it end
     end
   end
@@ -915,8 +1158,12 @@ local function put_bitset(a, bs)
   local l, h = bs.l, bs.h
   w32(a, l & 0xffffffff) w32(a + 4, (l >> 32) & 0xffffffff) w32(a + 8, h & 0xffffffff) w32(a + 12, (h >> 32) & 0xffffffff)
 end
-local function is_vector(v) return type(v) == "userdata" and pcall(function() return v.X + v.Y end) end
-local function is_bitset(v) return type(v) == "userdata" and pcall(function() return v.l | v.h end) end
+local function check_vector(v) return v.X + v.Y end
+local function check_bitset(v) return v.l | v.h end
+local function check_coop_ghost(p) return p:IsCoopGhost() end
+local function desc_matches_addr(d, a) return ptr(Game():GetLevel():GetRoomByIdx(d.SafeGridIndex, -1)) == a end
+local function is_vector(v) return type(v) == "userdata" and pcall(check_vector, v) end
+local function is_bitset(v) return type(v) == "userdata" and pcall(check_bitset, v) end
 
 -- MC_POST_TRIGGER_COLLECTIBLE_REMOVED (1095): (player, item, removeFromPlayerForm, wispOrInnate), param = item
 --   Entity_Player::TriggerCollectibleRemoved(item) 0x0078ff90, ret 4 (slot 80), after it.
@@ -935,14 +1182,16 @@ do
       if k then for i = #removing, k[1], -1 do removing[i] = nil end end
     end)
     on("Entity_Player::TriggerCollectibleRemoved", { id }, function(self, esp)
+      local item = ri32(esp + 4)
+      if not wants(id, item) then return end
       local p = as("EntityPlayer", self, "Entity_Player::TriggerCollectibleRemoved")
       if not p then return end
       local back, form, wisp = r32(esp), false, false
       if back == FROM_REMOVE then form = removing[#removing] or false elseif back == FROM_WISPS then wisp = true end
-      return { p, ri32(esp + 4), form, wisp }
+      return { p, item, form, wisp }
     end, function(self, esp, eax, k)
       if k then run(id, k[2], k[1], k[2], k[3], k[4]) end
-    end)
+    end, { post_if_kept = true })
   end
 end
 
@@ -979,6 +1228,9 @@ do
   local PRE, POST = M.MC_PRE_PLAYERHUD_RENDER_ACTIVE_ITEM, M.MC_POST_PLAYERHUD_RENDER_ACTIVE_ITEM
   local SLOT_SIZE, said_table = 0x6dc, false
   if PRE and POST then
+    -- Reuse completed snapshots. A nested draw cannot reuse the outer
+    -- draw's arguments until its after handler has finished with them.
+    local spare
     on("PlayerHUD::RenderActiveItem", { PRE, POST }, function(self, esp)
       local hud = ptr(Game():GetHUD())
       local off = self - hud
@@ -989,30 +1241,44 @@ do
       end
       local p = as("EntityPlayer", r32(self), "PlayerHUD::RenderActiveItem (its player)")
       if not p then return end
-      local okg, ghost = pcall(p.IsCoopGhost, p)
+      local okg, ghost = pcall(check_coop_ghost, p)
       if okg and ghost then return end
-      local slot, layout, size, alpha = ri32(esp + 4), ri32(esp + 12), rf32(esp + 16), rf32(esp + 20)
-      local pos = vec_at(r32(esp + 8))
-      local scale = slot == 1 and size * 0.5 or size
-      local bar = Vector(pos.X, pos.Y + 17 * scale)
-      if not (index == 4 and layout == 1) then
-        bar.X = bar.X + (slot == 1 and -2 or 34) * scale
-      elseif slot == 1 then
-        bar.X = bar.X + 38 * scale
-      end
+      local slot = ri32(esp + 4)
       local item = (slot >= 0 and slot <= 3) and p:GetActiveItem(slot) or 0
-      if listening[PRE] then
-        local res = run(PRE, item, p, slot, Vector(pos.X, pos.Y), alpha, scale, Vector(bar.X, bar.Y))
+      -- The body can register POST even when neither callback matches on
+      -- entry. Keep scalar coordinates and only make vectors for a listener.
+      local layout, size, alpha = ri32(esp + 12), rf32(esp + 16), rf32(esp + 20)
+      local pos = r32(esp + 8)
+      local x, y = rf32(pos), rf32(pos + 4)
+      local scale = slot == 1 and size * 0.5 or size
+      local bx, by = x, y + 17 * scale
+      if not (index == 4 and layout == 1) then
+        bx = bx + (slot == 1 and -2 or 34) * scale
+      elseif slot == 1 then
+        bx = bx + 38 * scale
+      end
+      if listening[PRE] and wants(PRE, item) then
+        local res = run(PRE, item, p, slot, Vector(x, y), alpha, scale, Vector(bx, by))
         if res == true then return true, 0 end
         if type(res) == "table" and not said_table then
           said_table = true
           log("accepted, not supported in the browser: a table returned from MC_PRE_PLAYERHUD_RENDER_ACTIVE_ITEM (the item is drawn as usual)")
         end
       end
-      return { item, p, slot, pos, alpha, scale, bar }
+      local k = spare or {}
+      spare = k.next
+      k.next = nil
+      k.item, k.player, k.slot, k.alpha, k.scale = item, p, slot, alpha, scale
+      k.x, k.y, k.bx, k.by = x, y, bx, by
+      return k
     end, function(self, esp, eax, k)
-      if k and listening[POST] then run(POST, k[1], k[2], k[3], k[4], k[5], k[6], k[7]) end
-    end)
+      if not k then return end
+      if listening[POST] and wants(POST, k.item) then
+        run(POST, k.item, k.player, k.slot, Vector(k.x, k.y), k.alpha, k.scale, Vector(k.bx, k.by))
+      end
+      k.player, k.next = nil, spare
+      spare = k
+    end, { post_if_kept = true })
   end
 end
 
@@ -1079,7 +1345,7 @@ if M.MC_PLAYER_GET_ACTIVE_MAX_CHARGE then
   local id = M.MC_PLAYER_GET_ACTIVE_MAX_CHARGE
   on("Entity_Player::GetActiveMaxCharge", { id }, function(self, esp)
     local item = ri32(esp + 4)
-    if item == 0 then return end
+    if item == 0 or not wants(id, item) then return end
     local p = as("EntityPlayer", self, "Entity_Player::GetActiveMaxCharge")
     if p then return { p, item, ri32(esp + 8) } end
   end, function(self, esp, eax, k)
@@ -1087,7 +1353,7 @@ if M.MC_PLAYER_GET_ACTIVE_MAX_CHARGE then
     local cur = signed(eax)
     local res = run(id, k[2], k[2], k[1], k[3], cur)
     if mathtype(res) == "integer" and res ~= cur then return math.max(res, 0) end
-  end)
+  end, { post_if_kept = true })
 end
 if M.MC_PLAYER_GET_ACTIVE_MIN_USABLE_CHARGE then
   local id = M.MC_PLAYER_GET_ACTIVE_MIN_USABLE_CHARGE
@@ -1117,7 +1383,7 @@ if M.MC_PRE_NEW_ROOM then
     local desc
     if a ~= 0 then
       local d = wrap("RoomDescriptor", a)
-      local ok, same = pcall(function() return ptr(Game():GetLevel():GetRoomByIdx(d.SafeGridIndex, -1)) == a end)
+      local ok, same = pcall(desc_matches_addr, d, a)
       if ok and same then desc = d else wrong("Room::Init (the descriptor)", a) end
     end
     run(M.MC_PRE_NEW_ROOM, nil, room, desc)
@@ -1149,14 +1415,16 @@ do
       local src = r32(esp + 20)
       local source = any_entity(src, "Entity_Tear::ApplyTearFlagEffects (the source)")
       if source == false then return end
+      local param = src ~= 0 and r32(src + E_TYPE) or nil
+      -- The entry test at 0x0067afbb precedes AddCharmed at 0x0067b5c9.
+      -- A retained snapshot means this source passed, even for POST alone.
       local ref = source and EntityRef(source)
       if ref and (call(IGNORES, self, ptr(ref)) & 0xff) ~= 0 then return end
-      local npc = wrap("EntityNPC", self)
-      local param = source and r32(src + E_TYPE) or nil
-      local pos, flags, damage = vec_at(edx), bitset_at(esp + 4), rf32(esp + 24)
-      local keep
-      if PRE and listening[PRE] then
-        local res = run(PRE, param, npc, pos, flags, source, damage)
+      if PRE and wants(PRE, param) then
+        local npc = wrap("EntityNPC", self)
+        local pos, flags, damage = vec_at(edx), bitset_at(esp + 4), rf32(esp + 24)
+        local keep
+        local res = run(PRE, param, npc, Vector(pos.X, pos.Y), flags, source, damage)
         if res == false then return true, 0 end
         if type(res) == "table" then
           if type(res.Damage) == "number" then damage = math.max(res.Damage, 0.0) wf32(esp + 24, damage) end
@@ -1167,13 +1435,19 @@ do
             wf32(edx, pos.X) wf32(edx + 4, pos.Y)
           end
         end
+        return { true, npc, pos, flags, source, damage, param, keep }
       end
-      return { npc, pos, flags, source, damage, param, keep }
+      return { false, rf32(edx), rf32(edx + 4), r32(esp + 4), r32(esp + 8), r32(esp + 12), r32(esp + 16), source, rf32(esp + 24), param }
     end, function(self, esp, eax, k)
       if not k then return end
-      if k[7] then w32(k[7][1], k[7][2]) w32(k[7][1] + 4, k[7][3]) end
-      if POST and listening[POST] then run(POST, k[6], k[1], k[2], k[3], k[4], k[5]) end
-    end)
+      if k[1] then
+        if k[8] then w32(k[8][1], k[8][2]) w32(k[8][1] + 4, k[8][3]) end
+        if POST and listening[POST] then run(POST, k[7], k[2], k[3], k[4], k[5], k[6]) end
+      elseif POST and listening[POST] and wants(POST, k[10]) then
+        local flags = BitSet128(k[4] | (k[5] << 32), k[6] | (k[7] << 32))
+        run(POST, k[10], wrap("EntityNPC", self), Vector(k[2], k[3]), flags, k[8], k[9])
+      end
+    end, { post_if_kept = true })
   end
 end
 
@@ -1185,14 +1459,17 @@ do
   local list = ids(PRE, POST)
   if #list > 0 then
     on("Entity_Player::TriggerRoomClear", list, function(self)
-      local p = as("EntityPlayer", self, "Entity_Player::TriggerRoomClear")
-      if not p then return end
+      if vt_of(self) ~= VTABLE.EntityPlayer then wrong("Entity_Player::TriggerRoomClear", self) return end
       local v = r32(self + E_VARIANT)
-      if PRE and listening[PRE] and run(PRE, v, p) == false then return true, 0 end
-      return { p, v }
-    end, function(self, esp, eax, k)
-      if k and POST and listening[POST] then run(POST, k[2], k[1]) end
-    end)
+      if PRE and wants(PRE, v) then
+        if run(PRE, v, wrap("EntityPlayer", self)) == false then return true, 0 end
+      end
+      return v
+    end, function(self, esp, eax, v)
+      if v ~= nil and POST and listening[POST] and wants(POST, v) then
+        run(POST, v, wrap("EntityPlayer", self))
+      end
+    end, { post_if_kept = true })
   end
 end
 
@@ -1297,16 +1574,27 @@ do
   local list = ids(PRE, POST)
   if #list > 0 then
     on("Entity_Pickup::TryOpenChest", list, function(self, esp)
-      local pickup = as("EntityPickup", self, "Entity_Pickup::TryOpenChest")
-      if not pickup then return end
-      local pl = as("EntityPlayer", r32(esp + 4), "Entity_Pickup::TryOpenChest (the player)")
-      if pl == false then return end
+      if vt_of(self) ~= VTABLE.EntityPickup then wrong("Entity_Pickup::TryOpenChest", self) return end
+      local pl_addr = r32(esp + 4)
+      if pl_addr ~= 0 and vt_of(pl_addr) ~= VTABLE.EntityPlayer then
+        wrong("Entity_Pickup::TryOpenChest (the player)", pl_addr)
+        return
+      end
       local v = r32(self + E_VARIANT)
-      if PRE and listening[PRE] and run(PRE, v, pickup, pl) == false then return true, 0 end
-      return { pickup, pl, v }
+      local pickup, pl
+      if PRE and wants(PRE, v) then
+        pickup = wrap("EntityPickup", self)
+        pl = pl_addr ~= 0 and wrap("EntityPlayer", pl_addr) or nil
+        if run(PRE, v, pickup, pl) == false then return true, 0 end
+      end
+      return { pl_addr, v, pickup, pl }
     end, function(self, esp, eax, k)
-      if k and POST and listening[POST] then run(POST, k[3], k[1], k[2]) end
-    end)
+      if k and POST and listening[POST] and wants(POST, k[2]) then
+        local pickup = k[3] or wrap("EntityPickup", self)
+        local pl = k[4] or (k[1] ~= 0 and wrap("EntityPlayer", k[1]) or nil)
+        run(POST, k[2], pickup, pl)
+      end
+    end, { post_if_kept = true })
   end
 end
 
@@ -1333,14 +1621,17 @@ do
   if #list > 0 then
     on("Game::BombDamage", list, function(self, esp)
       local src = r32(esp + 20)
-      local source = any_entity(src, "Game::BombDamage (the source)")
-      if source == false then return end
-      local param = source and r32(src + E_TYPE) or nil
-      local a = { vec_at(r32(esp + 4)), rf32(esp + 8), rf32(esp + 12), bool_at(esp + 16), source, bitset_at(esp + 24),
-                  r32(esp + 40) | (r32(esp + 44) << 32), bool_at(esp + 48) }
-      local hold = {}
-      if PRE and listening[PRE] then
-        local res = run(PRE, param, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
+      if src ~= 0 and not ANY_ENTITY[vt_of(src)] then
+        wrong("Game::BombDamage (the source)", src)
+        return
+      end
+      local param = src ~= 0 and r32(src + E_TYPE) or nil
+      if PRE and wants(PRE, param) then
+        local source = src ~= 0 and entity(src) or nil
+        local a = { vec_at(r32(esp + 4)), rf32(esp + 8), rf32(esp + 12), bool_at(esp + 16), source, bitset_at(esp + 24),
+                    r32(esp + 40) | (r32(esp + 44) << 32), bool_at(esp + 48) }
+        local hold = {}
+        local res = run(PRE, param, Vector(a[1].X, a[1].Y), a[2], a[3], a[4], a[5], a[6], a[7], a[8])
         if res == false then return true, 0 end
         if type(res) == "table" then
           if is_vector(res.Position) then a[1] = Vector(res.Position.X, res.Position.Y) new_pos(esp, a[1], hold) end
@@ -1352,14 +1643,24 @@ do
             w32(esp + 40, a[7] & 0xffffffff) w32(esp + 44, (a[7] >> 32) & 0xffffffff)
           end
         end
+        return { true, a, param, hold }
       end
-      return { a, param, hold }
+      local paddr = r32(esp + 4)
+      return { false, rf32(paddr), rf32(paddr + 4), rf32(esp + 8), rf32(esp + 12), bool_at(esp + 16), src,
+               r32(esp + 24), r32(esp + 28), r32(esp + 32), r32(esp + 36),
+               r32(esp + 40) | (r32(esp + 44) << 32), bool_at(esp + 48), param }
     end, function(self, esp, eax, k)
       if not k then return end
-      for _, h in ipairs(k[3]) do free(h) end
-      local a = k[1]
-      if POST and listening[POST] then run(POST, k[2], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) end
-    end)
+      if k[1] then
+        for _, h in ipairs(k[4]) do free(h) end
+        local a = k[2]
+        if POST and listening[POST] then run(POST, k[3], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) end
+      elseif POST and listening[POST] and wants(POST, k[14]) then
+        local source = k[7] ~= 0 and entity(k[7]) or nil
+        local flags = BitSet128(k[8] | (k[9] << 32), k[10] | (k[11] << 32))
+        run(POST, k[14], Vector(k[2], k[3]), k[4], k[5], k[6], source, flags, k[12], k[13])
+      end
+    end, { post_if_kept = true })
   end
 end
 do
@@ -1375,13 +1676,16 @@ do
   if #list > 0 then
     on("Game::BombTearflagEffects", list, function(self, esp)
       local src = r32(esp + 28)
-      local source = any_entity(src, "Game::BombTearflagEffects (the source)")
-      if source == false then return end
-      local param = source and r32(src + E_TYPE) or nil
-      local a = { vec_at(r32(esp + 4)), rf32(esp + 8), bitset_at(esp + 12), source, rf32(esp + 32) }
-      local hold = {}
-      if PRE and listening[PRE] then
-        local res = run(PRE, param, a[1], a[2], a[3], a[4], a[5])
+      if src ~= 0 and not ANY_ENTITY[vt_of(src)] then
+        wrong("Game::BombTearflagEffects (the source)", src)
+        return
+      end
+      local param = src ~= 0 and r32(src + E_TYPE) or nil
+      if PRE and wants(PRE, param) then
+        local source = src ~= 0 and entity(src) or nil
+        local a = { vec_at(r32(esp + 4)), rf32(esp + 8), bitset_at(esp + 12), source, rf32(esp + 32) }
+        local hold = {}
+        local res = run(PRE, param, Vector(a[1].X, a[1].Y), a[2], a[3], a[4], a[5])
         if res == false then return true, 0 end
         if type(res) == "table" then
           if is_vector(res.Position) then a[1] = Vector(res.Position.X, res.Position.Y) new_pos(esp, a[1], hold) end
@@ -1389,14 +1693,23 @@ do
           if is_bitset(res.TearFlags) then a[3] = res.TearFlags put_bitset(esp + 12, a[3]) end
           if type(res.RadiusMult) == "number" then a[5] = math.max(res.RadiusMult, 0.0) wf32(esp + 32, a[5]) end
         end
+        return { true, a, param, hold }
       end
-      return { a, param, hold }
+      local paddr = r32(esp + 4)
+      return { false, rf32(paddr), rf32(paddr + 4), rf32(esp + 8),
+               r32(esp + 12), r32(esp + 16), r32(esp + 20), r32(esp + 24), src, rf32(esp + 32), param }
     end, function(self, esp, eax, k)
       if not k then return end
-      for _, h in ipairs(k[3]) do free(h) end
-      local a = k[1]
-      if POST and listening[POST] then run(POST, k[2], a[1], a[2], a[3], a[4], a[5]) end
-    end)
+      if k[1] then
+        for _, h in ipairs(k[4]) do free(h) end
+        local a = k[2]
+        if POST and listening[POST] then run(POST, k[3], a[1], a[2], a[3], a[4], a[5]) end
+      elseif POST and listening[POST] and wants(POST, k[11]) then
+        local source = k[9] ~= 0 and entity(k[9]) or nil
+        local flags = BitSet128(k[5] | (k[6] << 32), k[7] | (k[8] << 32))
+        run(POST, k[11], Vector(k[2], k[3]), k[4], flags, source, k[10])
+      end
+    end, { post_if_kept = true })
   end
 end
 
@@ -1426,8 +1739,10 @@ if M.MC_POST_FAMILIAR_FIRE_PROJECTILE then
   local id = M.MC_POST_FAMILIAR_FIRE_PROJECTILE
   on("Entity_Familiar::FireProjectile", { id }, nil, function(self, esp, eax)
     if eax == 0 or vt_of(self) ~= VTABLE.EntityFamiliar then return end
+    local v = r32(self + E_VARIANT)
+    if not wants(id, v) then return end
     local tear = as("EntityTear", eax, "Entity_Familiar::FireProjectile (what it answered)")
-    if tear then run(id, r32(self + E_VARIANT), tear) end
+    if tear then run(id, v, tear) end
   end)
 end
 
@@ -1454,9 +1769,10 @@ end
 if M.MC_PRE_USE_PILL then
   local id = M.MC_PRE_USE_PILL
   on("Entity_Player::UsePill", { id }, function(self, esp)
+    local effect = ri32(esp + 4)
+    if not wants(id, effect) then return end
     local p = as("EntityPlayer", self, "Entity_Player::UsePill")
     if not p then return end
-    local effect = ri32(esp + 4)
     if run(id, effect, effect, ri32(esp + 8), p, r32(esp + 12)) == true then return true, 0 end
   end, nil)
 end
@@ -1518,10 +1834,13 @@ do
   if PRE then
     on("Room::SpawnGridEntityDesc", { PRE }, function(self, esp)
       if inner then return end
-      if self ~= ptr(Game():GetRoom()) then wrong("Room::SpawnGridEntityDesc", self) return end
-      local idx, d = ri32(esp + 4), r32(esp + 8)
+      local d = r32(esp + 8)
       if d == 0 then return end
-      local res = run(PRE, ri32(d), ri32(d), ri32(d + 4), ri32(d + 0x14), idx, r32(d + 0x10), wrap("GridEntityDesc", d))
+      local gtype = ri32(d)
+      if not wants(PRE, gtype) then return end
+      if self ~= ptr(Game():GetRoom()) then wrong("Room::SpawnGridEntityDesc", self) return end
+      local idx = ri32(esp + 4)
+      local res = run(PRE, gtype, gtype, ri32(d + 4), ri32(d + 0x14), idx, r32(d + 0x10), wrap("GridEntityDesc", d))
       if res == false then return true, 0 end
       if type(res) == "table" then
         local function pick(i, cur) return mathtype(res[i]) == "integer" and res[i] or cur end
@@ -1538,8 +1857,10 @@ do
     end, nil)
     on("Room::SpawnGridEntity", { PRE }, function(self, esp)
       if inner then return end
+      local gtype = ri32(esp + 8)
+      if not wants(PRE, gtype) then return end
       if self ~= ptr(Game():GetRoom()) then wrong("Room::SpawnGridEntity", self) return end
-      local idx, gtype, var, seed, vard = ri32(esp + 4), ri32(esp + 8), ri32(esp + 12), r32(esp + 16), ri32(esp + 20)
+      local idx, var, seed, vard = ri32(esp + 4), ri32(esp + 12), r32(esp + 16), ri32(esp + 20)
       local res = run(PRE, gtype, gtype, var, vard, idx, seed, nil)
       if res == false then return true, 0 end
       if type(res) == "table" then
@@ -1593,10 +1914,10 @@ end
 if M.MC_POST_ROOM_RENDER_ENTITIES then
   local id, SITE = M.MC_POST_ROOM_RENDER_ENTITIES, 0x00810c97
   on("Room::RenderEntityPass_004199d0", { id }, function(self, esp)
-    if r32(esp) == SITE then return { true } end
+    if r32(esp) == SITE then return false end
   end, function(self, esp, eax, k)
-    if k then run(id, nil) end
-  end)
+    if k ~= nil then run(id, nil) end
+  end, { post_if_kept = true })
 end
 
 -- MC_PRE_PLAYERHUD_TRINKET_RENDER (1264): (slot, position, scale, player, cropOffset), param = slot
@@ -1612,6 +1933,8 @@ do
   local SLOT_SIZE, said_crop = 0x6dc, false
   if PRE then
     on("PlayerHUD::RenderTrinket", { PRE }, function(self, esp)
+      local slot = ri32(esp + 4)
+      if slot < 0 or slot > 1 or not wants(PRE, slot) then return end
       local hud = ptr(Game():GetHUD())
       local off = self - hud
       local index = off // SLOT_SIZE
@@ -1619,15 +1942,13 @@ do
         wrong("PlayerHUD::RenderTrinket", self)
         return
       end
-      local slot = ri32(esp + 4)
-      if slot < 0 or slot > 1 then return end
       local e = self + 0x200 + slot * 0x18
       if r32(e) == 0 or r32(e + 8) == 0 then return end
       local p = as("EntityPlayer", r32(self), "PlayerHUD::RenderTrinket (its player)")
       if not p then return end
       local at = r32(esp + 8)
       local pos = vec_at(at)
-      local res = run(PRE, slot, slot, Vector(pos.X, pos.Y), rf32(esp + 16), p, Vector(0, 0))
+      local res = run(PRE, slot, slot, pos, rf32(esp + 16), p, Vector(0, 0))
       if res == true then return true, 0 end
       if type(res) == "table" then
         if type(res.Scale) == "number" then wf32(esp + 16, res.Scale) end
@@ -1656,14 +1977,16 @@ end
 if M.MC_GET_SHOP_ITEM_PRICE then
   local id = M.MC_GET_SHOP_ITEM_PRICE
   on("Room::GetShopItemPrice", { id }, function(self, esp)
+    local var = ri32(esp + 4)
+    if not wants(id, var) then return end
     if self ~= ptr(Game():GetRoom()) then wrong("Room::GetShopItemPrice", self) return end
-    return { ri32(esp + 4), ri32(esp + 8), ri32(esp + 12) }
+    return { var, ri32(esp + 8), ri32(esp + 12) }
   end, function(self, esp, eax, k)
     if not k then return end
     local cur = signed(eax)
     local res = run(id, k[1], k[1], k[2], k[3], cur)
     if mathtype(res) == "integer" and res ~= cur then return res & 0xffffffff end
-  end)
+  end, { post_if_kept = true })
 end
 
 -- MC_EVALUATE_MULTI_SHOT_PARAMS (1289): (player, params, weaponType), param = player type -> a MultiShotParams:
@@ -1690,6 +2013,20 @@ do
     end
   end
   if #list > 0 and MSP then
+    local function eval_multi_shot(p, out, weapon)
+      local params = MSP.new(out)
+      local ptype = p:GetPlayerType()
+      if LEG and listening[LEG] then
+        local old = run(LEG, ptype, p)
+        if MSP.is(old) then params = old end
+      end
+      local res = params
+      if EV and listening[EV] then res = run(EV, ptype, p, params, weapon) end
+      if MSP.is(res) then
+        local from = MSP.addr(res)
+        for o = 0, MSP.size - 4, 4 do w32(out + o, r32(from + o)) end
+      end
+    end
     on("Entity_Player::GetMultiShotParams", list, function(self, esp)
       local p = as("EntityPlayer", self, "Entity_Player::GetMultiShotParams")
       if not p then return end
@@ -1701,23 +2038,10 @@ do
       if not k or eax ~= k[2] then return end
       local p, out, weapon, key = k[1], k[2], k[3], k[4]
       busy[key] = true
-      local ok, err = pcall(function()
-        local params = MSP.new(out)
-        local ptype = p:GetPlayerType()
-        if LEG and listening[LEG] then
-          local old = run(LEG, ptype, p)
-          if MSP.is(old) then params = old end
-        end
-        local res = params
-        if EV and listening[EV] then res = run(EV, ptype, p, params, weapon) end
-        if MSP.is(res) then
-          local from = MSP.addr(res)
-          for o = 0, MSP.size - 4, 4 do w32(out + o, r32(from + o)) end
-        end
-      end)
+      local ok, err = pcall(eval_multi_shot, p, out, weapon)
       busy[key] = nil
       if not ok then log("api_hooks: MC_EVALUATE_MULTI_SHOT_PARAMS stopped: " .. tostring(err)) end
-    end)
+    end, { post_if_kept = true })
   end
 end
 
@@ -1792,18 +2116,22 @@ if B.INSN and B.reg and B.xmm then
   local PRE_BOMB, POST_BOMB = M.MC_PRE_PLAYER_USE_BOMB, M.MC_POST_PLAYER_USE_BOMB
   if PRE_BOMB then
     at("Entity_Player::control_bombs@PreUseBomb", { PRE_BOMB }, function()
-      local p = as("EntityPlayer", reg("edi"), "Entity_Player::control_bombs@PreUseBomb")
-      if not p then return end
-      if run(PRE_BOMB, p.Variant, p) == false then return 0x00781b84 end
+      local edi = reg("edi")
+      if vt_of(edi) ~= VTABLE.EntityPlayer then wrong("Entity_Player::control_bombs@PreUseBomb", edi) return end
+      local v = r32(edi + E_VARIANT)
+      if not wants(PRE_BOMB, v) then return end
+      if run(PRE_BOMB, v, wrap("EntityPlayer", edi)) == false then return 0x00781b84 end
     end)
   end
   if POST_BOMB then
     at("Entity_Player::control_bombs@PostUseBomb", { POST_BOMB }, function(esp)
-      local p = as("EntityPlayer", reg("edi"), "Entity_Player::control_bombs@PostUseBomb")
-      if not p then return end
+      local edi = reg("edi")
+      if vt_of(edi) ~= VTABLE.EntityPlayer then wrong("Entity_Player::control_bombs@PostUseBomb", edi) return end
+      local v = r32(edi + E_VARIANT)
+      if not wants(POST_BOMB, v) then return end
       local bomb = as("EntityBomb", r32(esp + 0x20), "Entity_Player::control_bombs@PostUseBomb (the bomb)")
       if not bomb then return end
-      run(POST_BOMB, p.Variant, p, bomb)
+      run(POST_BOMB, v, wrap("EntityPlayer", edi), bomb)
     end)
   end
 
@@ -1854,6 +2182,7 @@ else
 end
 
 install()
+update_all_pre_collisions()
 T.rearm()
 if cbfilter_on then sync_all_filters() end
 
@@ -1866,37 +2195,54 @@ if cbfilter_on then sync_all_filters() end
 -- `{ Collide, SkipCollisionEffects }` table returns here, suppress POST when
 -- effects are skipped, and apply physical-only `Collide` overrides in post.
 if T.engine_callback then
+  -- A silent Param edit can make the engine find a listener for a call
+  -- the wrapper already filtered out. Repair future entries on this miss
+  -- alone, without assigning the result to an enclosing collision.
+  local function recover_override(id, param)
+    local info = PRE_COLLISION[id]
+    if not info.slot then return end
+    local list = GetCallbacks(id, false)
+    if not list[1] then return end  -- the callback removed the final listener
+    if info.any_param or type(param) ~= "number" or param ~= param then
+      info.all = true
+    else
+      info.params = info.params or {}
+      info.params[param] = true
+    end
+    if T.invalidate_list then T.invalidate_list(list) end
+    refresh(id)
+    if not col_c_on and not info.armed then
+      info.armed = true
+      T.rearm()
+    end
+  end
+
   local function note(game_run, id, param, ent, ...)
+    local ent_ptr = type(ent) == "userdata" and ptr(ent) or 0
+    local d = col_depth
+    local c_depth = col_c_on and B.col_c_depth() or 0
+    local tok, c_tok
+    -- Claim exactly one frame before game_run can nest another collision.
+    -- A failed match on the innermost stack must never fall through to the other.
+    if c_depth > 0 and (d == 0 or c_depth > col_c_depth_at[d]) then
+      c_tok = B.col_c_take(id, ent_ptr, param)
+    elseif d > 0 and (not col_c_on or c_depth == col_c_depth_at[d])
+       and not col_consumed[d] and col_pre[d] == id and col_self[d] == ent_ptr
+       and (col_param[d] == param or col_info[d].any_param or col_info[d].all) then
+      tok = col_tok[d]
+      col_consumed[d] = true
+    end
     local res = game_run(id, param, ent, ...)
     local skip, ov = decode_pre_collision(res)
-    local ent_ptr = type(ent) == "userdata" and ptr(ent) or 0
-    local matched = col_depth > 0 and col_pre[col_depth] == id and col_self[col_depth] == ent_ptr
+    local matched = tok ~= nil and d <= col_depth and col_tok[d] == tok
     if skip then
-      if matched then col_answered[col_depth] = true end
+      if matched then col_answered[d] = true end
       return ov == 1
     end
     if ov ~= nil then
-      if matched then
-        col_override[col_depth] = ov
-      else
-        local info = PRE_COLLISION[id]
-        if info and info.slot then
-          local changed = false
-          if info.any_param or type(param) ~= "number" then
-            if not info.all then info.all = true changed = true end
-          elseif not info.params[param] then
-            info.params[param] = true changed = true
-          end
-          if not info.armed then
-            info.armed = true
-            local h = T.HOOKS[info.slot]
-            if h then h.ids[#h.ids + 1] = T.ALWAYS end
-            T.rearm()
-            changed = true
-          end
-          if changed and cbfilter_on then sync_slot(info.slot) end
-        end
-      end
+      if c_tok ~= nil then B.col_c_set(c_tok, ov)
+      elseif matched then col_override[d] = ov
+      else recover_override(id, param) end
     end
     return nil
   end

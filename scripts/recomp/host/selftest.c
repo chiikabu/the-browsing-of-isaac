@@ -51,6 +51,16 @@ void isaac_gl_draw_elements(unsigned mode, int count, unsigned type, uint32_t in
 #endif
 
 #ifdef ISAAC_SELFTEST_HAVE_LUA
+extern uint32_t isaac_lua_cache_epoch(void);
+static int selftest_multret(lua_State *L) {
+    int n = (int)luaL_checkinteger(L, 1);
+    for (int i = 1; i <= n; ++i) lua_pushinteger(L, 10 * i);
+    return n;
+}
+static void vm44_probe(lua_State *L, void *out) {
+    extern int isaac_lua_can_elide_ref(lua_State *);
+    *(int *)out = isaac_lua_can_elide_ref(L);
+}
 /* Round 111: a luabridge-shaped class for the native __index (host_lua.c). */
 static int selftest_ix_cf(lua_State *L) { (void)L; return 0; }
 static int selftest_ix_getter(lua_State *L) {
@@ -64,7 +74,9 @@ static int selftest_ix_getter2(lua_State *L) {
     lua_pushstring(L, "got2");
     return 1;
 }
+static unsigned selftest_ec_calls;
 static int selftest_ec_index_helper(lua_State *L) {
+    ++selftest_ec_calls;
     extern int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
                                              void **getter_uv0, int *was_endclass);
     lua_CFunction gfn = NULL;
@@ -4886,18 +4898,31 @@ int main(int argc, char **argv) {
                   "class check: a negative index is left to the game; the plain index of the same object is answered");
             luaL_dostring(L, "__gcl_fake = nil");
 
-            /* Wave 2: class-check cache hit + explicit invalidation & static __index fast path */
+            /* Registry references may grow the array and relocate lightuserdata keys. */
             {
-                extern void isaac_lua_cache_invalidate(void);
                 extern int isaac_lua_index_static_fast(lua_State *L, lua_CFunction *getter_fn, void **getter_uv0);
                 GCL_OBJ("__gcl_d2");
                 check(GCL_YES(0) && GCL_YES(0), "class check cache: repeated positive check hits cleanly");
+                lua_gc(L, LUA_GCSTOP, 0);
+                uint32_t epoch = isaac_lua_cache_epoch();
+                int refs[256];
+                for (int j = 0; j < 256; ++j) {
+                    lua_pushinteger(L, j);
+                    refs[j] = luaL_ref(L, LUA_REGISTRYINDEX);
+                }
+                for (int j = 255; j >= 0; --j) luaL_unref(L, LUA_REGISTRYINDEX, refs[j]);
+                check(isaac_lua_cache_epoch() == epoch && GCL_YES(0),
+                      "class check cache: registry growth and 256 ref/unref pairs preserve the epoch");
+                lua_pushlightuserdata(L, isaac_g(key));
+                lua_getglobal(L, "__gcn_class");
+                lua_rawset(L, LUA_REGISTRYINDEX);
+                check(isaac_lua_cache_epoch() == epoch + 1u && GCL_YES(0),
+                      "class check cache: raw registry lightuserdata write invalidates once");
                 luaL_dostring(L, "__gcl_d2.__parent = __gcl_plain");
-                isaac_lua_cache_invalidate();
                 check(GCL_NO(key, 0), "class check cache: invalidate reflects __parent mutation");
                 luaL_dostring(L, "__gcl_d2.__parent = __gcl_d");
-                isaac_lua_cache_invalidate();
                 check(GCL_YES(0), "class check cache: re-matches after restoring __parent");
+                lua_gc(L, LUA_GCRESTART, 0);
 
                 /* static __index (0x0085c810): returns non-cfunction values directly, getters, parent, nil */
                 lua_settop(L, 0);
@@ -5404,6 +5429,18 @@ int main(int argc, char **argv) {
 
         /* 2. Wrapped EndClass __index cache (g_lb_ec_cache) mimics REPENTOGON */
         isaac_lua_native_set_mode(1);
+        lua_pushcfunction(L, selftest_multret);
+        lua_setglobal(L, "__multret");
+        check(luaL_dostring(L,
+            "local function many(n) if n==0 then return elseif n==1 then return 10 "
+            "elseif n==2 then return 10,20 else return 10,20,30,40 end end\n"
+            "local function tail(f,n) return f(n) end\n"
+            "for _,f in ipairs{many,__multret} do for _,n in ipairs{0,1,2,4} do "
+            "local a,b=table.pack(f(n)),table.pack(tail(f,n)) "
+            "assert(a.n==n and b.n==n) for j=1,n do assert(a[j]==j*10 and b[j]==a[j]) end "
+            "end end __multret=nil") == LUA_OK,
+            "Lua and C MULTRET preserve zero, one, two and four results in nested and tail calls");
+        lua_settop(L, 0);
         lua_pushcfunction(L, selftest_ix_cf);      lua_setglobal(L, "__r33_cf");
         lua_pushcfunction(L, selftest_ix_getter);  lua_setglobal(L, "__r33_get1");
         lua_pushcfunction(L, selftest_ix_getter2); lua_setglobal(L, "__r33_get2");
@@ -5415,11 +5452,17 @@ int main(int argc, char **argv) {
         luaL_dostring(L,
             "__r33_parent = { ParentMethod = __r33_cf, __propget = { ParentProp = __r33_get1 } }\n"
             "__r33_mt = { __parent = __r33_parent, __propget = {} }\n"
+            "setmetatable(__r33_mt, __r33_mt) setmetatable(__r33_parent, __r33_parent)\n"
+            "setmetatable(__r33_parent.__propget, __r33_parent.__propget)\n"
             "__r33_mt.__index = function(self, k)\n"
             "  if k == 'RgonOnly' then return 777 end\n"
             "  return __r33_ec(self, k)\n"
             "end\n");
-        lua_newuserdata(L, 8);
+        uint32_t *r33_ud = lua_newuserdata(L, 16);
+        r33_ud[0] = 0x00b753c8u;
+        r33_ud[1] = isaac_va(r33_ud) + 8u;
+        r33_ud[2] = 0;
+        r33_ud[3] = 0x80000000u;
         lua_getglobal(L, "__r33_mt");
         lua_setmetatable(L, -2);
         lua_setglobal(L, "__r33_u");
@@ -5444,6 +5487,54 @@ int main(int argc, char **argv) {
               lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got2") == 0,
               "r33 ec_cache: mutating monitored nm/parent/__propget immediately invalidates cache");
         lua_settop(L, 0);
+        /* With the native closure as __index, OP_GETTABLE itself answers
+         * the second access. Count closure entries to distinguish an EC hit. */
+        lua_gc(L, LUA_GCSTOP, 0);
+        unsigned calls = selftest_ec_calls;
+        check(luaL_dostring(L,
+            "__r33_mt.__index=__r33_ec local u=__r33_u "
+            "assert(u.NmVal==456 and u.NmVal==456)") == LUA_OK && selftest_ec_calls == calls + 1u,
+            "self-metatable EndClass VM cache bypasses the second closure entry");
+        uint32_t epoch = isaac_lua_cache_epoch();
+        check(luaL_dostring(L, "rawset(__r33_mt,'method',__r33_cf)") == LUA_OK &&
+              isaac_lua_cache_epoch() == epoch + 1u,
+              "rawset on the monitored self-metatable invalidates the VM cache");
+        /* Register a real unsigned thunk and the PE's [ecx+4] leaf through
+         * the game-facing shim. The hot read must sample the changed field. */
+        lua_rawgetp(L, LUA_REGISTRYINDEX, isaac_g(0x00c8297au));
+        lua_getglobal(L, "__r33_mt");
+        lua_pushboolean(L, 1);
+        lua_rawsetp(L, -2, isaac_g(0x00c7f4b8u));
+        lua_pushvalue(L, -1);
+        lua_setfield(L, -2, "__const");
+        lua_pushvalue(L, -1);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, isaac_g(0x00c8297au));
+        lua_getfield(L, -1, "__propget");
+        *(uint32_t *)lua_newuserdata(L, 4) = 0x004073c0u;
+        LFRAME();
+        LARG(0, isaac_va(L));
+        LARG(1, 0x0089de30u);
+        LARG(2, 1);
+        imp_lua5_3_3r__lua_pushcclosure(&lc);
+        lua_setfield(L, -2, "Unsigned");
+        lua_pop(L, 2);
+        calls = selftest_ec_calls;
+        check(luaL_dostring(L, "assert(__r33_u.Unsigned==2147483648)") == LUA_OK &&
+              selftest_ec_calls == calls + 1u, "decoded u32 thunk preserves the high bit");
+        r33_ud[3] = 0xffffffffu;
+        check(luaL_dostring(L, "assert(__r33_u.Unsigned==4294967295)") == LUA_OK &&
+              selftest_ec_calls == calls + 1u, "VM u32 property rereads guest memory without calling EndClass");
+        lua_settop(L, 1);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, isaac_g(0x00c8297au));
+        check(luaL_dostring(L, "assert(__r33_u.ParentProp=='got2')") == LUA_OK,
+              "EndClass caches the inherited getter after a class mutation");
+        epoch = isaac_lua_cache_epoch();
+        check(luaL_dostring(L,
+            "setmetatable(__r33_nm,{__index={ParentProp=91}}) assert(__r33_u.ParentProp==91)") == LUA_OK &&
+              isaac_lua_cache_epoch() == epoch + 1u,
+              "setmetatable on newMeta invalidates and its __index wins over the cached getter");
+        lua_settop(L, 0);
+        lua_gc(L, LUA_GCRESTART, 0);
         luaL_dostring(L, "__r33_u, __r33_mt, __r33_parent, __r33_nm, __r33_ec, __r33_cf, __r33_get1, __r33_get2 = nil");
 
         /* 3. Small-object Lua slab allocator: churn + cross-class realloc data integrity */
@@ -5466,6 +5557,20 @@ int main(int argc, char **argv) {
         isaac_lua_slab_counts(sc1);
         check(realloc_ok && sum_ok == 45150 && sc1[0] > sc0[0],
               "r33 lua slab: small-object reuse hits slab and preserves cross-class realloc contents");
+        {
+            extern void isaac_lua_with_owned_buffer(lua_State *, void *,
+                void (*)(lua_State *, void *), void *);
+            lua_pushboolean(L, 1);
+            int ref = luaL_ref(L, LUA_REGISTRYINDEX), ok = 0;
+            luaL_unref(L, LUA_REGISTRYINDEX, ref);
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            size_t live = mallinfo().uordblks;
+            void *snapshot = malloc(4096);
+            if (snapshot)
+                isaac_lua_with_owned_buffer(L, snapshot, vm44_probe, &ok);
+            check(ok && mallinfo().uordblks == live,
+                  "r44: registry slot reusable and snapshot released");
+        }
     }
 
     tl = isaac_lua_trampolines_used();

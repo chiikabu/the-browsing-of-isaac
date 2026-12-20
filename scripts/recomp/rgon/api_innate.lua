@@ -81,6 +81,7 @@ local SEED_MARK, SEED_MASK = 0x1a7e, 0xffff
 local GOLDEN, MASK = 0x8000, 0x7fff
 local HIDE_FLAGS = EntityFlag.FLAG_NO_QUERY | EntityFlag.FLAG_NO_TARGET
 
+local KINDS = { "c", "t" }
 local M = ModCallbacks
 local CB = { c = { add = M.MC_POST_ADD_INNATE_COLLECTIBLE, remove = M.MC_POST_REMOVE_INNATE_COLLECTIBLE },
              t = { add = M.MC_POST_ADD_INNATE_TRINKET, remove = M.MC_POST_REMOVE_INNATE_TRINKET } }
@@ -156,7 +157,7 @@ local function recompute()
         if w then keep[GetPtrHash(w)] = true end
       end
     end
-    for _, kind in ipairs({ "c", "t" }) do
+    for _, kind in ipairs(KINDS) do
       for _, g in pairs(r[kind].groups) do n_temp = n_temp + #g.temp end
     end
   end
@@ -525,9 +526,9 @@ listen(M.MC_POST_PEFFECT_UPDATE, function(_, player)
   if n_temp <= 0 then return end
   local r = rec_of(player, false)
   if not r then return end
-  for _, kind in ipairs({ "c", "t" }) do
+  for _, kind in ipairs(KINDS) do
     local K = r[kind]
-    local expired = {}                      -- { key, id, n }
+    local expired                           -- { key, id, n }, allocated lazily
     for key, g in pairs(K.groups) do
       local i = 1
       while i <= #g.temp do
@@ -536,27 +537,30 @@ listen(M.MC_POST_PEFFECT_UPDATE, function(_, player)
         if e[3] <= 0 then
           table.remove(g.temp, i)
           n_temp = n_temp - 1
+          if not expired then expired = {} end
           expired[#expired + 1] = { key, e[1], e[2] }
         else
           i = i + 1
         end
       end
     end
-    if #expired > 0 then
+    if expired then
       local ids = {}
-      for _, x in ipairs(expired) do ids[x[2]] = true drop_if_empty(K, x[1]) end
+      for i = 1, #expired do local x = expired[i] ids[x[2]] = true drop_if_empty(K, x[1]) end
       sync(player, r, kind, ids)
-      for _, x in ipairs(expired) do fire(kind, "remove", player, x[2], x[1], x[3], true) end
+      for i = 1, #expired do local x = expired[i] fire(kind, "remove", player, x[2], x[1], x[3], true) end
     end
   end
 end, CallbackPriority.IMPORTANT)
 
 -- the game shows a familiar again on every update
 listen(M.MC_FAMILIAR_UPDATE, function(_, fam)
+  if n_wisps <= 0 then return end
   if live_wisps[GetPtrHash(fam)] then fam.Visible = false end
 end, CallbackPriority.IMPORTANT)
 -- nothing hurts a hidden wisp (it has no collision; an explosion does not ask)
 listen(M.MC_ENTITY_TAKE_DMG, function(_, ent)
+  if n_wisps <= 0 then return end
   if ent.Type == EntityType.ENTITY_FAMILIAR and ent.Variant == ITEM_WISP and live_wisps[GetPtrHash(ent)] then return false end
 end, CallbackPriority.IMPORTANT)
 
@@ -612,7 +616,7 @@ local function snapshot()
   for i, p in ipairs(players()) do
     local r = rec_of(p, false)
     if r then
-      for _, kind in ipairs({ "c", "t" }) do
+      for _, kind in ipairs(KINDS) do
         for key, g in pairs(r[kind].groups) do
           for id, n in pairs(g.perm) do lines[#lines + 1] = table.concat({ i, kind, "g", "=" .. esc(key), id, n, -1 }, " ") end
           for _, e in ipairs(g.temp) do lines[#lines + 1] = table.concat({ i, kind, "g", "=" .. esc(key), e[1], e[2], e[3] }, " ") end

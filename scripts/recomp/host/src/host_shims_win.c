@@ -72,6 +72,7 @@ static const char *win_class_of(uint32_t name_va, int wide, char *buf,
 }
 
 static uint32_t win_register_class(uint32_t pwcx, int wide, CpuState *cpu) {
+    (void)cpu;
     if (!isaac_is_guest_va(pwcx)) return 0;
     char name[64];
     uint32_t name_va = isaac_r32(pwcx + 0x28);
@@ -96,6 +97,7 @@ static uint32_t win_create(uint32_t ex_style, uint32_t cls_va, int wide,
                            uint32_t name_va, uint32_t style,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            CpuState *cpu) {
+    (void)cpu;
     char cls[64], title[128];
     const char *c = win_class_of(cls_va, wide, cls, sizeof cls);
     char tbuf[128];
@@ -776,28 +778,79 @@ int isaac_web_yield_enabled(void) {
  * wall clock lost, the carry stuck at its 8 ms cap. Here the timer is set
  * that much before the deadline and the rest is spent in MessageChannel hops
  * (plain tasks: input, fetches and frames still run between them) until the
- * deadline has passed, so a wait never ends early either.
- *   mode 1 (the default): the timer to 10 ms before a deadline more than
+ * deadline has passed for modes that use hops.
+ *   mode 1: the timer to 10 ms before a deadline more than
  *           12 ms away, hops for the rest (the profiling prototype);
  *   mode 2: the timer to the deadline less the timers' running mean lateness
  *           (learnt from each timer that fired), hops only for what is left
  *           when it fires early -- a late timer costs no hops at all;
  *   mode 3: as 2, less also twice the lateness's running mean deviation, so
  *           most timers fire early and the hops make the rest exact.
- * A hidden page keeps the plain timer (no hops in a background tab). Returns
- * the hops taken. ISAAC_SKIPWAIT=0 restores the plain timer, =1..3 the modes. */
-EM_ASYNC_JS(int, isaac_wait_js, (double ms, int mode), {
+ *   mode 4 (default): at most 3 ms of lead and eight tasks on desktop.
+ * Low RAM uses one rounded timer with up to 4 ms of mean compensation.
+ * Short and hidden waits use plain timers. Modes 0..3 retain
+ * their original timing for comparisons. Returns the hops taken. */
+EM_ASYNC_JS(int, isaac_wait_js, (double ms, int mode, int low_ram), {
     var M = Module, t0 = performance.now(), end = t0 + ms, hops = 0;
-    if (mode === 0 || (typeof document !== "undefined" && document.hidden)) {
-        await new Promise(function (resolve) { setTimeout(resolve, ms); });
-        return 0;
-    }
-    if (!M.isaacWaitChannel) {
+    function ensureChannel() {
+        if (M.isaacWaitChannel) return;
         M.isaacWaitChannel = new MessageChannel();
         M.isaacWaitChannel.port1.onmessage = function () {
             var r = M.isaacWaitResolve; M.isaacWaitResolve = null; if (r) r();
         };
     }
+    if (mode === 4) {
+        var hidden = function () { return typeof document !== "undefined" && document.hidden; };
+        var reset = function () { M.isaacWaitLate = M.isaacWaitDev = 0; };
+        var background = hidden();
+        if (!(M.isaacWaitLate >= 0) || t0 - M.isaacWaitLast > 50 || background) reset();
+        var noHops = low_ram >= 1 || ms <= 4 || background;
+        var adaptive = !background && ms > 4;
+        var lowTimer = adaptive && low_ram >= 1;
+        var lead4 = !adaptive ? 0 : lowTimer ? Math.min(4, M.isaacWaitLate)
+                                             : Math.min(3, M.isaacWaitLate + M.isaacWaitDev);
+        var delay = lowTimer ? Math.max(0, Math.round(ms - lead4)) : Math.ceil(ms - lead4);
+        await new Promise(function (resolve) { setTimeout(resolve, delay); });
+        var now = performance.now(), late4 = now - t0 - delay;
+        if (hidden() || late4 > 50) {
+            reset();
+            noHops = true;
+            lowTimer = false;
+        } else if (adaptive) {
+            late4 = Math.max(0, late4);
+            M.isaacWaitDev += (Math.abs(late4 - M.isaacWaitLate) - M.isaacWaitDev) / 8;
+            M.isaacWaitLate += (late4 - M.isaacWaitLate) / 8;
+        }
+        if (now < end && !noHops && end - now <= 3) {
+            ensureChannel();
+            await new Promise(function (resolve) {
+                var step = function () {
+                    now = performance.now();
+                    if (hidden()) { reset(); resolve(); return; }
+                    if (now >= end || hops >= 8) { resolve(); return; }
+                    ++hops;
+                    M.isaacWaitResolve = step;
+                    M.isaacWaitChannel.port2.postMessage(0);
+                };
+                step();
+            });
+        }
+        // Re-arming a slightly early low-RAM timer would pay the same
+        // overshoot twice. Keep the backstop for a stalled or early clock
+        // outside the lead plus half a millisecond of rounding.
+        if (now < end && !(lowTimer && now > t0 && end - now <= 4.5)) {
+            await new Promise(function (resolve) { setTimeout(resolve, Math.ceil(end - now)); });
+            now = performance.now();
+        }
+        if (hidden() || now - end > 50) reset();
+        M.isaacWaitLast = now;
+        return hops;
+    }
+    if (mode === 0 || (typeof document !== "undefined" && document.hidden)) {
+        await new Promise(function (resolve) { setTimeout(resolve, ms); });
+        return 0;
+    }
+    ensureChannel();
     if (!(M.isaacWaitLate >= 0)) { M.isaacWaitLate = 0; M.isaacWaitDev = 0; }
     await new Promise(function (resolve) {
         var hop = function () {
@@ -1108,7 +1161,7 @@ static int gate_wait_mode(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("ISAAC_SKIPWAIT");
-        v = (e && *e >= '0' && *e <= '3') ? *e - '0' : 1;     /* mode 1: measured best at CPU x4 */
+        v = (e && *e >= '0' && *e <= '4') ? *e - '0' : 4;
         if (e && *e) isaac_log("[isaac][frame] ISAAC_SKIPWAIT=%d: the render gate's waits are %s", v,
                                v ? "timers that end in hops at the deadline (isaac_wait_js)" : "plain timers");
     }
@@ -1117,7 +1170,7 @@ static int gate_wait_mode(void) {
 static void gate_wait(double ms) {
     int m = gate_wait_mode();
     if (!m) emscripten_sleep((unsigned)(ms + 0.5));
-    else g_rg_hops += (uint32_t)isaac_wait_js(ms, m);
+    else g_rg_hops += (uint32_t)isaac_wait_js(ms, m, m == 4 ? rg_low_ram_level() : 0);
 }
 int isaac_render_gate(void) {
     static int mode = -1;

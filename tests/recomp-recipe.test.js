@@ -257,3 +257,69 @@ test('version 2: a stream one frame short, other samples, or a cut recipe never 
   try { const x = decode(bad.subarray(0, bad.length - 1), good); if (x instanceof Promise) await x; } catch { threw = true; }
   assert.ok(threw, 'a truncated version 2 recipe throws or rejects');
 });
+﻿
+function vorbisParts(n) {
+  const bytes = [82, 87, 2];
+  const word = (x) => bytes.push(x & 255, (x >>> 8) & 255, 0, 0);
+  word(n * 4); bytes.push(1, 0, 1, 1); word(44100); word(1); bytes.push(0);
+  bytes.push(1); word(n * 4); word(0); bytes.push(0, n, 0);
+  for (let i = 0; i < n; i++) {
+    bytes.push(3, 1); word(2); word(0); word(4); word(0); bytes.push(0);
+    word(1); word(2); bytes.push(1, i);
+  }
+  return Uint8Array.from(bytes);
+}
+
+function codecHarness(failure) {
+  const counts = { active: 0, peak: 0, closed: 0, released: 0 };
+  const fail = (where) => { if (failure === where) throw new Error(where); };
+  class Decoder {
+    constructor(callbacks) {
+      fail('constructor');
+      counts.peak = Math.max(counts.peak, ++counts.active);
+      this.callbacks = callbacks;
+    }
+    configure() { fail('configure'); }
+    decode() {
+      fail('decode');
+      this.callbacks.output({
+        numberOfFrames: 2,
+        copyTo(view) { fail('copy'); view.set([0.25, -0.5]); },
+        close() { counts.released++; fail('release'); },
+      });
+    }
+    flush() {
+      fail('flush');
+      if (failure === 'callback') {
+        queueMicrotask(() => this.callbacks.error(new Error('callback')));
+        return Promise.reject(new Error('second error'));
+      }
+      if (failure === 'reject') return Promise.reject(new Error('reject'));
+      return new Promise(setImmediate);
+    }
+    close() { counts.active--; counts.closed++; }
+  }
+  // Round-trip the exact self-contained source used by helper Workers.
+  const run = new Function('AudioDecoder', 'EncodedAudioChunk', 'return ' + String(decode))(Decoder, class {});
+  return { run, counts };
+}
+
+test('R44 AudioData and AudioDecoder ownership survives synchronous and asynchronous failures', async () => {
+  for (const where of ['constructor', 'configure', 'decode', 'copy', 'release', 'flush', 'reject', 'callback']) {
+    const { run, counts } = codecHarness(where);
+    await assert.rejects(run(vorbisParts(1)), new RegExp(where));
+    assert.equal(counts.active, 0, where);
+    assert.equal(counts.closed, where === 'constructor' ? 0 : 1, where);
+    assert.equal(counts.released, ['constructor', 'configure', 'decode'].includes(where) ? 0 : 1, where);
+  }
+});
+
+test('R44 simultaneous recipe windows share decoder capacity and keep PCM byte order', async () => {
+  const { run, counts } = codecHarness();
+  const results = await Promise.all([run(vorbisParts(7)), run(vorbisParts(11)), run(vorbisParts(2))]);
+  assert.ok(counts.peak >= 2 && counts.peak <= 4);
+  assert.deepEqual(counts, { active: 0, peak: 3, closed: 20, released: 20 });
+  for (const result of results) for (let i = 0; i < result.length; i += 4) {
+    assert.deepEqual([...result.subarray(i, i + 4)], [0, 32, 0, 192]);
+  }
+});

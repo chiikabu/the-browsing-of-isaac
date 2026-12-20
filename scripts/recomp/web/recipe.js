@@ -134,6 +134,7 @@ function isaacRecipeDecode(src, vorbis) {
         out[(f0 + i2) * 2 + 1] = R;
       }
     }
+    if (LITTLE) return new Uint8Array(out.buffer);
     var bytes = new Uint8Array(out.length * 2);
     for (var s2 = 0; s2 < out.length; s2++) { var v2 = out[s2]; bytes[s2 * 2] = v2 & 255; bytes[s2 * 2 + 1] = (v2 >> 8) & 255; }
     return bytes;
@@ -141,31 +142,37 @@ function isaacRecipeDecode(src, vorbis) {
 
   // the stream decoded into one plane per channel, `need` frames long at most: each
   // output is copied straight to its place, and what lies past the share is not copied
-  function webcodecs(head, packets, need) {
+  async function webcodecs(head, packets, need) {
     if (typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') {
-      return Promise.reject(new Error('WebCodecs AudioDecoder (Vorbis) is not supported in this browser'));
+      throw new Error('WebCodecs AudioDecoder (Vorbis) is not supported in this browser');
     }
-    return new Promise(function (resolve, reject) {
-      var planes = [], frames = 0;
-      for (var c0 = 0; c0 < head.ch; c0++) planes.push(new Float32Array(need));
-      var dec = new AudioDecoder({
-        output: function (d) {
-          var take = Math.min(d.numberOfFrames, need - frames);
-          for (var c = 0; take > 0 && c < head.ch; c++) {
-            d.copyTo(planes[c].subarray(frames, frames + take), { planeIndex: c, frameCount: take, format: 'f32-planar' });
-          }
-          frames += Math.max(0, take);
-          d.close();
-        },
-        error: function (e) { reject(e); }
+    var planes = [], frames = 0, dec, failed = false;
+    for (var c0 = 0; c0 < head.ch; c0++) planes.push(new Float32Array(need));
+    try {
+      await new Promise(function (resolve, reject) {
+        function fail(e) { failed = true; reject(e); }
+        dec = new AudioDecoder({
+          output: function (d) {
+            try {
+              if (failed) return;
+              var take = Math.min(d.numberOfFrames, need - frames);
+              for (var c = 0; take > 0 && c < head.ch; c++) {
+                d.copyTo(planes[c].subarray(frames, frames + take), { planeIndex: c, frameCount: take, format: 'f32-planar' });
+              }
+              frames += Math.max(0, take);
+            } catch (e) { fail(e); }
+            finally { try { d.close(); } catch (e) { fail(e); } }
+          },
+          error: fail
+        });
+        dec.configure({ codec: 'vorbis', sampleRate: head.rate, numberOfChannels: head.ch, description: head.desc });
+        for (var i = 0; !failed && i < packets.length; i++) dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: i * 1000, data: packets[i] }));
+        if (!failed) dec.flush().then(resolve, fail);
       });
-      dec.configure({ codec: 'vorbis', sampleRate: head.rate, numberOfChannels: head.ch, description: head.desc });
-      for (var i = 0; i < packets.length; i++) dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: i * 1000, data: packets[i] }));
-      dec.flush().then(function () {
-        dec.close();
-        resolve(planes.map(function (pl) { return pl.subarray(0, frames); }));
-      }, reject);
-    });
+      return planes.map(function (pl) { return pl.subarray(0, frames); });
+    } finally {
+      if (dec) try { dec.close(); } catch (_) { /* the browser may already have closed a failed decoder */ }
+    }
   }
   var LITTLE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -248,7 +255,24 @@ function isaacRecipeDecode(src, vorbis) {
   }
   if (!jobs.length) return seal();
   var decode = vorbis || webcodecs;
-  return Promise.all(jobs.map(function (j) {
+  // The page sends this function alone to each Worker. Share permits across
+  // simultaneous windows in the same isolate, including overlapping flushes.
+  var pool = isaacRecipeDecode.pool || (isaacRecipeDecode.pool = { free: 3, waiting: [] });
+  var next = 0;
+  async function lane() {
+    while (next < jobs.length) {
+      var j = jobs[next++];
+      if (pool.free) pool.free--;
+      else await new Promise(function (resume) { pool.waiting.push(resume); });
+      try { await unpack(j); }
+      catch (e) { next = jobs.length; throw e; }
+      finally {
+        if (pool.waiting.length) pool.waiting.shift()();
+        else pool.free++;
+      }
+    }
+  }
+  function unpack(j) {
     var need = j.lead + j.frames;
     return Promise.resolve(decode(j.head, j.packets, need)).then(function (planes) {
       // the share's frames, after the context, as 16-bit little-endian samples
@@ -269,5 +293,8 @@ function isaacRecipeDecode(src, vorbis) {
       }
       j.plain.set(pcm16.subarray(j.skip, j.skip + j.take), j.at);
     });
-  })).then(seal);
+  }
+  var lanes = [];
+  for (var li = 0; li < Math.min(3, jobs.length); li++) lanes.push(lane());
+  return Promise.all(lanes).then(seal);
 }

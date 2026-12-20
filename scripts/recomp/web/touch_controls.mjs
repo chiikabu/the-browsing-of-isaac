@@ -155,11 +155,11 @@ export function touchMode(previous, { available, running, transit, paused, dead 
 // the jump into a trapdoor, the nightmare between floors), which draw no HUD.
 export const overlayShown = (mode, cinematic) => mode === 'game' && !cinematic;
 
-// The bar is redrawn only when this changes, so it names everything the drawing
-// reads: what is on the bar, what is pressed, its scale and orientation, the
-// mode -- and whether a cinematic is hiding it.
+// Serializable diagnostic key for a planned bar. The live loop compares the
+// readRun snapshots directly, before allocating any plan or pressed set.
 export const barDrawKey = (plan, pressed, scale, upright, mode, cinematic) => JSON.stringify([
   plan.items.map((i) => [i.kind, i.who, i.item && i.item.id, i.item && i.item.charge, i.item && i.item.kind,
+    i.item?.max, i.item?.timed, i.item?.special, i.badge, i.x, i.y, i.w, i.h,
     i.player && i.player.bombs, i.player && i.player.goldenBomb, i.active && i.active.id]),
   [...pressed], scale, upright, mode, cinematic]);
 
@@ -303,7 +303,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
 
   let state = readState();
   let enabled = preference === '1' || coarse.matches;
-  let available = false, blurred = false, destroyed = false, raf = 0, timer = 0, lastTick = 0;
+  let available = false, blurred = false, destroyed = false, raf = null, timer = null, lastTick = 0;
   let lastFrame = -1, touchDirty = true, lastHidden = false, lastBlurred = false;
   let lastRootHidden = true, lastCinematic = false, lastDocTouch = null, lastDocReady = null;
   let cachedBox = null, cachedInsets = null, stageObserver = null;
@@ -385,7 +385,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
         art.font = parseBmfont(fnt.buffer.slice(fnt.byteOffset, fnt.byteOffset + fnt.byteLength));
         art.hud = spec;
         art.ready = true;
-        barKey = '';
+        barDirty = true;
         markDirty();
       } catch (error) { console.warn(`[touch] item bar art unavailable: ${error.message || error}`); }
     })();
@@ -408,13 +408,15 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   // Rebirth) and larger in the portrait deck under the picture. Every item gets
   // the same slot, so the bar is evenly spaced whatever is in it; a second item
   // (Schoolbag, a second pocket slot) is a small badge on its slot's corner.
-  let barItems = [], barKey = '', barScale = 1, barRect = null;
+  let barItems = [], barDirty = true, barScale = 1, barRect = null;
+  let barPlan = null, barMain = null, barTwin = null, barMode, barCinematic, barWidth, barHeight, drawnScale;
+  const isEsau = (p) => p.type === PLAYER_ESAU;
   const BAR_K = 4, SLOT = 44, SLOT_H = 36, BADGE = 16;
 
   function players() {
     if (!run || !run.players.length) return [];
     const main = run.players[0];
-    const esau = main.type === PLAYER_JACOB ? run.players.find((p) => p.type === PLAYER_ESAU) : null;
+    const esau = main.type === PLAYER_JACOB ? run.players.find(isEsau) : null;
     return esau ? [main, esau] : [main];
   }
 
@@ -514,13 +516,42 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     return true;
   }
 
+  // readRun produces fresh, immutable snapshots. Compare only fields used by
+  // planBar and its painters, including pocket actives and charge-bar overlays.
+  function sameBarPlayer(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.type !== b.type || a.bombs !== b.bombs || a.goldenBomb !== b.goldenBomb) return false;
+    for (let i = 0; i < 4; i++) {
+      const x = a.actives[i], y = b.actives[i];
+      if (x?.id !== y?.id || x?.charge !== y?.charge || x?.max !== y?.max ||
+          x?.timed !== y?.timed || x?.special !== y?.special) return false;
+    }
+    for (let i = 0; i < 2; i++) {
+      const x = a.pockets[i], y = b.pockets[i];
+      if (x?.id !== y?.id || x?.kind !== y?.kind) return false;
+    }
+    return true;
+  }
+  function barPressed(item) {
+    for (const p of pointers.values()) {
+      if (p.barItem && p.barItem.kind === item.kind && p.barItem.who === item.who) return true;
+    }
+    return false;
+  }
   function drawBar() {
-    const plan = planBar();
-    const pressed = new Set([...pointers.values()].filter((p) => p.barItem).map((p) => p.barItem.kind + (p.barItem.who || '')));
-    const key = barDrawKey(plan, pressed, barScale, portrait(), mode, !!state.cinematic);
-    if (key === barKey) return;
-    barKey = key;
-    barItems = plan.items;
+    const main = run?.players[0], twin = main?.type === PLAYER_JACOB ? run.players.find(isEsau) : null;
+    if (!barPlan || !sameBarPlayer(main, barMain) || !sameBarPlayer(twin, barTwin)) {
+      barMain = main; barTwin = twin;
+      barPlan = planBar();
+      barItems = barPlan.items;
+      barDirty = true;
+    }
+    // Pointer edges, resize observers and art completion invalidate the paint.
+    if (!barDirty && mode === barMode && !!state.cinematic === barCinematic &&
+        innerWidth === barWidth && innerHeight === barHeight && drawnScale === barScale) return;
+    barDirty = false; barMode = mode; barCinematic = !!state.cinematic;
+    barWidth = innerWidth; barHeight = innerHeight; drawnScale = barScale;
+    const plan = barPlan;
     const k = BAR_K;
     const width = Math.max(1, plan.width), height = plan.height;
     if (bar.width !== width * k || bar.height !== height * k) { bar.width = width * k; bar.height = height * k; }
@@ -529,7 +560,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     bar.hidden = !art.ready || !plan.items.length || !overlayShown(mode, state.cinematic);
     if (bar.hidden) return;
     for (const item of plan.items) {
-      const down = pressed.has(item.kind + (item.who || '')) ? 1 : 0;
+      const down = barPressed(item) ? 1 : 0;
       // a slot's art is centred in it; the active item leaves room for its charge
       const cy = item.y + down + (SLOT_H - 32) / 2;
       if (item.kind === 'active') {
@@ -555,6 +586,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       }
     }
     positionBar(plan);
+    drawnScale = barScale;
   }
 
   function positionBar(plan = { width: bar.width / BAR_K, height: bar.height / BAR_K }) {
@@ -617,7 +649,10 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       inRun,
     });
   }
-  const pointersHold = (kind) => [...pointers.values()].some((p) => p.hot === kind);
+  const pointersHold = (kind) => {
+    if (pointers.size) for (const p of pointers.values()) if (kind === 'back' ? p.back : p.hot === kind) return true;
+    return false;
+  };
   function twinRole() {
     const list = run ? run.players : [];
     const main = list[0];
@@ -939,7 +974,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     input.tap('touch:menu', 'escape');
   }
   function drawBack() {
-    const on = backOn(), rect = on ? backPlace() : null, down = on && [...pointers.values()].some((p) => p.back);
+    const on = backOn(), rect = on ? backPlace() : null, down = on && pointersHold('back');
     const key = on ? `${rect.x}:${rect.y}:${rect.w}:${down}` : 'off';
     if (key === backKey) return;
     backKey = key;
@@ -1036,6 +1071,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     input.reset();
     keyboard.reset();
     for (const pointer of pointers.values()) {
+      clearTimeout(pointer.holdTimer);
       try { if (root.hasPointerCapture(pointer.id)) root.releasePointerCapture(pointer.id); } catch { /* gone */ }
     }
     pointers.clear();
@@ -1043,7 +1079,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     pad.pointer = null; pad.dir = null;
     restSticks();
     mapLatched = false;
-    barKey = '';
+    barDirty = true;
   }
   function refresh() {
     const previousFrame = state.frame;
@@ -1184,9 +1220,12 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       pointer.hot = item ? item.kind : hot;
       pointer.does = behaviour(item ? item.kind : hot, pointer.owner, item ? item.who : null);
       if (pointer.does.down) pointer.does.down();
-      if (pointer.does.hold) pointer.holdTimer = setTimeout(() => { pointer.held = true; pointer.does.hold(); vibrate(20); }, HOLD_MS);
+      if (pointer.does.hold) pointer.holdTimer = setTimeout(() => {
+        if (pointers.get(id) !== pointer || !pointer.does) return;
+        pointer.held = true; pointer.does.hold(); vibrate(20);
+      }, HOLD_MS);
       vibrate(10);
-      barKey = '';
+      barDirty = true;
       return;
     }
     // Portrait keeps sticks in the deck below the picture: forward non-HUD stage touches as mouse clicks.
@@ -1267,7 +1306,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     // A press that wanders off an icon before its hold becomes a stick.
     if (pointer.does && pointer.moved && !pointer.held && !pointer.does.down) {
       clearTimeout(pointer.holdTimer);
-      pointer.does = null; pointer.barItem = null; pointer.hot = null; barKey = '';
+      pointer.does = null; pointer.barItem = null; pointer.hot = null; barDirty = true;
       startStick(pointer, pointer.sx, pointer.sy, stageBox());
       if (pointer.stick) moveStick(pointer.stick, pointer.x, pointer.y);
     }
@@ -1338,7 +1377,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       if (pointer.hot === 'map' && !quick && mapLatched) { mapLatched = false; input.setKeys('touch:map', []); }
     }
     input.release(pointer.owner);
-    barKey = '';
+    barDirty = true;
     markDirty();
   }
   function pointerCancel(event) {
@@ -1349,8 +1388,11 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     if (pointer.mouse) keyboard.mouse.cancel(pointer.id);
     if (pointer.stick) releaseStick(pointer.stick);
     if (pointer.pad) { pad.pointer = null; pad.dir = null; restPad(); }
-    input.release(pointer.owner);
-    barKey = '';
+    // A cancelled final pointer may never get another game poll to finish a
+    // twin chord. While other fingers are down, keep their ownership intact.
+    if (!pointers.size) { input.reset(); mapLatched = false; }
+    else input.release(pointer.owner);
+    barDirty = true;
     markDirty();
   }
 
@@ -1369,15 +1411,15 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   });
 
   function startLoop() {
-    if (destroyed || raf) return;
+    if (destroyed || raf !== null || document.hidden) return;
     ensureArt();
     lastTick = performance.now();
     raf = requestAnimationFrame(frameLoop);
-    if (!timer) timer = setInterval(() => { if (performance.now() - lastTick > 90) tick(); }, 50);
+    if (timer === null) timer = setInterval(() => { if (performance.now() - lastTick > 90) tick(); }, 50);
   }
   function stopLoop() {
-    if (raf) { cancelAnimationFrame(raf); raf = 0; }
-    if (timer) { clearInterval(timer); timer = 0; }
+    if (raf !== null) { cancelAnimationFrame(raf); raf = null; }
+    if (timer !== null) { clearInterval(timer); timer = null; }
   }
   function activate() {
     if (enabled) return;
@@ -1411,7 +1453,13 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   }, { capture: true });
   listen(window, 'blur', () => { blurred = true; markDirty(); if (enabled) { reset(); refresh(); } });
   listen(window, 'focus', () => { blurred = false; markDirty(); if (enabled) refresh(); });
-  listen(document, 'visibilitychange', () => { markDirty(); if (enabled) { reset(); refresh(); } });
+  listen(document, 'visibilitychange', () => {
+    if (!enabled) return;
+    markDirty();
+    if (document.hidden) { stopLoop(); reset(); }
+    refresh();
+    if (!document.hidden) startLoop();
+  });
   const resized = () => { invalidateLayout(); if (!enabled) return; reset(); positionBar(); backKey = ''; padKey = ''; };
   listen(window, 'resize', resized);
   listen(window, 'orientationchange', resized);
@@ -1419,7 +1467,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   if (window.visualViewport) listen(window.visualViewport, 'resize', resized);
   if (typeof ResizeObserver === 'function' && stage) {
     try {
-      stageObserver = new ResizeObserver(() => { invalidateLayout(); barKey = ''; backKey = ''; padKey = ''; });
+      stageObserver = new ResizeObserver(() => { invalidateLayout(); barDirty = true; backKey = ''; padKey = ''; });
       stageObserver.observe(stage);
     } catch { stageObserver = null; }
   }

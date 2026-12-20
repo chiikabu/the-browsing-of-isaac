@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -252,4 +252,232 @@ test('R41 (#51): api_data.lua never locks named achievements of mods hidden from
     'character_unlocked treats characters from gated-out mods as unlocked');
   const gatedChecks = [...dataLua.matchAll(/if mod_gated_out\(e\.sourceid\) then/g)];
   assert.ok(gatedChecks.length >= 3, 'build_gates skips players, items/trinkets/cards/pills, and challenges of gated-out mods');
+});
+
+// Release 44 Packet D: REPENTOGON Lua hot paths & nested HandleCollision correctness
+test('R44 Packet D source contracts: callback runners, frame tokens, closure-free pcall, PlayerManager, innate early exits', () => {
+  const cbLua = readFileSync(join(rgon, 'api_callbacks.lua'), 'utf8');
+  const hooksLua = readFileSync(join(rgon, 'api_hooks.lua'), 'utf8');
+  const innateLua = readFileSync(join(rgon, 'api_innate.lua'), 'utf8');
+
+  // api_callbacks.lua: param == nil shortcut, zero-alloc audit, per-list invalidation
+  assert.ok(cbLua.includes('local function audit_same(list, n, param, pos, ent)'), 'zero-allocation in-place audit');
+  assert.doesNotMatch(cbLua, /\blist_gen\b/);
+  assert.ok(cbLua.includes('local index_by_id = {}') && cbLua.includes('ix.stale = true'));
+  assert.equal((cbLua.match(/epoch ~= at_epoch or ix\.stale/g) || []).length, 4,
+    'all four inline runners check the retained entry');
+  assert.ok(cbLua.includes('epoch == at_epoch and not ix.stale'), 'iterator checks the retained entry');
+  assert.ok((cbLua.match(/if param == nil and is_default then/g) || []).length >= 5,
+    'iterator, run_first, run_no_return, run_false_break, and run_pre_render short-circuit param == nil');
+  assert.ok(cbLua.includes('local add_cb = rawget(Isaac, "AddCallback")'), 'wraps AddCallback alongside AddPriorityCallback/RemoveCallback');
+  assert.ok(!cbLua.includes('find(list, n, param)\n    local same ='), 'allocating find-and-compare audit removed');
+  assert.ok(cbLua.includes('T.DEFAULT_META = DEFAULT_META') && cbLua.includes('T.DEFAULT_MATCH = DEFAULT_MATCH'));
+  assert.ok(cbLua.includes('T.invalidate_list = function(list)'));
+
+  // api_hooks.lua: explicit HandleCollision frame token, defer_disarm, note() pre-capture, slot 98, closure-free pcall, wants()
+  assert.ok(hooksLua.includes('local tok = (col_seq << 16) | d'), 'unique packed integer frame token (no table sentinel)');
+  assert.ok(hooksLua.includes('if d < 1 or d > col_depth or col_tok[d] ~= tok or col_self[d] ~= self then return end'),
+    'after validates explicit token and self before unwinding');
+  assert.ok(hooksLua.includes('for i = col_depth, d, -1 do'), 'clears popped and abandoned nested slots');
+  assert.ok(hooksLua.includes('T.defer_disarm[info.slot]'), 'collision slot stays armed while in-flight');
+  assert.ok(hooksLua.includes('not col_consumed[d] and col_pre[d] == id and col_self[d] == ent_ptr'),
+    'note() captures collision frame before game_run and guards against filtered nested same-entity collisions');
+  assert.ok(hooksLua.includes('kept and kept[i])') && !hooksLua.includes('kept and kept[i] or nil'),
+    'multi-handler after preserves false as a legitimate kept value');
+  assert.ok(hooksLua.includes('if r32(esp) == SITE then return false end')
+    && hooksLua.includes('if k ~= nil then run(id, nil) end'),
+    'slot 98 keeps 0x00810c97 check, avoids table sentinel, uses post_if_kept');
+  assert.ok(!hooksLua.includes('pcall(function()'), 'no per-call pcall(function() ...) closures remain in api_hooks.lua');
+  assert.ok(hooksLua.includes('local interest_gen = {}') && hooksLua.includes('if param == nil or param == -1 or param == false then return c.has end')
+    || (hooksLua.includes('local interest_gen = {}') && hooksLua.includes('local WANTS_AUDIT = 256')
+      && hooksLua.includes('local function is_default_list(list)')),
+    'per-callback interest invalidation, custom-matcher fallback, and bounded negative revalidation');
+
+  // rgon.lua: reusable snapshot PlayerManager iteration & reusable hot-hook slot pools
+  const pmBlock = layer.slice(layer.indexOf('local PM = {}'), layer.indexOf('if rawget(_G, "PlayerManager")'));
+  assert.ok(!pmBlock.includes('ipairs(players())'), 'internal PlayerManager queries avoid players() allocations');
+  assert.ok(pmBlock.includes('local snap_buf, snap_busy = {}, false'), 'internal PlayerManager queries snapshot via reusable scratch array');
+  assert.ok(pmBlock.includes('if p and '), 'internal PlayerManager queries guard against nil player');
+  assert.ok(layer.includes('local function make_pool(slot)'), 'hot hooks reuse per-depth slot pools with defer_disarm');
+  assert.ok(layer.includes('ac_push()') && layer.includes('pm_push()') && layer.includes('sfx_push()'),
+    'AddCollectible, PickupMorph, and SfxPlay preserve args via reusable pools across guest body');
+  assert.ok(layer.includes('ri32(self + 0x28), ri32(self + 0x2c), ri32(self + 0x30)'),
+    'PickupMorph captures post-PRE signed 32-bit fields');
+
+  // api_innate.lua: hoisted KINDS, lazy expired table, zero-wisp early exit before GetPtrHash
+  assert.ok(innateLua.includes('local KINDS = { "c", "t" }'), 'immutable kind list hoisted to module local');
+  assert.ok(!innateLua.includes('ipairs({ "c", "t" })'), 'no per-call kind list allocations');
+  assert.ok(innateLua.includes('if not expired then expired = {} end'), 'expired table allocated lazily');
+  const famIdx = innateLua.indexOf('listen(M.MC_FAMILIAR_UPDATE');
+  const dmgIdx = innateLua.indexOf('listen(M.MC_ENTITY_TAKE_DMG');
+  assert.ok(famIdx > 0 && innateLua.slice(famIdx, famIdx + 120).includes('if n_wisps <= 0 then return end')
+    && innateLua.slice(famIdx, famIdx + 120).indexOf('n_wisps <= 0') < innateLua.slice(famIdx, famIdx + 120).indexOf('GetPtrHash'));
+  assert.ok(dmgIdx > 0 && innateLua.slice(dmgIdx, dmgIdx + 220).includes('if n_wisps <= 0 then return end')
+    && innateLua.slice(dmgIdx, dmgIdx + 220).indexOf('n_wisps <= 0') < innateLua.slice(dmgIdx, dmgIdx + 220).indexOf('GetPtrHash'));
+});
+
+test('RGON keeps scalars inline and separates PRE collision frames from Lua POST filters', () => {
+  const hooksLua = readFileSync(join(rgon, 'api_hooks.lua'), 'utf8');
+  const pre = host.slice(host.indexOf('int isaac_rgon_hook_pre('), host.indexOf('void isaac_rgon_hook_post('));
+  const post = host.slice(host.indexOf('void isaac_rgon_hook_post('), host.indexOf('/* An instruction hook'));
+  for (const [name, value] of Object.entries({
+    SKIP_POST: '-3', FALSE: '-4', TRUE: '-5', INT_BASE: '-6', COL_C_BASE: '-0x30000000',
+  })) {
+    assert.match(host, new RegExp('#define RGON_REF_' + name + '\\s+\\(' + value + '\\)'));
+  }
+  assert.match(host, /#define RGON_REF_INT_MAX\s+0x1fffffff/);
+  assert.match(host, /iv >= 0 && iv <= RGON_REF_INT_MAX\) return RGON_REF_INT_BASE - \(int\)iv/);
+  assert.match(host, /if \(ref > 0\) lua_rawgeti\(L, LUA_REGISTRYINDEX, ref\)/);
+  assert.match(post, /if \(f->ref > 0 && g_L == L\) luaL_unref/);
+  for (const name of ['hook_col_pre', 'col_c_depth', 'col_c_take', 'col_c_set']) {
+    assert.ok(host.includes('{"' + name + '", l_' + name + '}'), name + ' is on the private bridge');
+    assert.ok(hooksLua.includes('B.' + name + '('), name + ' is used by the Lua layer');
+  }
+  assert.match(host, /#define RGON_COL_C_MAX\s+64u/);
+  assert.match(host, /g_col_c_depth = 0;\s+memset\(g_col_pre, 0, sizeof g_col_pre\)/);
+  const earlyPre = pre.slice(0, pre.indexOf('isaac_lua_host_enter('));
+  const earlyPost = post.slice(0, post.indexOf('isaac_lua_host_enter('));
+  assert.match(earlyPre, /filtered \|\| g_pre\[slot\] == LUA_NOREF/);
+  assert.match(earlyPre, /g_col_c_depth < RGON_COL_C_MAX/);
+  assert.match(earlyPre, /f->ref = RGON_REF_COL_C_BASE - \(int\)idx;\s+return 0;/);
+  assert.match(earlyPost, /g_col_c_depth = idx;[\s\S]*frame->override >= 0[\s\S]*f->ref = LUA_NOREF;\s+return;/);
+  assert.doesNotMatch(earlyPre + earlyPost, /\bluaL?_\w+\(/, 'C frame handling precedes all Lua API calls');
+  assert.doesNotMatch(hooksLua, /\bpre_wants\b/);
+  assert.ok(layer.includes('restrict_slots(B.hook_col_pre)'), 'hook restrictions apply to both arming paths');
+});
+
+test('compiled RGON hook registration follows the Lua VM across coroutine yields', (t) => {
+  const sdk = process.env.EMSDK || join(homedir(), 'emsdk');
+  const emcc = [process.env.EMCC, ...['emcc.exe', 'emcc'].map((name) =>
+    join(sdk, 'upstream', 'emscripten', name))].find((p) => p && existsSync(p));
+  const lua = join(root, 'output', 'recomp', 'host', 'lua');
+  const lib = join(lua, 'liblua.a');
+  if (!emcc || !existsSync(lib) || !existsSync(join(lua, 'src', 'lua.h'))) {
+    return t.skip('needs emcc and the existing host Lua library');
+  }
+  // Link just the real registration functions. Unused guest calls drop out
+  // at link time, so the test needs neither the game nor its lifted objects.
+  const source = String.raw`
+#include "host_rgon.c"
+
+static void expose(lua_State *L) {
+    luaL_openlibs(L);
+    lua_register(L, "hook", l_hook);
+    lua_register(L, "hook_col_pre", l_hook_col_pre);
+}
+
+static void run(lua_State *L, const char *script) {
+    if (luaL_dostring(L, script)) {
+        fprintf(stderr, "%s\n", lua_tostring(L, -1));
+        exit(1);
+    }
+}
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "failed %s\n", #c); return 1; } } while (0)
+int main(void) {
+    lua_State *L = luaL_newstate(), *other = luaL_newstate();
+    CHECK(L && other);
+    hooks_reset(NULL);
+    g_L = L;
+    expose(L);
+    expose(other);
+    run(L, "co = coroutine.create(function() "
+           "hook(12, function() return 17 end, function() end) "
+           "hook_col_pre(12, 30, 40, false, {[11]=true}) coroutine.yield() "
+           "hook(12, nil, nil) coroutine.yield() "
+           "hook_col_pre(12) coroutine.yield() "
+           "hook(12, function() return 23 end, nil) "
+           "hook_col_pre(12, 30, 40, true, {}) end) "
+           "assert(coroutine.resume(co))");
+    CHECK(g_rgon_hook_on[12] && g_pre[12] > 0 && g_post[12] > 0);
+    CHECK(g_col_pre[12].filter.active && g_col_pre[12].filter.n_params == 1);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_pre[12]);
+    lua_call(L, 0, 1);
+    CHECK(lua_tointeger(L, -1) == 17);
+    lua_pop(L, 1);
+    const char *reject =
+        "for _, f in ipairs({hook, hook_col_pre}) do "
+        "local ok, err = pcall(f, 12, nil, nil) "
+        "assert(not ok and err:find('inactive hook state', 1, true)) end";
+    run(other, reject);
+    CHECK(g_pre[12] > 0 && g_post[12] > 0 && g_col_pre[12].filter.active);
+    run(L, "assert(coroutine.resume(co))");
+    CHECK(g_pre[12] == LUA_NOREF && g_post[12] == LUA_NOREF && g_rgon_hook_on[12]);
+    run(L, "assert(coroutine.resume(co))");
+    CHECK(!g_col_pre[12].filter.active && !g_rgon_hook_on[12]);
+    run(L, "assert(coroutine.resume(co)) assert(coroutine.status(co) == 'dead')");
+    CHECK(g_rgon_hook_on[12] && g_col_pre[12].filter.match_all);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_pre[12]);
+    lua_call(L, 0, 1);
+    CHECK(lua_tointeger(L, -1) == 23);
+    lua_pop(L, 1);
+    run(L, "hook(12, nil, nil) hook_col_pre(12)");
+    CHECK(!g_rgon_hook_on[12]);
+    isaac_rgon_on_close(L);
+    run(other, reject);
+    lua_close(other);
+    lua_close(L);
+    puts(LUA_RELEASE " coroutine and detached VM checks passed");
+    return 0;
+}
+`;
+  const dir = mkdtempSync(join(tmpdir(), 'rgon-vm-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const out = join(dir, 'vm.cjs');
+  const built = spawnSync(emcc, [
+    '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-ffunction-sections', '-Wl,--gc-sections',
+    '-Iscripts/recomp/host/include', '-Iscripts/recomp/host/src', '-I', join(lua, 'src'),
+    '-x', 'c', '-', '-L', lua, '-llua', '-sENVIRONMENT=node', '-sSINGLE_FILE=1', '-sEXIT_RUNTIME=1', '-o', out,
+  ], { cwd: root, input: source, encoding: 'utf8', timeout: 120000 });
+  assert.equal(built.status, 0, built.error?.message || built.stderr || built.stdout);
+  const result = spawnSync(process.execPath, [out], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout);
+  assert.match(result.stdout, /Lua 5\.3\.\d+ coroutine and detached VM checks passed/);
+  t.diagnostic(result.stdout.trim());
+});
+
+test('R44 runtime verification under Lua 5.3.x with C collision hooks and the legacy bridge', (t) => {
+  const luaCandidates = [
+    process.env.LUA,
+    join(root, '..', 'lua53', 'lua53.exe'),
+    join(root, '.scratch', 'lua53', 'lua53.exe'),
+    'lua5.3', 'lua53', 'lua',
+  ].filter(Boolean);
+  const luaBin = luaCandidates.find((bin) => {
+    if ((bin.includes('/') || bin.includes('\\')) && !existsSync(bin)) return false;
+    const v = spawnSync(bin, ['-v'], { encoding: 'utf8', timeout: 5000 });
+    return v.status === 0 && /Lua 5\.3/.test(`${v.stdout || ''}${v.stderr || ''}`);
+  });
+  if (!luaBin) { t.skip('no Lua 5.3.x runtime available to execute test_r44.lua'); return; }
+  for (const mode of ['C', 'legacy']) {
+    const r = spawnSync(luaBin, [join(rgon, 'test_r44.lua'), rgon, mode], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(r.status, 0, r.stdout + '\n' + r.stderr);
+    const m = /RGON END (\d+) (\d+)\r?\n?$/.exec(r.stdout || '');
+    assert.ok(m, 'missing RGON END summary in:\n' + r.stdout);
+    assert.equal(Number(m[2]), 0, r.stdout);
+    assert.ok(Number(m[1]) >= (mode === 'C' ? 110 : 101), r.stdout);
+    assert.match(r.stdout, /RGON ok +warm dispatch and iterator bypass the weak index/);
+    assert.match(r.stdout, /RGON ok +mid-walk append retires the shared index/);
+    assert.match(r.stdout, /RGON ok +Lua collision tokens wrap from 8191 to 1/);
+    assert.match(r.stdout, /RGON ok +silent NPC PRE Param edit recovers physical overrides on the next collision/);
+    assert.match(r.stdout, /RGON ok +callback audit refreshes the PRE filter/);
+    assert.match(r.stdout, /RGON ok +RenderActiveItem delivers pristine arguments to POST registered in the body/);
+    assert.match(r.stdout, /RGON ok +unmatched HUD draws reuse snapshots/);
+    assert.equal((r.stdout.match(/RGON ok +tear eligibility precedes nested charm changes/g) || []).length, 4);
+    if (mode === 'C') {
+      assert.match(r.stdout, /RGON ok +first physical-only override .* -- C/);
+      assert.match(r.stdout, /RGON ok +mixed C -> Lua -> C collisions/);
+      assert.match(r.stdout, /RGON ok +the 65th collision uses Lua/);
+    } else {
+      assert.match(r.stdout, /RGON ok +first physical-only override .* -- \d+/);
+    }
+    t.diagnostic(mode + ' bridge passed ' + m[1] + ' Lua checks');
+  }
+  const slotTable = readFileSync(join(rgon, 'hook_slots.lua'), 'utf8');
+  const npc = /"Entity_NPC::HandleCollision"\] = \{ (\d+),/.exec(slotTable)[1];
+  for (const range of ['0', npc + '-' + npc]) {
+    const r = spawnSync(luaBin, [join(rgon, 'test_r44.lua'), rgon, 'C', range], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(r.status, 0, r.stdout + '\n' + r.stderr);
+    assert.match(r.stdout, /RGON ok +restricted hook slots gate both C and Lua/);
+  }
 });

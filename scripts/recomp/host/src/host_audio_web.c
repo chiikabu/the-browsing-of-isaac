@@ -109,6 +109,13 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       }
       return s;
     };
+    A.staticEnded = function () {
+      var s = this._isaacSource;
+      this._isaacSource = null;
+      this.onended = null;
+      try { this.disconnect(); } catch (x) {}
+      if (s && s.node === this) s.node = null;
+    };
     /* schedule one queue entry at the chain's end (or now, whichever is later) */
     A.schedule = function (s, e, offset) {
       if (!e.ab) { e.done = true; return; }
@@ -157,6 +164,7 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       if (s.node) {
         var sn = s.node; s.node = null; n++;
         sn.onended = null;
+        sn._isaacSource = null;
         try { sn.stop(); } catch (x) {}
         try { sn.disconnect(); } catch (x) {}
       }
@@ -305,12 +313,10 @@ EM_JS(void, isaac_audio_js_play, (uint32_t src, uint32_t buffer, float gain, flo
     node.loop = !!looping;
     node.playbackRate.value = s.rate;
     node.connect(s.gain);
-    node.onended = function () {
-      node.onended = null;
-      try { node.disconnect(); } catch (x) {}
-      if (s.node === node) s.node = null;
-    };
-    node.start(0, offset_sec > 0 ? offset_sec : 0);
+    node._isaacSource = s;
+    node.onended = A.staticEnded;
+    try { node.start(0, offset_sec > 0 ? offset_sec : 0); }
+    catch (x) { A.staticEnded.call(node); return; }
     s.node = node;
     A.played++;
     A.log("src " + src + " play static buffer " + buffer + " (" + ab.duration.toFixed(3) + " s, gain " + gain.toFixed(3) + (looping ? ", looping" : "") + ", " + A.ctx.state + ")");

@@ -25,17 +25,19 @@ const thumb = (v) => { const x = Math.max(-1, Math.min(1, Number(v) || 0)); retu
 // One Gamepad -> { buttons, lt, rt, lx, ly, rx, ry }: XInput's own fields and
 // ranges (triggers 0..255, thumbs -32768..32767 with up positive, the browser's
 // axes have down positive).
-export function xinputState(gp) {
+const EMPTY = Object.freeze([]);
+export function xinputState(gp) { return readState(gp, null); }
+function readState(gp, previous) {
   if (!gp || gp.connected === false) return null;
-  const b = gp.buttons || [], a = gp.axes || [];
+  const b = gp.buttons || EMPTY, a = gp.axes || EMPTY;
   let buttons = 0;
   for (let i = 0; i < STANDARD.length; i++) if (STANDARD[i] && pressed(b[i])) buttons |= STANDARD[i];
-  return {
-    buttons,
-    lt: Math.round(Math.max(0, Math.min(1, value(b[6]))) * 255),
-    rt: Math.round(Math.max(0, Math.min(1, value(b[7]))) * 255),
-    lx: thumb(a[0]), ly: thumb(-(Number(a[1]) || 0)), rx: thumb(a[2]), ry: thumb(-(Number(a[3]) || 0)),
-  };
+  const lt = Math.round(Math.max(0, Math.min(1, value(b[6]))) * 255);
+  const rt = Math.round(Math.max(0, Math.min(1, value(b[7]))) * 255);
+  const lx = thumb(a[0]), ly = thumb(-(Number(a[1]) || 0)), rx = thumb(a[2]), ry = thumb(-(Number(a[3]) || 0));
+  if (previous && previous.buttons === buttons && previous.lt === lt && previous.rt === rt &&
+      previous.lx === lx && previous.ly === ly && previous.rx === rx && previous.ry === ry) return previous;
+  return { buttons, lt, rt, lx, ly, rx, ry };
 }
 
 // The slots: the browser's pads in its own order, four at most, each with the
@@ -48,7 +50,7 @@ export function xinputState(gp) {
 // with no pad at all. wake() drops the memo; the page calls it on gamepadconnected,
 // so a pad is seen at once when the browser announces it and within idleMs otherwise.
 export function createPads(getGamepads, { memoMs = 0, idleMs = 0, now = () => performance.now() } = {}) {
-  const packets = [0, 0, 0, 0], last = ['', '', '', ''], empty = [];
+  const packets = [0, 0, 0, 0], last = [null, null, null, null], found = [];
   const useMemo = memoMs > 0 || idleMs > 0;
   const idleHold = Math.max(memoMs, idleMs);
   let memo = null, memoAt = -Infinity;
@@ -60,17 +62,20 @@ export function createPads(getGamepads, { memoMs = 0, idleMs = 0, now = () => pe
     }
     let raw = null;
     try { raw = (getGamepads && getGamepads()) || null; } catch { raw = null; }
-    let found = empty;
-    if (raw && raw.length) {
-      for (let i = 0; i < raw.length; i++) {
-        const gp = raw[i];
-        if (gp && gp.connected !== false) {
-          if (found === empty) found = [gp]; else found.push(gp);
-        }
+    // Insert into four reusable slots, retaining browser order for equal indices.
+    let count = 0;
+    if (raw) for (let i = 0; i < raw.length; i++) {
+      const gp = raw[i];
+      if (!gp || gp.connected === false) continue;
+      let j = count;
+      while (j && found[j - 1].index > gp.index) {
+        if (j < 4) found[j] = found[j - 1];
+        j--;
       }
-      if (found.length > 1) found.sort((p, q) => p.index - q.index);
-      if (found.length > 4) found.length = 4;
+      if (j < 4) found[j] = gp;
+      if (count < 4) count++;
     }
+    found.length = count;
     memo = found;
     memoAt = useMemo ? t : -Infinity;
     return memo;
@@ -81,12 +86,14 @@ export function createPads(getGamepads, { memoMs = 0, idleMs = 0, now = () => pe
     state(slot) {
       const s = slot | 0;
       const gp = list()[s];
-      if (!gp) { if (last[s]) last[s] = ''; return null; }
-      const st = xinputState(gp);
-      if (!st) { if (last[s]) last[s] = ''; return null; }
-      const key = `${st.buttons}|${st.lt}|${st.rt}|${st.lx}|${st.ly}|${st.rx}|${st.ry}`;
-      if (key !== last[s]) { last[s] = key; packets[s] = (packets[s] + 1) >>> 0; }
-      return { packet: packets[s], ...st };
+      const st = readState(gp, last[s]);
+      if (st === last[s]) return st;
+      if (st) {
+        st.packet = packets[s] = (packets[s] + 1) >>> 0;
+        Object.freeze(st); // readers can safely retain a snapshot across polls
+      }
+      last[s] = st;
+      return st;
     },
     count: () => list().length,
     // the Gamepad behind a slot (for its vibrationActuator), or null
@@ -99,12 +106,21 @@ export function createPads(getGamepads, { memoMs = 0, idleMs = 0, now = () => pe
 // the game until it is released, so the press that closed a menu does not
 // also land on the screen behind it.
 export function createPadGate() {
-  let masked = 0;
+  let masked = 0, previous = null, wasCaptured = false, output = null;
   return (st, captured) => {
-    if (!st) { masked = 0; return st; }
-    if (captured) { masked |= st.buttons; return { ...st, buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 }; }
-    masked &= st.buttons;                       // released buttons are the game's again
-    return masked ? { ...st, buttons: st.buttons & ~masked } : st;
+    if (!st) { masked = 0; previous = output = null; return st; }
+    if (previous === st && captured === wasCaptured) return output;
+    previous = Object.isFrozen(st) ? st : null;
+    wasCaptured = captured;
+    if (captured) {
+      masked |= st.buttons;
+      output = { ...st, buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
+    } else {
+      masked &= st.buttons;
+      output = masked ? { ...st, buttons: st.buttons & ~masked } : st;
+    }
+    if (previous && output !== st) Object.freeze(output);
+    return output;
   };
 }
 
@@ -116,16 +132,18 @@ export function createPadGate() {
 export function createPadKeys({ delay = 380, every = 120 } = {}) {
   let prev = 0, dir = null, next = 0;
   const T = 16384;
+  const edges = [[XI.A, 'a'], [XI.B, 'b'], [XI.X, 'x'], [XI.Y, 'y'], [XI.START, 'start']];
   const direction = (st) => ((st.buttons & XI.UP) || st.ly > T ? 'up' : (st.buttons & XI.DOWN) || st.ly < -T ? 'down'
     : (st.buttons & XI.LEFT) || st.lx < -T ? 'left' : (st.buttons & XI.RIGHT) || st.lx > T ? 'right' : null);
   return {
     read(st, now) {
-      const out = [];
-      if (!st) { prev = 0; dir = null; return out; }
+      if (!st) { prev = 0; dir = null; return EMPTY; }
       const b = st.buttons;
-      for (const [bit, name] of [[XI.A, 'a'], [XI.B, 'b'], [XI.X, 'x'], [XI.Y, 'y'], [XI.START, 'start']]) if ((b & bit) && !(prev & bit)) out.push(name);
-      prev = b;
       const d = direction(st);
+      if (b === prev && d === dir && (!d || now < next)) return EMPTY;
+      const out = [];
+      for (let i = 0; i < edges.length; i++) if ((b & ~prev) & edges[i][0]) out.push(edges[i][1]);
+      prev = b;
       if (d !== dir) { dir = d; if (d) { out.push(d); next = now + delay; } }
       else if (d && now >= next) { out.push(d); next = now + every; }
       return out;

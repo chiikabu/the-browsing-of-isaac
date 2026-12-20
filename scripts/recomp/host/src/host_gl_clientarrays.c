@@ -1000,7 +1000,9 @@ static unsigned type_size(GLenum t) {
 }
 
 void isaac_gl_reset_state(void) {
+    extern void isaac_lazy_scratch_reset(void);
     isaac_gl_flush_batch();
+    isaac_lazy_scratch_reset();
 #ifdef ISAAC_WEB
     vao_unbind_gl_now();
     for (unsigned s = 0u; s < GL_VAO_CACHE_SLOTS; ++s) {
@@ -1009,7 +1011,15 @@ void isaac_gl_reset_state(void) {
     memset(g_vao_cache, 0, sizeof g_vao_cache);
     g_vao_next = 0u;
     g_last_draw_vao = 0u;
+    for (unsigned k = 0; k < 2; ++k)
+        if (g_quad_ibo[k]) glDeleteBuffers(1, &g_quad_ibo[k]);
+    if (g_vring.buf) glDeleteBuffers(1, &g_vring.buf);
+    if (g_iring.buf) glDeleteBuffers(1, &g_iring.buf);
 #endif
+    memset(g_quad_ibo, 0, sizeof g_quad_ibo);
+    memset(g_quad_quads, 0, sizeof g_quad_quads);
+    memset(g_quad_pat, 0, sizeof g_quad_pat);
+    g_quad_pat_set = 0;
     memset(g_attribs, 0, sizeof g_attribs);
     memset(&g_vring, 0, sizeof g_vring);
     memset(&g_iring, 0, sizeof g_iring);

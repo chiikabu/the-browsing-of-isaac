@@ -114,16 +114,17 @@ extern uint32_t isaac_guest_alloc(uint32_t n);
 extern void     isaac_guest_free(uint32_t p);
 extern uint32_t isaac_guest_realloc(uint32_t p, uint32_t n);
 
-/* Release 33: O(1) small-object slab freelist for Lua 5.3's tiny churn
- * (Tables, Udata, short TStrings, Closures, 1..8-slot array/hash buffers).
- * 8 size classes: 16..128 B in 16 B steps, max 256 slots/class (<= 144 KiB
- * parked total across all classes). Every slot is a real guest-arena block
- * returned by isaac_guest_alloc((c + 1) << 4), flushed back on lua_close()
- * and on OOM retry so zero memory leaks and memcap stays untouched.
- * Set ISAAC_LUA_SLAB=0 to disable. */
-#define LUA_SLAB_CLASSES 8u
-#define LUA_SLAB_MAX     (LUA_SLAB_CLASSES * 16u) /* 128 B */
-#define LUA_SLAB_CAP     256u
+/* The VM stress histogram is dominated by 32-byte tables and 128/160
+ * byte hash/array buffers. Keep exact 16-byte classes and give the long
+ * tail fewer slots. Caps include headroom for guest block headers and
+ * alignment (under 1 MiB total, quarter/eighth caps on low RAM). */
+#define LUA_SLAB_CLASSES 16u
+#define LUA_SLAB_MAX     (LUA_SLAB_CLASSES * 16u)
+static const uint16_t lua_slab_cap[LUA_SLAB_CLASSES] = {
+    384, 3072, 1024, 512, 192, 192, 128, 1024,
+     96,  896,   64, 128,  64,  64,  64,  256
+};
+static unsigned g_slab_cap_shift;
 
 static void    *g_lua_slab_head[LUA_SLAB_CLASSES];
 static uint16_t g_lua_slab_len[LUA_SLAB_CLASSES];
@@ -134,6 +135,9 @@ static inline int lua_slab_enabled(void) {
     if (__builtin_expect(g_lua_slab_mode < 0, 0)) {
         const char *e = getenv("ISAAC_LUA_SLAB");
         g_lua_slab_mode = (e && *e == '0') ? 0 : 1;
+        const char *lr = getenv("ISAAC_LOW_RAM");
+        const int level = lr ? atoi(lr) : 0;
+        g_slab_cap_shift = level >= 2 ? 3u : level > 0 ? 2u : 0u;
     }
     return g_lua_slab_mode;
 }
@@ -180,7 +184,7 @@ static inline void *lua_slab_pop(unsigned c) {
 }
 
 static inline void lua_slab_push(void *ptr, unsigned c) {
-    if (__builtin_expect(g_lua_slab_len[c] < LUA_SLAB_CAP, 1)) {
+    if (__builtin_expect(g_lua_slab_len[c] < (lua_slab_cap[c] >> g_slab_cap_shift), 1)) {
         void *head = g_lua_slab_head[c];
         memcpy(ptr, &head, sizeof head);
         g_lua_slab_head[c] = ptr;
@@ -228,7 +232,13 @@ static void *isaac_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
         const unsigned nc = (unsigned)((nsize - 1u) >> 4);
         if (oc == nc) return ptr; /* fits in existing slab slot */
         void *np = lua_slab_pop(nc);
-        if (!np) return NULL;
+        if (!np) {
+            if (nc > oc) return NULL;
+            /* Lua forbids a failed shrink. The old block fits even if a
+             * fresh allocation failed after draining every freelist. */
+            uint32_t va = isaac_guest_realloc(isaac_va(ptr), (nc + 1u) << 4);
+            return va ? isaac_g(va) : ptr;
+        }
         memcpy(np, ptr, osize < nsize ? osize : nsize);
         lua_slab_push(ptr, oc);
         return np;
@@ -256,7 +266,7 @@ static void *isaac_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
         /* Shrinking must never fail in Lua: fall back to in-place guest realloc
          * sized to the target slab class so later frees still match class nc. */
         uint32_t va = isaac_guest_realloc(isaac_va(ptr), (nc + 1u) << 4);
-        return va ? isaac_g(va) : NULL;
+        return va ? isaac_g(va) : ptr;
     }
     uint32_t va = isaac_guest_realloc(isaac_va(ptr), (uint32_t)nsize);
     if (__builtin_expect(!va, 0)) {
@@ -1149,6 +1159,8 @@ static int lua_native_mode(void) {
 /* Direct native getter fast-path (forward decl; defined in 1e-native below). */
 static int lb_try_direct_getter(lua_State *L, lua_CFunction gfn, const void *uv0);
 
+static int lb_single_call_getter(lua_CFunction f);
+
 /* The lookup without the getter's call: leaves one value above top0 (the
  * function found, the getter, or the nil that ends the chain) and says which;
  * IX_GUEST leaves the stack at top0. */
@@ -1211,6 +1223,10 @@ static int lb_index_native(lua_State *L) {
     ++g_ix_n[kind];
     /* verify: the lifted function's answer is the one returned */
     if (kind == IX_GUEST) return g_lb_guest(L, ISAAC_LB_INDEX_VA, 0);
+    if (kind == IX_GETTER && lb_single_call_getter(lua_tocfunction(L, -1))) {
+        lua_settop(L, top0);
+        return g_lb_guest(L, ISAAC_LB_INDEX_VA, 0);
+    }
     const int found = top0 + 1;
     int nres = g_lb_guest(L, ISAAC_LB_INDEX_VA, 0);
     const int res = lua_gettop(L);
@@ -1291,7 +1307,7 @@ static uint32_t g_gcn_native, g_gcn_guest, g_gcn_checked, g_gcn_bad;
 uint32_t isaac_lua_gc_template_key(uint32_t va) {
     static const uint8_t head[7] = { 0x55, 0x8b, 0xec, 0x8b, 0x4d, 0x08, 0x68 };
     static const uint8_t tail[15] = { 0x83, 0xc4, 0x04, 0x8b, 0xc8, 0x8b, 0x10, 0x6a, 0x00, 0xff, 0x12, 0x33, 0xc0, 0x5d, 0xc3 };
-    if (!isaac_is_guest_va(va) || !isaac_is_guest_va(va + 30u)) return 0u;
+    if (!isaac_is_guest_range(va, 31u)) return 0u;
     const uint8_t *p = (const uint8_t *)isaac_g(va);
     if (memcmp(p, head, sizeof head) || p[11] != 0xe8 || memcmp(p + 16, tail, sizeof tail)) return 0u;
     uint32_t key, rel;
@@ -1303,7 +1319,7 @@ uint32_t isaac_lua_gc_template_key(uint32_t va) {
 uint32_t isaac_lua_gc_trivial_dtor(uint32_t fn) {
     static const uint8_t head[12] = { 0x55, 0x8b, 0xec, 0xf6, 0x45, 0x08, 0x01, 0x56, 0x8b, 0xf1, 0xc7, 0x06 };
     static const uint8_t tail[10] = { 0x83, 0xc4, 0x08, 0x8b, 0xc6, 0x5e, 0x5d, 0xc2, 0x04, 0x00 };
-    if (!isaac_is_guest_va(fn) || !isaac_is_guest_va(fn + 38u)) return 0u;
+    if (!isaac_is_guest_range(fn, 39u)) return 0u;
     const uint8_t *p = (const uint8_t *)isaac_g(fn);
     if (memcmp(p, head, sizeof head) || p[16] != 0x74) return 0u;
     unsigned at;                                  /* the offset of `push esi` */
@@ -1325,7 +1341,7 @@ static uint32_t gcn_vtable(uint32_t vt) {
     const unsigned h = (vt >> 2) & (GCN_CACHE - 1u);
     if (g_gcn_cache[h].vt == vt) return g_gcn_cache[h].stores;
     uint32_t stores = 0u;
-    if (isaac_is_guest_va(vt) && isaac_is_guest_va(vt + 3u)) stores = isaac_lua_gc_trivial_dtor(isaac_r32(vt));
+    if (isaac_is_guest_range(vt, 4u)) stores = isaac_lua_gc_trivial_dtor(isaac_r32(vt));
     g_gcn_cache[h].vt = vt; g_gcn_cache[h].stores = stores;
     return stores;
 }
@@ -1506,13 +1522,14 @@ static inline int lb_get_vec_nonnull(lua_State *L, int idx, uint32_t *vec_out) {
     if (!isaac_lua_getclass_fast(L, idx, isaac_g(0x00c82980u), isaac_g(ISAAC_LB_CLASSFLAG_VA), 1, &ud))
         return 0;
     const uint32_t p = isaac_r32(isaac_va(ud) + 4u);
-    if (!p || !isaac_is_guest_va(p) || !isaac_is_guest_va(p + 7u)) return 0;
+    if (!p || !isaac_is_guest_range(p, 8u)) return 0;
     *vec_out = p;
     return 1;
 }
 
 static inline const void *lb_uv0_ud(lua_State *L) {
-    return lua_type(L, lua_upvalueindex(1)) == LUA_TUSERDATA ? lua_touserdata(L, lua_upvalueindex(1)) : NULL;
+    return lua_type(L, lua_upvalueindex(1)) == LUA_TUSERDATA &&
+           lua_rawlen(L, lua_upvalueindex(1)) >= 4u ? lua_touserdata(L, lua_upvalueindex(1)) : NULL;
 }
 
 static int lb_same_deep(lua_State *L, int a, int b) {
@@ -1670,6 +1687,28 @@ static int lb_prop_entity_color32_native(lua_State *L) {
     return lb_thunk_run(L, 0x008c07b0u, "Entity.Color32", impl_prop_entity_color32, lb_uv0_ud(L), 1);
 }
 
+extern void isaac_lua_with_owned_buffer(lua_State *, void *, void (*)(lua_State *, void *), void *);
+
+typedef struct {
+    uint32_t *ents;
+    uint32_t count;
+} lb_entity_snapshot;
+
+static void lb_push_entities(lua_State *L, void *ctx) {
+    const lb_entity_snapshot *snap = ctx;
+    lua_createtable(L, (int)snap->count, 0);
+    const int nofin = nofin_enabled();
+    int k = 1;
+    for (uint32_t i = 0; i < snap->count; ++i) {
+        const uint32_t ent = snap->ents[i];
+        if (!ent) continue;
+        uint32_t *u = isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c8297au), nofin);
+        u[0] = 0x00b753c8u;
+        u[1] = ent;
+        lua_rawseti(L, -2, k++);
+    }
+}
+
 /* 0x008707b0: Isaac.FindByType(type, variant, subtype, cache, ignoreFriendly) */
 static int impl_findbytype(lua_State *L, const void *uv0) {
     (void)uv0;
@@ -1693,117 +1732,431 @@ static int impl_findbytype(lua_State *L, const void *uv0) {
     }
     const uint32_t cache_b = lua_toboolean(L, 4) ? 1u : 0u;
     const uint32_t ign_b   = lua_toboolean(L, 5) ? 1u : 0u;
+    if (!isaac_is_guest_range(game, 0x18304u)) return 0;
     const uint32_t room = isaac_r32(game + 0x18300u);
     if (!room || !isaac_is_guest_range(room, 0x121cu)) return 0;
-    uint32_t stack_buf[256];
-    const uint32_t *ents = NULL;
-    uint32_t arr_ptr = 0u, count = 0u;
-    uint8_t is_cached = 1u;
-    int freed_early = 1;
-    int direct_ok = 0;
-    /* Direct EntityList scan when cache==false (or special 3.206 list):
-     * skips 0x0041af60's two KAGE::GetTimeNs -> emscripten_get_now() round trips
-     * and guest vector alloc/free completely. */
+    enum { LOCAL_ENTS = 256, DIRECT_LIMIT = 4096 };
+    uint32_t stack_buf[LOCAL_ENTS];
+    lb_entity_snapshot snap = { stack_buf, 0u };
     const uint32_t elist = room + 0x1218u;
-    if (type_i == 3 && var_i == 206 && isaac_is_guest_range(elist, 0xa4u)) {
-        const uint32_t src = isaac_r32(elist + 0x94u);
-        const uint32_t n   = isaac_r32(elist + 0x9cu);
-        if (n == 0u) {
+    const int special = (int32_t)type_i == 3 && var_i == 206;
+    /* 0x0041afa4 compares exactly -1. The ordinary list uses JNS. */
+    const int filter_sub = special ? sub_i != -1 : sub_i >= 0;
+    int direct_ok = 0;
+    if ((special || !cache_b) && isaac_is_guest_range(elist, special ? 0xa4u : 0x54u)) {
+        const uint32_t list = elist + (special ? 0x94u : 0x44u);
+        const uint32_t src = isaac_r32(list), n = isaac_r32(list + 8u);
+        if (!n || (src && n <= DIRECT_LIMIT && isaac_is_guest_range(src, n * 4u))) {
             direct_ok = 1;
-        } else if (src && n <= 256u && isaac_is_guest_range(src, n * 4u)) {
-            if (sub_i < 0) {
-                memcpy(stack_buf, isaac_g(src), n * 4u);
-                count = n;
-                ents = stack_buf;
-                direct_ok = 1;
-            } else {
-                const uint32_t *p = (const uint32_t *)isaac_g(src);
-                int bad = 0;
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint32_t e = p[i];
-                    if (!e || !isaac_is_guest_range(e, 0x34u)) { bad = 1; break; }
-                    if ((int32_t)isaac_r32(e + 0x30u) == sub_i) stack_buf[count++] = e;
-                }
-                if (!bad) { ents = stack_buf; direct_ok = 1; }
-            }
-        }
-    } else if (!cache_b && isaac_is_guest_range(elist, 0x54u)) {
-        const uint32_t src = isaac_r32(elist + 0x44u);
-        const uint32_t n   = isaac_r32(elist + 0x4cu);
-        if (n == 0u) {
-            direct_ok = 1;
-        } else if (src && n <= 4096u && isaac_is_guest_range(src, n * 4u)) {
-            const uint32_t *p = (const uint32_t *)isaac_g(src);
-            const int32_t want_t = (int32_t)type_i;
-            int bad = 0;
             for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t e = p[i];
-                if (!e || !isaac_is_guest_range(e, 0x170u)) { bad = 1; break; }
-                if ((int32_t)isaac_r32(e + 0x28u) != want_t) continue;
-                if (var_i >= 0 && (int32_t)isaac_r32(e + 0x2cu) != var_i) continue;
-                if (sub_i >= 0 && (int32_t)isaac_r32(e + 0x30u) != sub_i) continue;
-                if (isaac_r32(e + 0x16cu) & 0x4000u) continue;
-                if (ign_b && (isaac_r32(e + 0x168u) & 0x20000000u)) continue;
-                if (count >= 256u) { bad = 1; break; }
-                stack_buf[count++] = e;
+                const uint32_t e = isaac_r32(src + i * 4u);
+                if (!special || filter_sub) {
+                    if (!e || !isaac_is_guest_range(e, special ? 0x34u : 0x170u)) {
+                        direct_ok = 0;
+                        break;
+                    }
+                    if (filter_sub && (int32_t)isaac_r32(e + 0x30u) != sub_i) continue;
+                }
+                if (!special) {
+                    if ((int32_t)isaac_r32(e + 0x28u) != (int32_t)type_i) continue;
+                    if (var_i >= 0 && (int32_t)isaac_r32(e + 0x2cu) != var_i) continue;
+                    if (isaac_r32(e + 0x16cu) & 0x4000u) continue;
+                    if (ign_b && (isaac_r32(e + 0x168u) & 0x20000000u)) continue;
+                }
+                /* Pay for the spill only on the 257th match. Each reentrant
+                 * invocation owns its snapshot, including across finalizers. */
+                if (snap.count == LOCAL_ENTS) {
+                    uint32_t *spill = malloc(n * sizeof *spill);
+                    if (!spill) { direct_ok = 0; break; }
+                    memcpy(spill, stack_buf, sizeof stack_buf);
+                    snap.ents = spill;
+                }
+                snap.ents[snap.count++] = e;
             }
-            if (!bad) { ents = stack_buf; direct_ok = 1; }
         }
     }
     if (!direct_ok) {
-        count = 0u; ents = NULL; freed_early = 0;
+        if (snap.ents != stack_buf) free(snap.ents);
+        /* The query may populate the guest cache. In verification mode
+         * let the lifted binding perform that stateful operation once. */
+        if (lua_native_mode() == 2) return 0;
         CpuState cpu;
         cpu_init_fast(&cpu);
         cpu.ECX = elist;
-        const uint32_t extra[5] = { (uint32_t)(int32_t)type_i, (uint32_t)var_i, (uint32_t)sub_i, cache_b, ign_b };
+        const uint32_t extra[5] = { (uint32_t)type_i, (uint32_t)var_i, (uint32_t)sub_i, cache_b, ign_b };
         const uint32_t out_va = lua_guest_invoke_with_scratch(0x0041af60u, &cpu, 16u, extra, 5u);
-        is_cached = isaac_r8(out_va);
-        arr_ptr   = isaac_r32(out_va + 4u);
-        count     = isaac_r32(out_va + 12u);
-        /* Copy small result arrays off the guest heap and release immediately so a
-         * Lua OOM/GC inside table creation cannot leak the query vector. */
-        if (count > 0 && arr_ptr && count <= 256u) {
-            memcpy(stack_buf, isaac_g(arr_ptr), count * 4u);
-            ents = stack_buf;
-            if (!is_cached) {
-                const uint32_t mgr = isaac_r32(0x00c7de78u);
-                const uint32_t ctr = mgr ? mgr + 0x30u : 0x00c7f618u;
-                const uint32_t blk = arr_ptr - 4u;
-                uint64_t tot;
-                memcpy(&tot, isaac_g(ctr), 8);
-                tot -= isaac_r32(blk);
-                memcpy(isaac_g(ctr), &tot, 8);
-                isaac_guest_free(blk);
-                freed_early = 1;
-            }
+        const int cached = isaac_r8(out_va);
+        const uint32_t arr = isaac_r32(out_va + 4u);
+        snap.count = isaac_r32(out_va + 12u);
+        if (!cached && arr && (arr < 4u || !isaac_is_guest_range(arr - 4u, 4u)))
+            return luaL_error(L, "invalid FindByType allocation");
+        const int valid = !snap.count || (arr && snap.count <= UINT32_MAX / 4u &&
+                                          isaac_is_guest_range(arr, snap.count * 4u));
+        snap.ents = !valid ? NULL : snap.count <= LOCAL_ENTS ? stack_buf :
+                    malloc(snap.count * sizeof *snap.ents);
+        if (snap.count && snap.ents) memcpy(snap.ents, isaac_g(arr), snap.count * 4u);
+        /* No Lua allocation, error, or GC until KAGE ownership is settled.
+         * Even a zero-length vector may own storage. Cached storage is borrowed. */
+        if (!cached && arr) {
+            const uint32_t mgr = isaac_r32(0x00c7de78u);
+            const uint32_t ctr = mgr ? mgr + 0x30u : 0x00c7f618u;
+            const uint32_t blk = arr - 4u;
+            uint64_t tot;
+            memcpy(&tot, isaac_g(ctr), sizeof tot);
+            tot -= isaac_r32(blk);
+            memcpy(isaac_g(ctr), &tot, sizeof tot);
+            isaac_guest_free(blk);
         }
+        if (!valid) return luaL_error(L, "invalid FindByType vector");
+        if (!snap.ents) return luaL_error(L, "out of memory taking FindByType snapshot");
     }
-    lua_createtable(L, (int)count, 0);
-    const int nofin = nofin_enabled();
-    int k = 1;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t ent = ents ? ents[i] : isaac_r32(arr_ptr + i * 4u);
-        if (ent) {
-            uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c8297au), nofin);
-            u[0] = 0x00b753c8u;
-            u[1] = ent;
-            lua_rawseti(L, -2, k++);
-        }
-    }
-    if (!freed_early && !is_cached && arr_ptr) {
-        const uint32_t mgr = isaac_r32(0x00c7de78u);
-        const uint32_t ctr = mgr ? mgr + 0x30u : 0x00c7f618u;
-        const uint32_t blk = arr_ptr - 4u;
-        uint64_t tot;
-        memcpy(&tot, isaac_g(ctr), 8);
-        tot -= isaac_r32(blk);
-        memcpy(isaac_g(ctr), &tot, 8);
-        isaac_guest_free(blk);
-    }
+    if (snap.ents == stack_buf) lb_push_entities(L, &snap);
+    else isaac_lua_with_owned_buffer(L, snap.ents, lb_push_entities, &snap);
     return 1;
 }
 static int lb_findbytype_native(lua_State *L) {
     return lb_thunk_run(L, 0x008707b0u, "FindByType", impl_findbytype, NULL, 1);
+}
+
+/* 0x008ac850 and nine siblings. All 155 bytes agree except for the
+ * may-be-const byte, class immediate, rel32 to 0x0085c590 and result key.
+ * The upvalue is a four-byte userdata containing a zero-argument thiscall.
+ * Keep the original closure layout, including for the lifted fallback. */
+enum lb_result { LB_POINTER, LB_BOOL, LB_INT, LB_REF };
+typedef struct {
+    uint32_t va, receiver, may_const, result_key;
+    enum lb_result kind;
+} lb_method;
+
+static void lb_push_pointer(lua_State *L, uint32_t key, uint32_t ptr) {
+    if (!ptr) { lua_pushnil(L); return; }
+    uint32_t *u = isaac_lua_new_ud_fast(L, 8u, isaac_g(key), nofin_enabled());
+    u[0] = 0x00b753c8u;
+    u[1] = ptr;
+}
+
+/* Single-instruction leaf upvalues (mov/lea eax,[ecx+disp]; ret).
+ * Never guess from the class: the same trampoline handles other methods. */
+static int lb_pointer_leaf(uint32_t fn, uint32_t self, uint32_t *out) {
+    switch (fn) {
+    case 0x00435dd0u: *out = self + 0x48u; return 1;
+    case 0x004361c0u: *out = self + 0x1508u; return 1;
+    case 0x00424530u: *out = self; return 1;
+    case 0x004178e0u: *out = self + 0x1da04u; return 1;
+    case 0x0042a340u: *out = self + 0x1bb84u; return 1;
+    case 0x00753930u: *out = self + 0x164cu; return 1;
+    default: return 0;
+    }
+}
+
+/* Matches host_lua_gcstate.c's VM property codes. Pointer results always
+ * stay in the direct getter because allocating userdata can run the GC. */
+enum {
+    LB_FASTPROP_NONE    = 0,
+    LB_FASTPROP_VEC_F32 = 1,
+    LB_FASTPROP_I32     = 2,
+    LB_FASTPROP_BS_I64  = 3,
+    LB_FASTPROP_BOOL_U8 = 4,
+    LB_FASTPROP_U32     = 5,
+    LB_FASTPROP_ENT_FC  = 6
+};
+
+/* The compact memimage omits most .text. Only a wholly stripped body may
+ * use the indexed copy from lua_build.py. Never mask a live code change. */
+extern const uint8_t *isaac_lua_saved_leaf(uint32_t fn, const uint8_t *live);
+static inline const uint8_t *lb_leaf_code(uint32_t fn, uint32_t size) {
+    if (!isaac_in_image(fn) || size > ISAAC_IMAGE_END - fn ||
+        !isaac_is_guest_range(fn, size)) return NULL;
+    const uint8_t *code = isaac_g(fn);
+    return *code ? code : isaac_lua_saved_leaf(fn, code);
+}
+
+/* Exact load from ECX followed immediately by a plain ret. Zero is a
+ * valid displacement. Reject sign-extended negatives, SIB and other bases. */
+static uint32_t lb_decode_ecx_disp(uint32_t fn, uint8_t opcode) {
+    const uint8_t *p = lb_leaf_code(fn, 3u);
+    if (!p) return UINT32_MAX;
+    unsigned prefix = 0;
+    if (opcode == 0x8a && p[0] == 0x0f && p[1] == 0xb6) prefix = 1; /* movzx eax,byte */
+    else if (p[0] != opcode) return UINT32_MAX;
+    const uint8_t modrm = p[prefix + 1];
+    const unsigned size = modrm == 0x01 ? 3u : modrm == 0x41 ? 4u : modrm == 0x81 ? 7u : 0u;
+    if (!size || size + prefix > ISAAC_IMAGE_END - fn ||
+        !isaac_is_guest_range(fn, size + prefix) || p[prefix + size - 1] != 0xc3)
+        return UINT32_MAX;
+    if (size == 3u) return 0u;
+    if (size == 4u) return p[prefix + 2] < 0x80u ? p[prefix + 2] : UINT32_MAX;
+    uint32_t off;
+    memcpy(&off, p + prefix + 2, sizeof off);
+    return off < 0x100000u ? off : UINT32_MAX;
+}
+
+static uint32_t lb_decode_mov_eax_ecx_disp(uint32_t fn) { return lb_decode_ecx_disp(fn, 0x8b); }
+static uint32_t lb_decode_fld_ecx_disp(uint32_t fn) { return lb_decode_ecx_disp(fn, 0xd9); }
+static uint32_t lb_decode_mov_al_ecx_disp(uint32_t fn) { return lb_decode_ecx_disp(fn, 0x8a); }
+
+static int lb_is_entity_framecount(uint32_t fn) {
+    /* 0x006a9c10: mov eax,[game]; mov eax,[eax+264f8]; sub eax,[ecx+328]; ret */
+    static const uint8_t body[] = {
+        0xa1, 0x78, 0x16, 0xc7, 0x00, 0x8b, 0x80, 0xf8, 0x64,
+        0x02, 0x00, 0x2b, 0x81, 0x28, 0x03, 0x00, 0x00, 0xc3
+    };
+    const uint8_t *p = lb_leaf_code(fn, sizeof body);
+    return p && !memcmp(p, body, sizeof body);
+}
+
+static uint32_t lb_decode_getter(uint32_t fn, uint32_t cls, uint8_t *kind) {
+    if (*kind == LB_FASTPROP_BOOL_U8) return lb_decode_mov_al_ecx_disp(fn);
+    if (*kind == LB_FASTPROP_VEC_F32) return lb_decode_fld_ecx_disp(fn);
+    const uint32_t off = lb_decode_mov_eax_ecx_disp(fn);
+    if (off == UINT32_MAX && *kind == LB_FASTPROP_I32 && cls == 0x00c8297au &&
+        lb_is_entity_framecount(fn)) {
+        *kind = LB_FASTPROP_ENT_FC;
+        return 0x328u;
+    }
+    return off;
+}
+
+static int lb_read_leaf(uint32_t self, uint32_t off, uint8_t kind, uint32_t *value) {
+    const uint32_t addr = self + off;
+    const uint32_t width = kind == LB_FASTPROP_BOOL_U8 ? 1u : 4u;
+    if (!self || addr < self || !isaac_is_guest_range(addr, width)) return 0;
+    if (width == 1u) *value = isaac_r8(addr);
+    else memcpy(value, isaac_g(addr), sizeof *value);
+    if (kind == LB_FASTPROP_ENT_FC) {
+        const uint32_t game = isaac_r32(0x00c71678u);
+        if (!game || !isaac_is_guest_range(game, 0x264fcu)) return 0;
+        *value = isaac_r32(game + 0x264f8u) - *value;
+    }
+    return 1;
+}
+
+/* Keep the CpuState frame off the decoded path. Unknown thiscalls retain
+ * their guest ABI, including the x87 result for float getters. */
+static __attribute__((noinline)) uint32_t lb_invoke_getter(uint32_t fn, uint32_t self, uint8_t kind) {
+    CpuState cpu;
+    cpu_init_fast(&cpu);
+    cpu.ECX = self;
+    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+    if (kind == LB_FASTPROP_VEC_F32) {
+        double st0;
+        memcpy(&st0, cpu.ST0, sizeof st0);
+        float f = (float)st0;
+        uint32_t bits;
+        memcpy(&bits, &f, sizeof bits);
+        return bits;
+    }
+    return cpu.EAX;
+}
+
+static int lb_const_getter(lua_State *L, const void *uv0, uint32_t cls,
+                           uint8_t kind, uint32_t ptr_key) {
+    if (!uv0) return 0;
+    const uint32_t fn = *(const uint32_t *)uv0;
+    uint32_t self, value;
+    if (!isaac_in_image(fn) || !lb_get_self(L, cls, 1, &self) || !self) return 0;
+    const uint32_t off = lb_decode_getter(fn, cls, &kind);
+    if (off == UINT32_MAX) value = lb_invoke_getter(fn, self, kind);
+    else if (!lb_read_leaf(self, off, kind, &value)) return 0;
+    if (ptr_key) lb_push_pointer(L, ptr_key, value);
+    else if (kind == LB_FASTPROP_VEC_F32) {
+        float f;
+        memcpy(&f, &value, sizeof f);
+        lua_pushnumber(L, (lua_Number)f);
+    }
+    else if (kind == LB_FASTPROP_BOOL_U8) lua_pushboolean(L, (value & 0xffu) != 0);
+    else if (kind == LB_FASTPROP_U32) lua_pushinteger(L, (lua_Integer)value);
+    else lua_pushinteger(L, (lua_Integer)(int32_t)value);
+    return 1;
+}
+
+static int impl_thunk_89dc90(lua_State *L, const void *uv0) {
+    return lb_const_getter(L, uv0, 0x00c8297au, LB_FASTPROP_BOOL_U8, 0u);
+}
+static int impl_thunk_899710(lua_State *L, const void *uv0) {
+    return lb_const_getter(L, uv0, 0x00c82a0au, LB_FASTPROP_I32, 0u);
+}
+
+static int lb_check_pointer(lua_State *L, uint32_t key, int known, uint32_t expected) {
+    if (lua_isnil(L, -1)) return !known || !expected;
+    if (lua_type(L, -1) != LUA_TUSERDATA || lua_rawlen(L, -1) != 8u) return 0;
+    const uint32_t *u = lua_touserdata(L, -1);
+    if (u[0] != 0x00b753c8u || !u[1] || (known && u[1] != expected)) return 0;
+    if (!lua_getmetatable(L, -1)) lua_pushnil(L);
+    lua_rawgetp(L, LUA_REGISTRYINDEX, isaac_g(key));
+    const int same = lua_rawequal(L, -1, -2);
+    lua_pop(L, 2);
+    return same;
+}
+
+static void lb_check_method(uint32_t va, int ok) {
+    ++g_lbt_checked;
+    if (!ok && ++g_lbt_bad <= 20u)
+        isaac_log("[isaac][lua] native thunk MISMATCH #%u (0x%08x)", g_lbt_bad, va);
+}
+
+static int lb_method_run(lua_State *L, const lb_method *m) {
+    const int mode = lua_native_mode();
+    const uint32_t *uv = mode ? lb_uv0_ud(L) : NULL;
+    uint32_t self, value = 0;
+    if (!uv || !isaac_in_image(*uv) ||
+        !lb_get_self(L, m->receiver, m->may_const, &self)) goto lifted;
+    const uint32_t fn = *uv;
+    int known = m->kind == LB_POINTER && lb_pointer_leaf(fn, self, &value);
+    if (m->kind == LB_BOOL || m->kind == LB_INT) {
+        uint8_t kind = m->kind == LB_BOOL ? LB_FASTPROP_BOOL_U8 : LB_FASTPROP_I32;
+        const uint32_t off = lb_decode_getter(fn, m->receiver, &kind);
+        if (off != UINT32_MAX) {
+            if (!lb_read_leaf(self, off, kind, &value)) goto lifted;
+            known = 1;
+        }
+    }
+    /* 0x008ab750's only registration uses 0x006b5e60. It can lazily
+     * create a table and copies a LuaRef into the hidden return buffer.
+     * Prove the owner before doing any work that cannot be replayed. */
+    if (m->kind == LB_REF) {
+        if (fn != 0x006b5e60u || !self || !isaac_is_guest_range(self, 0x40cu)) goto lifted;
+        const uint32_t ref = isaac_r32(self + 0x408u);
+        const uint32_t engine = isaac_r32(0x00c71690u);
+        if (ref ? (!isaac_is_guest_range(ref, 8u) || isaac_r32(ref) != isaac_va(L))
+                : (!engine || !isaac_is_guest_range(engine, 0x1cu) ||
+                   isaac_r32(engine + 0x18u) != isaac_va(L))) goto lifted;
+    }
+    if (mode == 2) {
+        /* The lifted thunk owns the only call. Compare exact leaf results
+         * and the persisted LuaRef, and check ABI/shape for opaque callees. */
+        const int top = lua_gettop(L);
+        const int n = g_lb_guest(L, m->va, LUA_TRAMPOLINES);
+        int ok = n == 1 && lua_gettop(L) == top + 1;
+        if (ok) switch (m->kind) {
+        case LB_POINTER: ok = lb_check_pointer(L, m->result_key, known, value); break;
+        case LB_BOOL:
+            ok = lua_isboolean(L, -1) && (!known || lua_toboolean(L, -1) == (value != 0));
+            break;
+        case LB_INT:
+            ok = lua_isinteger(L, -1) && lua_tointeger(L, -1) ==
+                 (known ? (int32_t)value : (int32_t)lua_tointeger(L, -1));
+            break;
+        case LB_REF: {
+            const uint32_t ref = isaac_r32(self + 0x408u);
+            ok = ref && isaac_is_guest_range(ref, 8u) && isaac_r32(ref) == isaac_va(L);
+            if (ok) {
+                lua_rawgeti(L, LUA_REGISTRYINDEX, (int32_t)isaac_r32(ref + 4u));
+                ok = lua_rawequal(L, -1, -2);
+                lua_pop(L, 1);
+            }
+            break;
+        }
+        }
+        lb_check_method(m->va, ok);
+        return n;
+    }
+    if (!known) {
+        CpuState cpu;
+        cpu_init_fast(&cpu);
+        cpu.ECX = self;
+        if (m->kind == LB_REF) {
+            const uint32_t out = lua_guest_invoke_with_scratch(fn, &cpu, 8u, NULL, 0u);
+            const int ref = (int32_t)isaac_r32(out + 4u);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+            luaL_unref((lua_State *)isaac_g(isaac_r32(out)), LUA_REGISTRYINDEX, ref);
+            ++g_lbt_native;
+            return 1;
+        }
+        isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
+        value = cpu.EAX;
+    }
+    if (m->kind == LB_BOOL) lua_pushboolean(L, (value & 0xffu) != 0);
+    else if (m->kind == LB_INT) lua_pushinteger(L, (int32_t)value);
+    else lb_push_pointer(L, m->result_key, value);
+    ++g_lbt_native;
+    return 1;
+lifted:
+    ++g_lbt_guest;
+    return g_lb_guest(L, m->va, LUA_TRAMPOLINES);
+}
+
+#define LB_METHOD(id, cls, mbc, key, kind) \
+    static int lb_thunk_##id##_native(lua_State *L) { \
+        static const lb_method method = { 0x00##id##u, cls, mbc, key, kind }; \
+        return lb_method_run(L, &method); \
+    }
+LB_METHOD(8ac850, 0x00c8297au, 0, 0x00c8298fu, LB_POINTER)
+LB_METHOD(8b8370, 0x00c82a13u, 0, 0x00c82a0au, LB_POINTER)
+LB_METHOD(8b5aa0, 0x00c82a0au, 0, 0x00c82a03u, LB_POINTER)
+LB_METHOD(8ae040, 0x00c829c8u, 0, 0x00c829b9u, LB_POINTER)
+LB_METHOD(89c650, 0x00c829c8u, 1, 0x00c8297fu, LB_POINTER)
+LB_METHOD(8afd70, 0x00c829c8u, 0, 0x00c829c8u, LB_POINTER)
+LB_METHOD(8b0f80, 0x00c829d7u, 0, 0x00c8297au, LB_POINTER)
+LB_METHOD(8b47c0, 0x00c82a07u, 1, 0x00c8297fu, LB_POINTER)
+LB_METHOD(8b88e0, 0x00c82a13u, 0, 0x00c82978u, LB_POINTER)
+LB_METHOD(8b8980, 0x00c82a13u, 0, 0x00c82a0du, LB_POINTER)
+LB_METHOD(89dc90, 0x00c8297au, 1, 0, LB_BOOL)
+LB_METHOD(899710, 0x00c82a0au, 1, 0, LB_INT)
+LB_METHOD(8ab750, 0x00c8297au, 0, 0, LB_REF)
+#undef LB_METHOD
+
+/* The outer __index verifier must not call a getter a second time. */
+static int lb_single_call_getter(lua_CFunction f) {
+    return f == lb_thunk_8ac850_native ||
+           f == lb_thunk_8b8370_native ||
+           f == lb_thunk_8b5aa0_native ||
+           f == lb_thunk_8ae040_native ||
+           f == lb_thunk_89c650_native ||
+           f == lb_thunk_8afd70_native ||
+           f == lb_thunk_8b0f80_native ||
+           f == lb_thunk_8b47c0_native ||
+           f == lb_thunk_8b88e0_native ||
+           f == lb_thunk_8b8980_native ||
+           f == lb_thunk_89dc90_native ||
+           f == lb_thunk_899710_native ||
+           f == lb_thunk_8ab750_native;
+}
+
+extern int isaac_lua_can_elide_ref(lua_State *L);
+
+/* 0x0086ef50 -> 0x00897500 (checkinteger at the duplicated top argument)
+ * -> 0x00417870. An empty vector returns NO results. An out-of-bounds
+ * unsigned index selects slot zero. Invalid conversions retain the original
+ * stack, registry side effects and argument number via the lifted path. */
+static int lb_thunk_86ef50_native(lua_State *L) {
+    const int mode = lua_native_mode();
+    if (!mode) goto lifted;
+    const uint32_t game = isaac_r32(0x00c71678u);
+    uint32_t ptr = 0u;
+    int n = 0;
+    if (game) {
+        if (!isaac_is_guest_range(game, 0x1bab0u)) goto lifted;
+        const uint32_t first = isaac_r32(game + 0x1baa8u);
+        const uint32_t last = isaac_r32(game + 0x1baacu);
+        if (last < first || ((last - first) & 3u)) goto lifted;
+        const uint32_t count = (last - first) >> 2;
+        if (count) {
+            if (!first || !isaac_is_guest_range(first, last - first)) goto lifted;
+            uint32_t index = 0;
+            if (!lua_isnoneornil(L, 1)) {
+                int ok;
+                index = (uint32_t)lua_tointegerx(L, 1, &ok);
+                if (!ok) goto lifted;
+            }
+            ptr = isaac_r32(first + (index < count ? index * 4u : 0u));
+            n = 1;
+        }
+    }
+    if (mode == 2) {
+        const int top = lua_gettop(L);
+        const int actual = g_lb_guest(L, 0x0086ef50u, LUA_TRAMPOLINES);
+        lb_check_method(0x0086ef50u, actual == n && lua_gettop(L) == top + n &&
+                        (!n || lb_check_pointer(L, 0x00c829c8u, 1, ptr)));
+        return actual;
+    }
+    if (!lua_isnoneornil(L, 1) && !isaac_lua_can_elide_ref(L)) goto lifted;
+    if (n) lb_push_pointer(L, 0x00c829c8u, ptr);
+    ++g_lbt_native;
+    return n;
+lifted:
+    ++g_lbt_guest;
+    return g_lb_guest(L, 0x0086ef50u, LUA_TRAMPOLINES);
 }
 
 /* 0x008adb50: Vector thiscall(self:0xc829c8 const=0, Vector* out) */
@@ -1872,7 +2225,7 @@ static int impl_thunk_8b40a0(lua_State *L, const void *uv0) {
         const uint32_t idx = (uint32_t)(int32_t)a2;
         if (idx <= 0x1bfu) {
             const uint32_t slot_va = self + idx * 4u + 0x24u;
-            if (!isaac_is_guest_va(slot_va) || !isaac_is_guest_va(slot_va + 3u)) return 0;
+            if (slot_va < self || !isaac_is_guest_range(slot_va, 4u)) return 0;
             res_ptr = isaac_r32(slot_va);
         }
     } else {
@@ -1915,17 +2268,7 @@ static int lb_thunk_8978d0_native(lua_State *L) {
 
 /* 0x0089c460: int32 thiscall(self:0xc829c8 const=1) */
 static int impl_thunk_89c460(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c829c8u, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    lua_pushinteger(L, (lua_Integer)(int32_t)cpu.EAX);
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c829c8u, LB_FASTPROP_I32, 0u);
 }
 static int lb_thunk_89c460_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089c460u, "thunk_89c460", impl_thunk_89c460, lb_uv0_ud(L), 1);
@@ -1953,17 +2296,7 @@ static int lb_thunk_8afcf0_native(lua_State *L) {
 
 /* 0x0089de30: uint32 thiscall(self:0xc8297a const=1) */
 static int impl_thunk_89de30(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c8297au, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    lua_pushinteger(L, (lua_Integer)(uint32_t)cpu.EAX);
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c8297au, LB_FASTPROP_U32, 0u);
 }
 static int lb_thunk_89de30_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089de30u, "thunk_89de30", impl_thunk_89de30, lb_uv0_ud(L), 1);
@@ -1971,17 +2304,7 @@ static int lb_thunk_89de30_native(lua_State *L) {
 
 /* 0x0089de90: int32 thiscall(self:0xc8297a const=1) */
 static int impl_thunk_89de90(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c8297au, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    lua_pushinteger(L, (lua_Integer)(int32_t)cpu.EAX);
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c8297au, LB_FASTPROP_I32, 0u);
 }
 static int lb_thunk_89de90_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089de90u, "thunk_89de90", impl_thunk_89de90, lb_uv0_ud(L), 1);
@@ -2035,6 +2358,10 @@ static int lb_index_static_native(lua_State *L) {
     const int top0 = lua_gettop(L);
     const int kind = isaac_lua_index_static_fast(L, NULL, NULL);
     if (kind == IX_GUEST) { ++g_lbt_guest; return g_lb_guest(L, 0x0085c810u, LUA_TRAMPOLINES); }
+    if (kind == IX_GETTER && lb_single_call_getter(lua_tocfunction(L, -1))) {
+        lua_settop(L, top0);
+        return g_lb_guest(L, 0x0085c810u, LUA_TRAMPOLINES);
+    }
     const int found = top0 + 1;
     const int nres = g_lb_guest(L, 0x0085c810u, LUA_TRAMPOLINES);
     const int res = lua_gettop(L);
@@ -2068,7 +2395,7 @@ static int impl_thunk_8a8740(lua_State *L, const void *uv0) {
     if (!lb_get_self(L, 0x00c82980u, 1, &self)) return 0;
     if (!lb_get_vec_nonnull(L, 2, &v2_va)) return 0;
     uint32_t w0, w1;
-    if ((fn == 0x00a10420u || fn == 0x00a10480u) && self && isaac_is_guest_va(self) && isaac_is_guest_va(self + 7u)) {
+    if ((fn == 0x00a10420u || fn == 0x00a10480u) && self && isaac_is_guest_range(self, 8u)) {
         /* 0x00a10420 Vector::__add (movss [edx]; addss [ecx]),
          * 0x00a10480 Vector::__sub (movss [ecx]; subss [edx]). */
         float ax, ay, bx, by, rx, ry;
@@ -2237,7 +2564,7 @@ static int impl_thunk_89e6b0(lua_State *L, const void *uv0) {
     if (!lb_get_self(L, 0x00c8298fu, 0, &self)) return 0;
     if (lua_type(L, 2) == LUA_TNIL) return 0;
     if (!lb_get_self_at(L, 2, 0x00c8298cu, 1, &col_va) || !col_va) return 0;
-    if (!isaac_is_guest_va(col_va) || !isaac_is_guest_va(col_va + 0x2bu)) return 0;
+    if (!isaac_is_guest_range(col_va, 0x2cu)) return 0;
     uint8_t col_copy[0x2c];
     memcpy(col_copy, isaac_g(col_va), 0x2cu);
     CpuState cpu;
@@ -2330,19 +2657,7 @@ static int lb_thunk_8ada20_native(lua_State *L) {
 
 /* 0x0089f590: float thiscall(const Color* self:0xc8298c const=1) -> lua_pushnumber */
 static int impl_thunk_89f590(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c8298cu, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    double st0;
-    memcpy(&st0, cpu.ST0, 8);
-    lua_pushnumber(L, (lua_Number)(float)st0);
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c8298cu, LB_FASTPROP_VEC_F32, 0u);
 }
 static int lb_thunk_89f590_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089f590u, "thunk_89f590", impl_thunk_89f590, lb_uv0_ud(L), 1);
@@ -2350,17 +2665,7 @@ static int lb_thunk_89f590_native(lua_State *L) {
 
 /* 0x0089bf10: uint32 thiscall(const EntityPlayer* self:0xc829c8 const=1) -> lua_pushinteger (u32) */
 static int impl_thunk_89bf10(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c829c8u, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    lua_pushinteger(L, (lua_Integer)(uint32_t)cpu.EAX);
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c829c8u, LB_FASTPROP_U32, 0u);
 }
 static int lb_thunk_89bf10_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089bf10u, "thunk_89bf10", impl_thunk_89bf10, lb_uv0_ud(L), 1);
@@ -2391,20 +2696,7 @@ static int lb_thunk_89a5d0_native(lua_State *L) {
 
 /* 0x0089bac0: ptr* thiscall(const EntityFamiliar* self:0xc829d1 const=1) -> UserdataPtr(0xc829c8) | nil */
 static int impl_thunk_89bac0(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c829d1u, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    if (!cpu.EAX) { lua_pushnil(L); return 1; }
-    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c829c8u), nofin_enabled());
-    u[0] = 0x00b753c8u;
-    u[1] = cpu.EAX;
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c829d1u, LB_FASTPROP_U32, 0x00c829c8u);
 }
 static int lb_thunk_89bac0_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089bac0u, "thunk_89bac0", impl_thunk_89bac0, lb_uv0_ud(L), 1);
@@ -2412,20 +2704,7 @@ static int lb_thunk_89bac0_native(lua_State *L) {
 
 /* 0x0089d760: ptr* thiscall(const Entity* self:0xc8297a const=1) -> UserdataPtr(0xc8297a) | nil */
 static int impl_thunk_89d760(lua_State *L, const void *uv0) {
-    if (!uv0) return 0;
-    const uint32_t fn = *(const uint32_t *)uv0;
-    if (!isaac_in_image(fn)) return 0;
-    uint32_t self = 0;
-    if (!lb_get_self(L, 0x00c8297au, 1, &self)) return 0;
-    CpuState cpu;
-    cpu_init_fast(&cpu);
-    cpu.ECX = self;
-    isaac_lua_guest_invoke(fn, &cpu, NULL, 0u);
-    if (!cpu.EAX) { lua_pushnil(L); return 1; }
-    uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c8297au), nofin_enabled());
-    u[0] = 0x00b753c8u;
-    u[1] = cpu.EAX;
-    return 1;
+    return lb_const_getter(L, uv0, 0x00c8297au, LB_FASTPROP_U32, 0x00c8297au);
 }
 static int lb_thunk_89d760_native(lua_State *L) {
     return lb_thunk_run(L, 0x0089d760u, "thunk_89d760", impl_thunk_89d760, lb_uv0_ud(L), 1);
@@ -2437,7 +2716,7 @@ static int impl_prop_c82a04_ptr_a00(lua_State *L, const void *uv0) {
     uint32_t self = 0;
     if (!lb_get_self(L, 0x00c82a04u, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 3u)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 4u)) return 0;
     const uint32_t ptr = isaac_r32(self + off);
     if (!ptr) { lua_pushnil(L); return 1; }
     uint32_t *u = (uint32_t *)isaac_lua_new_ud_fast(L, 8u, isaac_g(0x00c82a00u), nofin_enabled());
@@ -2456,11 +2735,11 @@ static int impl_prop_c82a01_stdstr(lua_State *L, const void *uv0) {
     if (!lb_get_self(L, 0x00c82a01u, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
     const uint32_t s_va = self + off;
-    if (!isaac_is_guest_va(s_va) || !isaac_is_guest_va(s_va + 0x17u)) return 0;
+    if (s_va < self || !isaac_is_guest_range(s_va, 0x18u)) return 0;
     const uint32_t len = isaac_r32(s_va + 0x10u);
     const uint32_t cap = isaac_r32(s_va + 0x14u);
     const uint32_t buf_va = (cap >= 0x10u) ? isaac_r32(s_va) : s_va;
-    if (len > 0u && (!buf_va || !isaac_is_guest_va(buf_va) || !isaac_is_guest_va(buf_va + len - 1u))) return 0;
+    if (len > 0u && (!buf_va || len > cap || !isaac_is_guest_range(buf_va, len))) return 0;
     lua_pushlstring(L, len ? (const char *)isaac_g(buf_va) : "", (size_t)len);
     return 1;
 }
@@ -2509,7 +2788,7 @@ static inline int bs_read_at(lua_State *L, int idx, int allow_num, uint64_t *l_o
     uint32_t ptr = 0u;
     if (lua_type(L, idx) == LUA_TNIL) return 0;
     if (!lb_get_self_at(L, idx, 0x00c8299bu, 1, &ptr) || !ptr) return 0;
-    if (!isaac_is_guest_va(ptr) || !isaac_is_guest_va(ptr + 15u)) return 0;
+    if (!isaac_is_guest_range(ptr, 16u)) return 0;
     memcpy(l_out, isaac_g(ptr), 8);
     memcpy(h_out, isaac_g(ptr + 8u), 8);
     return 1;
@@ -2551,7 +2830,7 @@ static int impl_prop_bs_i64(lua_State *L, const void *uv0) {
     uint32_t self = 0u;
     if (!lb_get_self(L, 0x00c8299bu, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 7u)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 8u)) return 0;
     int64_t v;
     memcpy(&v, isaac_g(self + off), 8);
     lua_pushinteger(L, (lua_Integer)v);
@@ -2567,7 +2846,7 @@ static int impl_prop_player_bs(lua_State *L, const void *uv0) {
     uint32_t self = 0u;
     if (!lb_get_self(L, 0x00c829c8u, 1, &self) || !self) return 0;
     const uint32_t off = *(const uint32_t *)uv0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 15u)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 16u)) return 0;
     uint64_t l, h;
     memcpy(&l, isaac_g(self + off), 8);
     memcpy(&h, isaac_g(self + off + 8u), 8);
@@ -2588,7 +2867,7 @@ static int impl_prop_entity_bs_fn(lua_State *L, uint32_t class_key, const void *
     else return 0;
     uint32_t self = 0u;
     if (!lb_get_self(L, class_key, 1, &self) || !self) return 0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 15u)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 16u)) return 0;
     uint64_t l, h;
     memcpy(&l, isaac_g(self + off), 8);
     memcpy(&h, isaac_g(self + off + 8u), 8);
@@ -2731,8 +3010,8 @@ static int lb_bs_le_native(lua_State *L)        { return lb_main_run1(L, "BitSet
 /* Vector.__mul (main.lua:242-248): Vector*Vector, Vector*number, number*Vector */
 static int impl_vec_mul(lua_State *L) {
     uint32_t pa = 0u, pb = 0u;
-    int a_vec = (lua_type(L, 1) == LUA_TUSERDATA) && lb_get_self_at(L, 1, 0x00c82980u, 0, &pa) && pa && isaac_is_guest_va(pa) && isaac_is_guest_va(pa + 7u);
-    int b_vec = (lua_type(L, 2) == LUA_TUSERDATA) && lb_get_self_at(L, 2, 0x00c82980u, 0, &pb) && pb && isaac_is_guest_va(pb) && isaac_is_guest_va(pb + 7u);
+    int a_vec = (lua_type(L, 1) == LUA_TUSERDATA) && lb_get_self_at(L, 1, 0x00c82980u, 0, &pa) && pa && isaac_is_guest_range(pa, 8u);
+    int b_vec = (lua_type(L, 2) == LUA_TUSERDATA) && lb_get_self_at(L, 2, 0x00c82980u, 0, &pb) && pb && isaac_is_guest_range(pb, 8u);
     float rx, ry;
     if (a_vec) {
         float ax, ay;
@@ -2772,7 +3051,7 @@ static int impl_ent_has_tf(lua_State *L, uint32_t class_key, uint32_t off) {
     uint32_t self = 0u;
     uint64_t fl, fh, sl, sh;
     if (lua_type(L, 1) == LUA_TNIL || !lb_get_self_at(L, 1, class_key, 1, &self) || !self) return 0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 15u)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 16u)) return 0;
     if (!bs_read_at(L, 2, 1, &fl, &fh)) return 0;
     memcpy(&sl, isaac_g(self + off), 8);
     memcpy(&sh, isaac_g(self + off + 8u), 8);
@@ -2783,8 +3062,8 @@ static int impl_ent_mod_tf(lua_State *L, uint32_t class_key, uint32_t off, uint3
     uint32_t self = 0u;
     uint64_t fl, fh, sl, sh;
     if (lua_type(L, 1) == LUA_TNIL || !lb_get_self_at(L, 1, class_key, 0, &self) || !self) return 0;
-    if (!isaac_is_guest_va(self + off) || !isaac_is_guest_va(self + off + 15u)) return 0;
-    if (dirty_off && !isaac_is_guest_va(self + dirty_off)) return 0;
+    if (self + off < self || !isaac_is_guest_range(self + off, 16u)) return 0;
+    if (dirty_off && (self + dirty_off < self || !isaac_is_guest_range(self + dirty_off, 1u))) return 0;
     if (!bs_read_at(L, 2, 1, &fl, &fh)) return 0;
     memcpy(&sl, isaac_g(self + off), 8);
     memcpy(&sh, isaac_g(self + off + 8u), 8);
@@ -3007,32 +3286,47 @@ static void isaac_lua_install_main_natives(lua_State *L) {
 void isaac_lua_classify_getter(lua_CFunction gfn, const void *guv,
                                uint8_t *fast_prop_out, uint32_t *prop_off_out,
                                uint32_t *class_key_out) {
+    uint8_t kind = LB_FASTPROP_NONE;
+    uint32_t cls = 0, off = 0;
     if (guv) {
+        const uint32_t value = *(const uint32_t *)guv;
         if (gfn == lb_prop_vec_f32_native) {
-            *fast_prop_out = 1u;
-            *prop_off_out = *(const uint32_t *)guv;
-            *class_key_out = 0x00c82980u;
-            return;
-        }
-        if (gfn == lb_prop_c829e3_i32_native) {
-            *fast_prop_out = 2u;
-            *prop_off_out = *(const uint32_t *)guv;
-            *class_key_out = 0x00c829e3u;
-            return;
-        }
-        if (gfn == lb_prop_bs_i64_native) {
-            *fast_prop_out = 3u;
-            *prop_off_out = *(const uint32_t *)guv;
-            *class_key_out = 0x00c8299bu;
-            return;
+            kind = LB_FASTPROP_VEC_F32;
+            cls = 0x00c82980u;
+            off = value;
+        } else if (gfn == lb_prop_c829e3_i32_native) {
+            kind = LB_FASTPROP_I32;
+            cls = 0x00c829e3u;
+            off = value;
+        } else if (gfn == lb_prop_bs_i64_native) {
+            kind = LB_FASTPROP_BS_I64;
+            cls = 0x00c8299bu;
+            off = value;
+        } else {
+            if (gfn == lb_thunk_89c460_native) { kind = LB_FASTPROP_I32; cls = 0x00c829c8u; }
+            else if (gfn == lb_thunk_89de30_native) { kind = LB_FASTPROP_U32; cls = 0x00c8297au; }
+            else if (gfn == lb_thunk_89de90_native) { kind = LB_FASTPROP_I32; cls = 0x00c8297au; }
+            else if (gfn == lb_thunk_89f590_native) { kind = LB_FASTPROP_VEC_F32; cls = 0x00c8298cu; }
+            else if (gfn == lb_thunk_89bf10_native) { kind = LB_FASTPROP_U32; cls = 0x00c829c8u; }
+            else if (gfn == lb_thunk_89dc90_native) { kind = LB_FASTPROP_BOOL_U8; cls = 0x00c8297au; }
+            else if (gfn == lb_thunk_899710_native) { kind = LB_FASTPROP_I32; cls = 0x00c82a0au; }
+            if (kind != LB_FASTPROP_NONE) {
+                off = lb_decode_getter(value, cls, &kind);
+                if (off == UINT32_MAX) {
+                    kind = LB_FASTPROP_NONE;
+                    cls = off = 0;
+                }
+            }
         }
     }
-    *fast_prop_out = 0u;
-    *prop_off_out = 0u;
-    *class_key_out = 0u;
+    *fast_prop_out = kind;
+    *prop_off_out = off;
+    *class_key_out = cls;
 }
 
 static int lb_try_direct_getter(lua_State *L, lua_CFunction gfn, const void *uv0) {
+    if (gfn == lb_thunk_89dc90_native)         return impl_thunk_89dc90(L, uv0);
+    if (gfn == lb_thunk_899710_native)         return impl_thunk_899710(L, uv0);
     if (gfn == lb_prop_vec_f32_native)         return impl_prop_vec_f32(L, uv0);
     if (gfn == lb_prop_c829e3_i32_native)      return impl_prop_c829e3_i32(L, uv0);
     if (gfn == lb_prop_entity_color32_native)  return impl_prop_entity_color32(L, uv0);
@@ -3107,7 +3401,64 @@ static lua_CFunction native_thunk_for(uint32_t va) {
     static const uint8_t p_8c2470b[] = { 0x68, 0x00, 0x2a, 0xc8, 0x00, 0x68, 0xd8, 0xb9, 0xf0, 0xff, 0x56, 0xc7, 0x00, 0xc8, 0x53, 0xb7 };
     static const uint8_t p_c82a01_1[]= { 0x6a, 0x01, 0x68, 0x01, 0x2a, 0xc8, 0x00 };
     static const uint8_t p_8c2220b[] = { 0x8b, 0x08, 0x03, 0xcf, 0x83, 0x79, 0x14, 0x10, 0x8b, 0x51, 0x10, 0x72, 0x02, 0x8b, 0x09 };
+    static const uint8_t p_ud_call[] = { 0x8b, 0xcf, 0x8b, 0x00, 0xff, 0xd0, 0x8b, 0xf8 };
+    static const uint8_t p_luaref[] = { 0x8d, 0x4d, 0xf8, 0x8b, 0x00, 0x51, 0x8b, 0xcf, 0xff, 0xd0 };
+    static const uint8_t p_al_bool[] = { 0x8b, 0xcf, 0x8b, 0x10, 0xff, 0xd2, 0x33, 0xc9, 0x84, 0xc0, 0x0f, 0x95, 0xc1 };
+    static const uint8_t p_edx_i32[] = { 0x8b, 0xcf, 0x8b, 0x10, 0xff, 0xd2, 0x8b, 0xd0, 0x8b, 0xce, 0xe8, 0x6d, 0x28, 0xfc, 0xff };
+    static const uint8_t p_players[] = { 0x8b, 0x81, 0xac, 0xba, 0x01, 0x00, 0x2b, 0x81, 0xa8, 0xba, 0x01, 0x00 };
+    static const uint8_t p_getplayer[] = { 0x50, 0xe8, 0x62, 0x88, 0xba, 0xff, 0x8b, 0xf0 };
+    static const uint8_t p_c8297a_0[] = { 0x6a, 0x00, 0x68, 0x7a, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_c82a0a_0[] = { 0x6a, 0x00, 0x68, 0x0a, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_c82a0a_1[] = { 0x6a, 0x01, 0x68, 0x0a, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_c829d7_0[] = { 0x6a, 0x00, 0x68, 0xd7, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c8298f[] = { 0x68, 0x8f, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c82a0a[] = { 0x68, 0x0a, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_ret_c82a03[] = { 0x68, 0x03, 0x2a, 0xc8, 0x00 };
+    static const uint8_t p_ret_c829b9[] = { 0x68, 0xb9, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c8297f[] = { 0x68, 0x7f, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c829c8[] = { 0x68, 0xc8, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c8297a[] = { 0x68, 0x7a, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c82978[] = { 0x68, 0x78, 0x29, 0xc8, 0x00 };
+    static const uint8_t p_ret_c82a0d[] = { 0x68, 0x0d, 0x2a, 0xc8, 0x00 };
     switch (va) {
+    case 0x008ac850u: return (lb_pe_match(va, 0x1cu, p_c8297a_0, sizeof p_c8297a_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c8298f, sizeof p_ret_c8298f)) ? lb_thunk_8ac850_native : NULL;
+    case 0x008b8370u: return (lb_pe_match(va, 0x1cu, p_c82a13_0, sizeof p_c82a13_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c82a0a, sizeof p_ret_c82a0a)) ? lb_thunk_8b8370_native : NULL;
+    case 0x008b5aa0u: return (lb_pe_match(va, 0x1cu, p_c82a0a_0, sizeof p_c82a0a_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c82a03, sizeof p_ret_c82a03)) ? lb_thunk_8b5aa0_native : NULL;
+    case 0x008ae040u: return (lb_pe_match(va, 0x1cu, p_c829c8_0, sizeof p_c829c8_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c829b9, sizeof p_ret_c829b9)) ? lb_thunk_8ae040_native : NULL;
+    case 0x0089c650u: return (lb_pe_match(va, 0x1cu, p_c829c8_1, sizeof p_c829c8_1) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c8297f, sizeof p_ret_c8297f)) ? lb_thunk_89c650_native : NULL;
+    case 0x008afd70u: return (lb_pe_match(va, 0x1cu, p_c829c8_0, sizeof p_c829c8_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c829c8, sizeof p_ret_c829c8)) ? lb_thunk_8afd70_native : NULL;
+    case 0x008b0f80u: return (lb_pe_match(va, 0x1cu, p_c829d7_0, sizeof p_c829d7_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c8297a, sizeof p_ret_c8297a)) ? lb_thunk_8b0f80_native : NULL;
+    case 0x008b47c0u: return (lb_pe_match(va, 0x1cu, p_c82a07_1, sizeof p_c82a07_1) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c8297f, sizeof p_ret_c8297f)) ? lb_thunk_8b47c0_native : NULL;
+    case 0x008b88e0u: return (lb_pe_match(va, 0x1cu, p_c82a13_0, sizeof p_c82a13_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c82978, sizeof p_ret_c82978)) ? lb_thunk_8b88e0_native : NULL;
+    case 0x008b8980u: return (lb_pe_match(va, 0x1cu, p_c82a13_0, sizeof p_c82a13_0) &&
+                              lb_pe_match(va, 0x44u, p_ud_call, sizeof p_ud_call) &&
+                              lb_pe_match(va, 0x59u, p_ret_c82a0d, sizeof p_ret_c82a0d)) ? lb_thunk_8b8980_native : NULL;
+    case 0x0086ef50u: return (lb_pe_match(va, 0x60u, p_players, sizeof p_players) &&
+                              lb_pe_match(va, 0xb8u, p_getplayer, sizeof p_getplayer)) ? lb_thunk_86ef50_native : NULL;
+    case 0x0089dc90u: return (lb_pe_match(va, 0x1cu, p_c8297a_1, sizeof p_c8297a_1) &&
+                              lb_pe_match(va, 0x44u, p_al_bool, sizeof p_al_bool)) ? lb_thunk_89dc90_native : NULL;
+    case 0x00899710u: return (lb_pe_match(va, 0x1cu, p_c82a0a_1, sizeof p_c82a0a_1) &&
+                              lb_pe_match(va, 0x44u, p_edx_i32, sizeof p_edx_i32)) ? lb_thunk_899710_native : NULL;
+    case 0x008ab750u: return (lb_pe_match(va, 0x1fu, p_c8297a_0, sizeof p_c8297a_0) &&
+                              lb_pe_match(va, 0x47u, p_luaref, sizeof p_luaref)) ? lb_thunk_8ab750_native : NULL;
     case 0x0085c810u: return (lb_pe_match(va, 0x00u, p_statix0, sizeof p_statix0) &&
                               lb_pe_match(va, 0x4eu, p_statix1, sizeof p_statix1)) ? lb_index_static_native : NULL;
     case 0x0085cf30u: return lb_pe_match(va, 0x29u, p_newix, sizeof p_newix)     ? lb_newindex_native           : NULL;
@@ -3558,7 +3909,8 @@ void isaac_lua_getclass_verify(const CpuState *cpu) {
  *    swept object as a few bytes of work, so a step of a megabyte sweeps the
  *    whole heap in one pass;
  *  - a heap that has outgrown twice the allowance is stepped by as much as
- *    the game asks, within four times that time.
+ *    the game asks. Its time allowance ramps up to 2.5x at four times
+ *    the growth allowance.
  * Nothing in the game's own state changes (it keeps counting and asking);
  * what changes is how much garbage is waited for before the heap is walked,
  * and so when a finalizer runs and how big the heap gets.
@@ -3736,7 +4088,16 @@ int isaac_lua_gc(lua_State *L, int what, int data) {
     /* made in slices, and no further than the pass's time: Lua counts a
      * swept object as a few bytes of work, so one step of a megabyte sweeps
      * the whole heap -- 40 MB freed in one pass, 150 to 200 ms (lab_gc.lua) */
-    const double until = gc_now_ms() + (over_2x ? 2.5 : 1.0) * g_gc_budget_ms;
+    /* Resume every frame at 2x. Ramp the extra time continuously to the
+     * old emergency budget by 4x, instead of a 150% jump on one frame. */
+    double budget = g_gc_budget_ms;
+    if (over_2x) {
+        const double room = isaac_lua_gc_room(g_gc_base_kb, g_gc_pct);
+        const double excess = room > 0 ? (kb - g_gc_base_kb) / room - 2.0 : 2.0;
+        budget *= 1.0 + (excess < 2.0 ? 0.75 * excess : 1.5);
+    }
+    const double until = gc_now_ms() + budget;
+    int check_in = 1;
     int r = 0, left = g_gc_last_step;
     g_gc_last_slices = 0;
     while (left > 0) {
@@ -3744,7 +4105,13 @@ int isaac_lua_gc(lua_State *L, int what, int data) {
         r = lua_gc(L, LUA_GCSTEP, slice);
         left -= slice; ++g_gc_last_slices;
         if (r) break;                                     /* the cycle ended in this slice */
-        if (gc_now_ms() >= until) break;
+        if (left > 0 && --check_in == 0) {
+            const double remaining = until - gc_now_ms();
+            if (remaining <= 0.0) break;
+            /* Sample the first slice and every slice near the deadline.
+             * Pair only inexpensive work with plenty of time remaining. */
+            check_in = remaining > 0.5 * budget && remaining > 0.25 ? 2 : 1;
+        }
     }
     if (!isaac_lua_gc_paused(L)) g_gc_phase = GC_RUN;
     else if (g_gc_phase == GC_RUN || r) gc_cycle_ended(L);   /* it ended in this step (r: begun and ended in it) */

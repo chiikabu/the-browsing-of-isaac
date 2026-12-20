@@ -95,3 +95,28 @@ test('round 123: an experimental mod is tagged in the list and on its page, and 
   assert.ok(ui.indexOf('if (it.experimental) {') < ui.indexOf("const label2 = 'INSTALL'"), 'above the INSTALL button');
   assert.ok(mods.includes("detail: [m.experimental === true ? `${EXPERIMENTAL_TAG}: ${EXPERIMENTAL_NOTE}` : '',"), 'the paper a build without the art shows says it first');
 });
+﻿
+test('R44 caret blinks reuse cleaned, sorted results until the query or catalogue changes', async () => {
+  const { createModSearch } = await import('../scripts/recomp/web/mod_browser.mjs');
+  let reads = 0, revision = 1;
+  const ctl = {
+    revision: () => revision,
+    items() {
+      reads++;
+      return Array.from({ length: 206 }, (_, id) => ({ id, name: 'Mod ' + id, installed: revision === 2 }));
+    },
+  };
+  const search = createModSearch(), first = search.shown(ctl, 'mod');
+  for (let i = 0; i < 10; i++) {
+    assert.equal(search.shown(ctl, 'mod'), first);
+    assert.equal(search.items(ctl).length, 206);
+  }
+  assert.equal(search.shown(ctl, '205').length, 1);
+  assert.equal(reads, 1);
+  revision++;
+  assert.equal(search.shown(ctl, '205')[0].installed, true);
+  assert.equal(first[0].installed, false);
+  assert.equal(reads, 2);
+  search.clear();
+  assert.deepEqual(search.shown(null, ''), []);
+});

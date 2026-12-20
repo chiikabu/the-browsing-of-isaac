@@ -689,10 +689,11 @@ PROVIDER_JS = r"""
   var lowRam = (function () {
     try {
       var nav = window.navigator !== undefined ? window.navigator : (typeof navigator !== 'undefined' ? navigator : null);
-      if (!nav) return false;
-      var dm = Number(nav.deviceMemory);
-      if (dm > 0 && dm <= 4) return true;
-      return /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || '');
+      var dm = Number(nav && nav.deviceMemory);
+      if (dm > 0 && dm <= 2) return true;
+      var tier = new URLSearchParams(location.search).get('ISAAC_LOW_RAM');
+      if (tier === '0' || tier === '1' || tier === '2') return tier !== '0';
+      return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(nav && nav.userAgent || '');
     } catch (e) { return false; }
   })();
   var WIN = 1048576, CACHE_MAX = (lowRam ? 64 : 256) * WIN, AHEAD = lowRam ? 2 : 8, STREAM_WIDTH = lowRam ? 2 : 6;
@@ -1228,6 +1229,11 @@ PROVIDER_JS = r"""
           res();
         };
         waiting.push(go);
+        // fetchList wakes us on completion or failure, and markRead wakes
+        // us on demand. Pending slots alone have nothing we can evict.
+        var evictable = false;
+        for (var ready of unread.values()) if (ready) { evictable = true; break; }
+        if (!evictable) return;
         timer = setTimeout(function () {
           // An old trail can name chunks this run never reads. Reclaim one
           // completed speculative chunk, never a pending demand, to keep going.
@@ -1363,6 +1369,13 @@ PROVIDER_JS = r"""
   }
   window.isaacPortable = {
     release: release,
+    // The initial Stream A fetch predates the Wasm reservation. Apply any
+    // escalation before the page starts speculative archive reads.
+    setLowRamTier: function (tier) {
+      if (lowRam || !(tier >= 1)) return;
+      lowRam = true; CACHE_MAX = 64 * WIN; AHEAD = 2; STREAM_WIDTH = 2;
+      trim();
+    },
     startPrefetch: startPrefetch,
     streamFor: streamFor,
     lastStreamError: null,
@@ -1377,7 +1390,7 @@ PROVIDER_JS = r"""
         if (!S[s].gz) continue;
         for (var i = 0; i < count(s); i++) required.push([s, i]);
       }
-      fetchList(required, 4);
+      fetchList(required, lowRam ? STREAM_WIDTH : 4);
       await probeRanges();
       rangesReady = true;
       if (!ranges && prefetchWanted && !prefetchStarted) {

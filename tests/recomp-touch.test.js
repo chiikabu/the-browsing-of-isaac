@@ -604,13 +604,22 @@ test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundin
   const docEl = makeEl('html');
 
   const rafQueue = [];
-  const winListeners = new Map();
+  const winListeners = new Map(), docListeners = new Map(), intervals = new Map(), holds = new Map();
+  const edges = [];
+  let layer, paints = 0, guest = null;
+  mainEl.append = (el) => { layer = el; };
+  barEl.getContext = () => ({ ...makeCtx(), clearRect() { paints++; } });
   const prev = {
     window: globalThis.window, document: globalThis.document, location: globalThis.location,
     requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
     innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
     getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver,
+    setInterval, clearInterval, setTimeout, clearTimeout,
   };
+  globalThis.setInterval = (fn, ms) => { intervals.set(fn, ms); return fn; };
+  globalThis.clearInterval = (id) => intervals.delete(id);
+  globalThis.setTimeout = (fn, ms) => { holds.set(fn, ms); return fn; };
+  globalThis.clearTimeout = (id) => holds.delete(id);
   let frame = 10;
   globalThis.innerWidth = 960;
   globalThis.innerHeight = 540;
@@ -624,7 +633,8 @@ test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundin
     querySelector: (s) => (s === 'main' ? mainEl : null),
     getElementById: (id) => (id === 'stage' ? stageEl : null),
     createElement: (t) => makeEl(t),
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(k, fn) { if (!docListeners.has(k)) docListeners.set(k, []); docListeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = docListeners.get(k); if (l) docListeners.set(k, l.filter((x) => x !== fn)); },
   };
   globalThis.window = {
     isaacFrame: frame,
@@ -641,8 +651,8 @@ test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundin
         reads += 1;
         return { ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: 0, twins: false, better: false, frame, blocked: false };
       },
-      emit: () => {},
-      guest: () => null,
+      emit: (key, down) => edges.push([key, down]),
+      guest: () => guest,
       readAsset: async () => null,
     });
     // Drain initial rAF ticks while frame stays fixed at 10
@@ -671,7 +681,68 @@ test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundin
     stepRaf();
     assert.ok(rectCalls > rectAfterFirst, 'resize invalidates cached stageBox');
 
+    // Exercise the live bar on fresh readRun snapshots, including charge
+    // metadata changes with the same active item ID and input ownership.
+    const mgr = 0x100000, game = 0x200000, player = 0x300000, item = 0x400000;
+    const words = new Map([
+      [0xc7169c, mgr], [0xc71678, game], [game + 0x1baa8, 1000], [game + 0x1baac, 1004], [1000, player],
+      [player + 0x16c0, 1], [player + 0x1580, 1], [mgr + 0x2a404, 2000], [mgr + 0x2a408, 2008], [2004, item],
+      [item + 0x74, 6], [player + 0x13c0, 19],
+    ]);
+    guest = { u8: (a) => words.get(a) || 0, u32: (a) => words.get(a) || 0 };
+    const advance = () => { frame++; stepRaf(); };
+    advance();
+    const baseline = paints;
+    const stringify = JSON.stringify;
+    try {
+      JSON.stringify = () => { throw new Error('unexpected frame serialization'); };
+      for (let i = 0; i < 10; i++) advance();
+    } finally { JSON.stringify = stringify; }
+    assert.equal(paints, baseline, 'identical visual state is cached');
+    for (const [at, value] of [[item + 0x74, 3], [item + 0xac, 1], [item + 0xac, 2], [player + 0x1588, 2],
+      [player + 0x1364, 2], [player + 0x1361, 1], [player + 0x17a4, 2], [player + 0x15c0, 3]]) {
+      const before = paints;
+      words.set(at, value);
+      advance();
+      assert.equal(paints, before + 1, 'bar invalidates field ' + at.toString(16));
+    }
+    const send = (name, id, x = 30, y = 248) => {
+      const ev = { button: 0, pointerId: id, pointerType: 'touch', clientX: x * 2, clientY: y * 2,
+        preventDefault() {}, stopPropagation() {} };
+      for (const fn of layer._listeners.get(name)) fn(ev);
+    };
+    const fire = (listeners, event) => { for (const fn of listeners.get(event)) fn(); };
+    const hide = (hidden) => { document.hidden = hidden; fire(docListeners, 'visibilitychange'); };
+    assert.deepEqual([...intervals.values()], [50]);
+    send('pointerdown', 1);
+    send('pointerdown', 2);
+    assert.equal(holds.size, 2);
+    const stale = [...holds.keys()];
+    fire(winListeners, 'blur');
+    assert.equal(holds.size, 0, 'blur cancels every pending hold');
+    stale.forEach((fn) => fn());
+    assert.deepEqual(edges, []);
+    fire(winListeners, 'focus');
+    send('pointerdown', 3);
+    holds.keys().next().value();
+    assert.deepEqual(edges.at(-1), ['ctrl', true]);
+    send('pointercancel', 3);
+    assert.deepEqual(edges.at(-1), ['ctrl', false]);
+    send('pointerdown', 4, 370, 12);
+    send('pointerdown', 5);
+    assert.deepEqual(edges.at(-1), ['ctrl', true], 'Jacob freeze owns ctrl');
+    hide(true);
+    assert.equal(intervals.size, 0);
+    assert.equal(holds.size, 0);
+    assert.deepEqual(edges.at(-1), ['ctrl', false]);
+    hide(false); hide(false);
+    assert.deepEqual([...intervals.values()], [50], 'visible resumes once');
+    send('pointerdown', 6, 370, 12);
+    send('pointerdown', 7);
+    assert.equal(holds.size, 1);
     tc.destroy();
+    assert.equal(holds.size + intervals.size, 0);
+    assert.deepEqual(edges.at(-1), ['ctrl', false]);
   } finally {
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete globalThis[k];

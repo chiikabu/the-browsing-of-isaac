@@ -266,8 +266,8 @@ uint32_t recomp_other_pmulhw(CpuState *s, uint32_t a,
 uint32_t recomp_other_psraw(CpuState *s, uint32_t a,
                                                   uint32_t b) {
   (void)s;
-  unsigned c = b & 0x3fu;
-  if (c >= 16) c = 15;
+  /* Packed shifts use the entire count, saturating rather than wrapping. */
+  unsigned c = b > 15u ? 15u : b;
   int16_t la = (int16_t)(a & 0xffffu) >> c;
   int16_t ha = (int16_t)(a >> 16) >> c;
   return (uint32_t)(uint16_t)la | ((uint32_t)(uint16_t)ha << 16);
@@ -276,7 +276,7 @@ uint32_t recomp_other_psraw(CpuState *s, uint32_t a,
 uint32_t recomp_other_psllw(CpuState *s, uint32_t a,
                                                   uint32_t b) {
   (void)s;
-  unsigned c = b & 0x3fu;
+  unsigned c = b;
   uint16_t lo = (c >= 16) ? 0u : (uint16_t)((a & 0xffffu) << c);
   uint16_t hi = (c >= 16) ? 0u : (uint16_t)((a >> 16) << c);
   return (uint32_t)lo | ((uint32_t)hi << 16);
@@ -315,8 +315,8 @@ uint32_t recomp_other_psubusb(CpuState *s, uint32_t a,
 uint32_t recomp_other_psubusw(CpuState *s, uint32_t a,
                                                     uint32_t b) {
   (void)s;
-  uint32_t lo = rc_satu16((a & 0xffffu) - (b & 0xffffu));
-  uint32_t hi = rc_satu16((a >> 16) - (b >> 16));
+  uint32_t lo = rc_satu16((int32_t)(a & 0xffffu) - (int32_t)(b & 0xffffu));
+  uint32_t hi = rc_satu16((int32_t)(a >> 16) - (int32_t)(b >> 16));
   return lo | (hi << 16);
 }
 

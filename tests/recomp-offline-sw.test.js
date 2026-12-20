@@ -1141,3 +1141,26 @@ assert rc == 0, f"portable chunks failed: {rc}"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+﻿
+test('R44 cached whole ranges slice a Blob without materializing the whole buffer', async () => {
+  const slice = new Script(swSource.slice(swSource.indexOf('async function sliceWholeResponse'), swSource.indexOf('async function rebuild206FromSlice')) +
+    '\nsliceWholeResponse').runInNewContext({ Response });
+  const whole = {
+    headers: new Headers({ 'Content-Type': 'application/test' }),
+    arrayBuffer: () => assert.fail('whole cache hit copied'),
+    blob: async () => new Blob([Uint8Array.of(1, 2, 3, 4)]),
+  };
+  for (const end of [null, 100, 3]) {
+    const r = await slice(whole, { start: 2, end });
+    assert.equal(r.status, 206);
+    assert.equal(r.headers.get('content-range'), 'bytes 2-3/4');
+    assert.equal(r.headers.get('content-length'), '2');
+    assert.equal(r.headers.get('content-type'), 'application/test');
+    assert.deepEqual([...new Uint8Array(await r.arrayBuffer())], [3, 4]);
+  }
+  const err = await slice(whole, { start: 4, end: null });
+  assert.equal(err.status, 416);
+  assert.equal(err.headers.get('content-range'), 'bytes */4');
+  assert.equal(err.headers.get('content-length'), '0');
+  assert.deepEqual(readFileSync(rootSwPath), readFileSync(swSourcePath));
+});

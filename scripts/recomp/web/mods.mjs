@@ -118,7 +118,11 @@ export function openModDb() {
   const open = (version) => new Promise((resolve, reject) => {
     const req = version ? indexedDB.open(MODS_DB, version) : indexedDB.open(MODS_DB);
     req.onupgradeneeded = () => makeStores(req.result);   // '<id>/<rel>' -> {bytes}, '<id>' -> {...}, fs key -> {bytes}
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return new Promise((resolve, reject) => {
@@ -708,7 +712,7 @@ export const inflateRawBytes = (bytes) => streamed(bytes, 'deflate-raw');
 // and off-main-thread OfflineAudioContext.decodeAudioData() (universal across
 // Chrome, Edge, Firefox, Safari/iOS, file://, and about:srcdoc .svg builds).
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
-const audioDecodeCtxs = new Map();         // sampleRate -> OfflineAudioContext (capped to 8)
+const audioDecodeCtxs = new Map();         // sampleRate -> OfflineAudioContext (four most recently used rates)
 function parseWavFmt(hdr) {
   if (!hdr || hdr.length < 28 || hdr[0] !== 0x52 || hdr[1] !== 0x49 || hdr[2] !== 0x46 || hdr[3] !== 0x46) {
     throw new Error('bad WAV header');
@@ -733,13 +737,23 @@ function decodeAudioBrowser(audioBytes, ch, rate) {
     || null;
   if (!Ctx) throw new Error('OfflineAudioContext unavailable for packed audio');
   let ctx = audioDecodeCtxs.get(rate);
-  if (!ctx) {
-    if (audioDecodeCtxs.size >= 8) audioDecodeCtxs.delete(audioDecodeCtxs.keys().next().value);
+  if (ctx) audioDecodeCtxs.delete(rate);
+  else {
     ctx = new Ctx(Math.max(1, ch), 1, rate);
-    audioDecodeCtxs.set(rate, ctx);
+    if (audioDecodeCtxs.size >= 4) {
+      const oldest = audioDecodeCtxs.keys().next().value;
+      const old = audioDecodeCtxs.get(oldest);
+      audioDecodeCtxs.delete(oldest);
+      // OfflineAudioContext normally has no close method. Drop our reference
+      // even on implementations where optional cleanup throws or rejects.
+      if (typeof old.close === 'function') {
+        try { Promise.resolve(old.close()).catch(() => {}); } catch { /* already closed */ }
+      }
+    }
   }
+  audioDecodeCtxs.set(rate, ctx);
   // Always copy audioBytes into its own ArrayBuffer: decodeAudioData detaches its input.
-  return ctx.decodeAudioData(audioBytes.slice().buffer);
+  return ctx.decodeAudioData(new Uint8Array(audioBytes).buffer);
 }
 export async function decodeAudioWav(hdr, stored, size, decodeAudio) {
   if (!stored || stored.length < 5) throw new Error('truncated codec 2 audio');
@@ -759,7 +773,8 @@ export async function decodeAudioWav(hdr, stored, size, decodeAudio) {
   const wantFrames = Math.floor(pcmBytes / (ch * 2));
   const gotFrames = Math.min(wantFrames, ab.length | 0);
   const srcCh = ab.numberOfChannels | 0;
-  const s16 = new Int16Array(wantFrames * ch);
+  const direct = IS_LITTLE_ENDIAN && (pcmOff & 1) === 0;
+  const s16 = direct ? new Int16Array(out.buffer, pcmOff, wantFrames * ch) : new Int16Array(wantFrames * ch);
   for (let c = 0; c < ch; c++) {
     const plane = ab.getChannelData(c < srcCh ? c : 0);
     for (let f = 0, k = c; f < gotFrames; f++, k += ch) {
@@ -768,9 +783,7 @@ export async function decodeAudioWav(hdr, stored, size, decodeAudio) {
       s16[k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
     }
   }
-  if (IS_LITTLE_ENDIAN) {
-    out.set(new Uint8Array(s16.buffer), pcmOff);
-  } else {
+  if (!direct) {
     for (let i = 0; i < s16.length; i++) {
       const v = s16[i];
       out[pcmOff + i * 2] = v & 0xff;
@@ -988,10 +1001,30 @@ export function createPackStore(opts) {
            onKept: (f) => { keptBy.add(f); return () => keptBy.delete(f); } };
 }
 
+// Shared by the Wasm reservation, host ENV and both speculative caches.
+// A real reservation ceiling and a <=2 GB device are hard safety limits.
+// Explicit tiers override heuristics (including the mobile user agent).
+export function effectiveLowRamTier(requested, stats = globalThis.window?.isaacWasmMemoryStats,
+  nav = globalThis.navigator, memory = Number(nav?.deviceMemory)) {
+  if ((stats?.maximumMiB > 0 && stats.maximumMiB <= 320) || (memory > 0 && memory <= 2)) return 2;
+  if (requested === '0' || requested === '1' || requested === '2') return Number(requested);
+  if (stats?.lowRamTier != null) return stats.lowRamTier;
+  return (memory > 0 && memory <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(nav?.userAgent || '') ? 1 : 0;
+}
+function budgetMemory(memGb) {
+  const m = memGb == null ? Number(globalThis.navigator?.deviceMemory) : Number(memGb);
+  const search = globalThis.location?.search;
+  const requested = search ? new URLSearchParams(search).get('ISAAC_LOW_RAM') : null;
+  const tier = effectiveLowRamTier(requested, undefined, globalThis.navigator, m);
+  if (tier >= 2) return 2;
+  if (tier === 1) return m > 0 ? Math.min(m, 4) : 3;
+  return m;
+}
+
 // Memory budgets for packed mods: desktop browsers hold Fiend Folio's full lazy
 // lane (~165 MB) in RAM so room transitions never stall on Cache API re-reads.
 export function packedBudget(memGb) {
-  const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
+  const m = budgetMemory(memGb);
   if (m >= 8) return { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 };
   if (m >= 4 || (!(m > 0) && !smallDevice())) return { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 };
   if (m > 0 && m <= 2) return { holdBytes: 24 << 20, fileBytes: 8 << 20, warmBytes: 0 };
@@ -1003,7 +1036,7 @@ export function packedBudget(memGb) {
 // Low-RAM / Chromebook (4 GB): strictly <= 8 MiB Worker prefetch (parallel=1) + <= 4 MiB mod warm.
 // Ultra-low-RAM (<= 2 GB): strictly <= 4 MiB Worker prefetch (parallel=1, <= 3 first-visit) + 0 mod warm.
 export function stagePrefetchBudget(memGb, mobile) {
-  const m = memGb == null ? (typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : 0) : Number(memGb);
+  const m = budgetMemory(memGb);
   if (m >= 8) return { budgetBytes: 24 << 20, maxWindows: 24, firstVisitMax: 6, parallel: 1, modWarmBytes: 8 << 20, modWarmMaxPacks: 4 };
   if (m > 0 && m <= 2) return { budgetBytes: 4 << 20, maxWindows: 4, firstVisitMax: 3, parallel: 1, modWarmBytes: 0, modWarmMaxPacks: 0 };
   if (m > 0 && m < 8) return { budgetBytes: 8 << 20, maxWindows: 8, firstVisitMax: 6, parallel: 1, modWarmBytes: m >= 4 ? (4 << 20) : 0, modWarmMaxPacks: 4 };
@@ -1569,15 +1602,14 @@ export function createPackedMods(opts) {
         if (!byName.has(name) && (includeWav || lane !== 'wav')) byName.set(name, { mod, pi, size, lane });
       });
     }
-    const kept = typeof store.names === 'function' ? await store.names() : null;
-    if (gen !== warmFloorGen) { floorStats.cancelled += 1; return { packs: 0, bytes: 0, evicted: evictedNow, bailed: 'cancelled' }; }
-    if (kept && kept.size === 0) return { packs: 0, bytes: 0, evicted: evictedNow };
+    // packCached targets just this floor's names with store.getCached. A miss
+    // is harmless and never falls through to a network download.
     let loaded = 0, bytes = 0;
     for (const name of list) {
       if (loaded >= maxPacks) break;
       if (gen !== warmFloorGen) { floorStats.cancelled += 1; return { packs: loaded, bytes, evicted: evictedNow, bailed: 'cancelled' }; }
       const info = byName.get(name);
-      if (!info || packs.has(name) || loading.has(name) || (kept && !kept.has(name))) continue;
+      if (!info || packs.has(name) || loading.has(name)) continue;
       if (bytes + info.size > budget || packBytes + info.size > holdBytes) { floorStats.bailedBudget += 1; continue; }
       if (stats.pending > 0 || (typeof store.urgent === 'function' && store.urgent() > 0)) {
         floorStats.bailedUrgent += 1;
@@ -1682,7 +1714,6 @@ export function createPackDownloader(opts) {
   const near = o.near == null ? 2 : o.near;
   const margin = o.marginBytes == null ? (64 << 20) : o.marginBytes;
   const now = o.now || (() => Date.now());
-  const sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const nav = o.navigator !== undefined ? o.navigator : (typeof navigator !== 'undefined' ? navigator : null);
   const storage = o.storage !== undefined ? o.storage : (nav && nav.storage) || null;
   const online = o.online || (() => !(nav && nav.onLine === false));
@@ -1709,7 +1740,17 @@ export function createPackDownloader(opts) {
   const changed = () => { for (const f of listeners) { try { f(); } catch { /* a listener's own trouble */ } } };
   const setState = (s) => { if (st.state !== s) { st.state = s; changed(); } };
   const wake = () => { const w = wakeUp; wakeUp = null; if (w) w(); };
-  const nap = (ms) => new Promise((r) => { wakeUp = r; sleep(Math.max(1, ms)).then(r); });
+  const nap = (ms) => new Promise((resolve, reject) => {
+    let timer;
+    const finish = () => {
+      if (timer != null) clearTimeout(timer);
+      if (wakeUp === finish) wakeUp = null;
+      resolve();
+    };
+    wakeUp = finish;
+    if (o.sleep) o.sleep(Math.max(1, ms)).then(finish, reject);
+    else timer = setTimeout(finish, Math.max(1, ms));
+  });
   // a pack kept by anyone (the game's own read, say) counts at once
   function have(name) {
     if (done.has(name)) return;
@@ -2025,7 +2066,10 @@ export function replaceMod(db, id, update, files) {
       ms.put(out, id);
     };
     tx.oncomplete = () => resolve(out);
-    tx.onabort = () => (declined ? resolve(null) : reject(tx.error || new Error('the mod store refused the write (out of space?)')));
+    tx.onerror = tx.onabort = (ev) => {
+      if (declined) resolve(null);
+      else reject(tx.error || ev?.target?.error || new Error('the mod store refused the write (out of space?)'));
+    };
   });
 }
 
@@ -2705,7 +2749,7 @@ export function createModsMenu(opts) {
   const packs = o.packs || null;
   const packStore = () => o.store || createPackStore({ log });
   let db = null, mods = [], catalogue = null, message = null, dirty = false, busy = false;
-  let catalogueLoading = false, catalogueError = null, phase = null;
+  let catalogueLoading = false, catalogueError = null, phase = null, catalogueRevision = 0;
   const fresh = new Set();                     // installed during this visit: they load on close
   const redraw = () => { paper.redraw(); if (browser && browser.isOpen()) browser.redraw(); };
   let progress = null, busyId = null;        // per cent of the mod being downloaded, and which
@@ -2745,7 +2789,7 @@ export function createModsMenu(opts) {
   let redrawSoon = null;
   if (packs) packs.onChange(() => {
     if (redrawSoon || !(paper.isOpen() || (browser && browser.isOpen()))) return;
-    redrawSoon = setTimeout(() => { redrawSoon = null; redraw(); }, 250);
+    redrawSoon = setTimeout(() => { redrawSoon = null; catalogueRevision++; redraw(); }, 250);
   });
 
   const say = (text, changed) => {
@@ -2758,6 +2802,7 @@ export function createModsMenu(opts) {
   async function refresh() {
     try { db = db || await openModDb(); mods = db ? await listMods(db) : []; }
     catch (e) { mods = []; say(`the mod store is unavailable: ${e.message}`); }
+    finally { catalogueRevision++; }
   }
 
   // round 116: where the next install comes from -- set by add() for a catalogue mod
@@ -2902,6 +2947,7 @@ export function createModsMenu(opts) {
     redraw();
     try {
       catalogue = await fetchCatalogue(o.catalogueBase);
+      catalogueRevision++;
       log(`[mods] ${catalogue.mods.length} mod(s) to choose from`);
     } catch (e) { catalogueError = `the catalogue: ${e.message}`; log(`[mods] ${catalogueError}`); }
     catalogueLoading = false;
@@ -2957,6 +3003,7 @@ export function createModsMenu(opts) {
     message = null;
     await browser.open({
       items: browserItems,
+      revision: () => catalogueRevision,
       status: () => ({ loading: catalogueLoading, error: catalogueError, busyId, progress, phase, message, fresh, step }),
       install: (id) => { const entry = catalogue && catalogue.mods.find((m) => m.id === id); return entry ? add(entry) : null; },
       remove: async (id) => { const mod = mods.find((m) => m.id === id); if (mod) await remove(mod); },
@@ -3073,10 +3120,11 @@ export function createModsMenu(opts) {
   dirInput.addEventListener('change', () => take(dirInput));
   // the window takes a drop while the menu is up, and only then: the game has the
   // page to itself otherwise
-  const overDrop = (ev) => { if (paper.isOpen()) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } };
+  const acceptsDrop = () => paper.isOpen() || (browser && browser.isOpen());
+  const overDrop = (ev) => { if (acceptsDrop()) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } };
   window.addEventListener('dragover', overDrop);
   window.addEventListener('drop', (ev) => {
-    if (!paper.isOpen()) return;
+    if (!acceptsDrop()) return;
     ev.preventDefault();
     drop(ev.dataTransfer);
   });

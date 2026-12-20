@@ -80,6 +80,33 @@ export function searchMods(items, query) {
   return out.map((x) => x.item);
 }
 
+// A caret blink, cursor move or scroll changes neither catalogue nor query.
+// Keep the cleaned rows as well as the ranked result for this revision.
+export function createModSearch() {
+  let owner, revision, rows, query, matches;
+  function items(ctl) {
+    const current = ctl?.revision?.();
+    if (owner !== ctl || revision !== current || !rows) {
+      owner = ctl; revision = current;
+      rows = ctl ? ctl.items() : [];
+      matches = null;
+    }
+    return rows;
+  }
+  return {
+    items,
+    shown(ctl, text) {
+      const list = items(ctl);
+      if (!matches || query !== text) {
+        query = text;
+        matches = searchMods(list, text);
+      }
+      return matches;
+    },
+    clear() { owner = rows = matches = null; },
+  };
+}
+
 // Words into lines no wider than `width` (measured by `measure`); a word wider
 // than a line is cut; when the words do not fit in `max` lines the last one
 // ends in "...".
@@ -294,8 +321,13 @@ export function createModBrowser(opts) {
   }
 
   // ---- the state the pages draw
-  const items = () => (st.ctl ? st.ctl.items() : []);
-  const shown = () => searchMods(items(), st.query);
+  const search = createModSearch();
+  const items = () => search.items(st.ctl);
+  const shown = () => search.shown(st.ctl, st.query);
+  const redraw = () => {
+    if (!st.ctl?.revision) search.clear();
+    draw();
+  };
   const status = () => (st.ctl ? st.ctl.status() : {});
   const visibleRows = () => {
     const L = st.layout, l = L.list, listTop = l.py + 62, listBottom = l.py + 48 + l.n * 32 + 48 - 38;
@@ -520,12 +552,12 @@ export function createModBrowser(opts) {
       if (s.fresh && s.fresh.has(it.id)) return;
       if (st.confirm !== it.id) { st.confirm = it.id; play('move'); draw(); return; }
       st.confirm = null; play('delete');
-      Promise.resolve(st.ctl.remove(it.id)).then(draw, draw);
+      Promise.resolve(st.ctl.remove(it.id)).then(redraw, redraw);
       return;
     }
     if (it.big || it.needsComputer) return;
     play('select');
-    Promise.resolve(st.ctl.install(it.id)).then(draw, draw);
+    Promise.resolve(st.ctl.install(it.id)).then(redraw, redraw);
   }
   function setQuery(q) { st.query = q.slice(0, 32); st.cursor = 0; st.top = 0; st.confirm = null; st.descTop = 0; draw(); }
   function close(sound = 'back') {
@@ -534,6 +566,7 @@ export function createModBrowser(opts) {
     clearInterval(st.blink);
     play(sound);
     const ctl = st.ctl; st.ctl = null;
+    search.clear();
     if (ctl && ctl.onClose) ctl.onClose();
   }
 
@@ -602,17 +635,21 @@ export function createModBrowser(opts) {
     place(layout());
     canvas.hidden = false;
     play('open');
-    clearInterval(st.blink);
-    st.blink = setInterval(() => { st.caret = !st.caret; draw(); }, 500);
+    syncBlink();
     draw();
   };
+  function syncBlink() {
+    clearInterval(st.blink);
+    if (st.open && !document.hidden) st.blink = setInterval(() => { st.caret = !st.caret; draw(); }, 500);
+  }
+  document.addEventListener('visibilitychange', syncBlink);
   const relayout = () => { if (st.open) { st.layout = null; draw(); } };
   if (typeof addEventListener === 'function') addEventListener('resize', relayout);
   // a phone's address bar coming and going resizes the visual viewport only
   if (typeof window !== 'undefined' && window.visualViewport) window.visualViewport.addEventListener('resize', relayout);
 
   return {
-    open, close, onKey, tapClient, wheel, swipeClient, redraw: draw, preload: load,
+    open, close, onKey, tapClient, wheel, swipeClient, redraw, preload: load,
     isOpen: () => st.open,
     supported: async () => { try { await load(); return true; } catch (e) { log(`[mods] the browser art: ${e.message}`); return false; } },
     element: () => canvas,

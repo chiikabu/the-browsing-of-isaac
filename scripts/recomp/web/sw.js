@@ -211,8 +211,8 @@ async function fetchWithTimeout(input, init, timeoutMs) {
 }
 
 async function sliceWholeResponse(wholeResp, range) {
-  const buf = await wholeResp.arrayBuffer();
-  const total = buf.byteLength;
+  const blob = await wholeResp.blob();
+  const total = blob.size;
   const start = range.start;
   const end = range.end === null ? total - 1 : Math.min(range.end, total - 1);
   if (start >= total || start > end) {
@@ -225,14 +225,14 @@ async function sliceWholeResponse(wholeResp, range) {
       },
     });
   }
-  const slice = buf.slice(start, end + 1);
+  const slice = blob.slice(start, end + 1);
   return new Response(slice, {
     status: 206,
     statusText: 'Partial Content',
     headers: {
       'Content-Type': wholeResp.headers.get('Content-Type') || 'application/octet-stream',
       'Content-Range': `bytes ${start}-${end}/${total}`,
-      'Content-Length': String(slice.byteLength),
+      'Content-Length': String(slice.size),
       'Accept-Ranges': 'bytes',
     },
   });

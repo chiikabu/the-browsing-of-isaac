@@ -180,6 +180,7 @@ static int g_trace = -1;
 /* census, printed with the stub report */
 static unsigned g_stat_buffers, g_stat_plays, g_stat_queued, g_stat_unqueued;
 static unsigned g_stat_stream_plays, g_stat_empty_plays, g_stat_unqueue_refused, g_stat_bind_refused;
+static unsigned g_stat_queue_full, g_stat_queue_dropped;
 static unsigned long long g_stat_pcm_bytes;
 static double g_stat_seconds;
 
@@ -215,37 +216,94 @@ static const char *state_name(uint32_t st) {
     }
 }
 
+/* IDs advance by 16 across both object kinds. Store dense array indices,
+ * never pointers into reallocatable storage. Bound probes even after long
+ * create/delete runs. Only overflow objects need the original search. */
+typedef struct { uint32_t id, index; } al_slot;
+typedef struct { al_slot *slots; uint32_t mask, overflow; } al_index;
+static al_slot g_buf_slots[4096], g_src_slots[512];
+static al_index g_buf_index = { g_buf_slots, 4095u, 0 };
+static al_index g_src_index = { g_src_slots, 511u, 0 };
+
+static al_slot *al_probe(al_index *map, uint32_t id) {
+    al_slot *empty = NULL;
+    for (unsigned i = 0; i < 8; ++i) {
+        al_slot *slot = &map->slots[((id >> 4) + i) & map->mask];
+        if (slot->id == id) return slot;
+        if (!slot->id && !empty) empty = slot; /* deletions leave holes */
+    }
+    return empty;
+}
+static void al_insert(al_index *map, uint32_t id, uint32_t index) {
+    al_slot *slot = al_probe(map, id);
+    if (slot && id) *slot = (al_slot){ id, index };
+    else ++map->overflow;
+}
+static void al_remove(al_index *map, uint32_t id) {
+    al_slot *slot = al_probe(map, id);
+    if (id && slot && slot->id == id) slot->id = 0;
+    else --map->overflow;
+}
 static al_buffer *buf_find(uint32_t id) {
-    for (unsigned i = 0; i < g_nbuf; ++i) if (g_buf[i].id == id) return &g_buf[i];
+    al_slot *p = al_probe(&g_buf_index, id);
+    if (id && p && p->id == id && p->index < g_nbuf && g_buf[p->index].id == id)
+        return &g_buf[p->index];
+    if (g_buf_index.overflow)
+        for (unsigned i = 0; i < g_nbuf; ++i) if (g_buf[i].id == id) return &g_buf[i];
     return NULL;
 }
 static al_source *src_find(uint32_t id) {
-    for (unsigned i = 0; i < g_nsrc; ++i) if (g_src[i].id == id) return &g_src[i];
+    al_slot *p = al_probe(&g_src_index, id);
+    if (id && p && p->id == id && p->index < g_nsrc && g_src[p->index].id == id)
+        return &g_src[p->index];
+    if (g_src_index.overflow)
+        for (unsigned i = 0; i < g_nsrc; ++i) if (g_src[i].id == id) return &g_src[i];
     return NULL;
+}
+
+/* Both kinds share one sequence. Among live + 1 nonzero candidates at
+ * least one is free. The find helpers also check unindexed overflow. */
+static uint32_t al_alloc_handle(void) {
+    const uint64_t live = (uint64_t)g_nbuf + g_nsrc;
+    if (live >= UINT32_MAX / 16u) return 0u;
+    for (uint32_t i = 0; i <= live; ++i) {
+        g_next_token += 16u;
+        if (!g_next_token) g_next_token += 16u;
+        if (!buf_find(g_next_token) && !src_find(g_next_token)) return g_next_token;
+    }
+    return 0u;
 }
 
 static al_buffer *buf_new(void) {
     if (g_nbuf == g_cbuf) {
+        if (g_cbuf > UINT32_MAX / 2u / sizeof *g_buf) return NULL;
         unsigned c = g_cbuf ? g_cbuf * 2u : 64u;
         al_buffer *p = (al_buffer *)realloc(g_buf, c * sizeof *p);
         if (!p) return NULL;
         g_buf = p; g_cbuf = c;
     }
+    uint32_t id = al_alloc_handle();
+    if (!id) return NULL;
     al_buffer *b = &g_buf[g_nbuf++];
     memset(b, 0, sizeof *b);
-    b->id = (g_next_token += 0x10u);
+    b->id = id;
+    al_insert(&g_buf_index, b->id, g_nbuf - 1u);
     return b;
 }
 static al_source *src_new(void) {
     if (g_nsrc == g_csrc) {
+        if (g_csrc > UINT32_MAX / 2u / sizeof *g_src) return NULL;
         unsigned c = g_csrc ? g_csrc * 2u : 64u;
         al_source *p = (al_source *)realloc(g_src, c * sizeof *p);
         if (!p) return NULL;
         g_src = p; g_csrc = c;
     }
+    uint32_t id = al_alloc_handle();
+    if (!id) return NULL;
     al_source *s = &g_src[g_nsrc++];
     memset(s, 0, sizeof *s);
-    s->id = (g_next_token += 0x10u);
+    s->id = id;
+    al_insert(&g_src_index, s->id, g_nsrc - 1u);
     s->state = AL_INITIAL;
     s->gain = 1.0f;
     s->pitch = 1.0f;
@@ -325,7 +383,12 @@ void isaac_audio_delete_buffers(uint32_t n, uint32_t va) {
         al_buffer *b = buf_find(id);
         if (!b) continue;
         isaac_audio_backend_drop_buffer(id);
-        *b = g_buf[--g_nbuf];
+        al_remove(&g_buf_index, id);
+        if (b != &g_buf[--g_nbuf]) {
+            *b = g_buf[g_nbuf];
+            al_remove(&g_buf_index, b->id);
+            al_insert(&g_buf_index, b->id, (uint32_t)(b - g_buf));
+        }
     }
 }
 
@@ -338,7 +401,12 @@ void isaac_audio_delete_sources(uint32_t n, uint32_t va) {
         isaac_audio_backend_delete(id);
         ATRACE("[isaac][audio] t=%.1f delete source %u (%s, %u queued)", trace_t(), id,
                src_is_stream(s) ? "stream" : "static", s->qn);
-        *s = g_src[--g_nsrc];
+        al_remove(&g_src_index, id);
+        if (s != &g_src[--g_nsrc]) {
+            *s = g_src[g_nsrc];
+            al_remove(&g_src_index, s->id);
+            al_insert(&g_src_index, s->id, (uint32_t)(s - g_src));
+        }
     }
 }
 
@@ -417,6 +485,10 @@ void isaac_audio_source_f(uint32_t src, uint32_t param, float value) {
 int32_t isaac_audio_get_source_i(uint32_t src, uint32_t param) {
     al_source *s = src_find(src);
     if (!s) return 0;
+    /* A position query needs a fresh sample before retiring queue entries.
+     * Ordinary state polling still shares the frame's cached timestamp. */
+    if (param == AL_SAMPLE_OFFSET || param == AL_BYTE_OFFSET || param == AL_SEC_OFFSET)
+        isaac_audio_clock_invalidate();
     src_advance(s);
     switch (param) {
     case AL_SOURCE_STATE:      return (int32_t)s->state;
@@ -442,6 +514,8 @@ int32_t isaac_audio_get_source_i(uint32_t src, uint32_t param) {
 float isaac_audio_get_source_f(uint32_t src, uint32_t param) {
     al_source *s = src_find(src);
     if (!s) return 0.0f;
+    if (param == AL_SEC_OFFSET || param == AL_SAMPLE_OFFSET || param == AL_BYTE_OFFSET)
+        isaac_audio_clock_invalidate();
     src_advance(s);
     switch (param) {
     case AL_GAIN:  return s->gain;
@@ -543,11 +617,16 @@ void isaac_audio_queue(uint32_t src, uint32_t n, uint32_t bufs_va) {
                 s->qn -= s->processed;
                 s->processed = 0;
             }
-            if (s->qn >= AL_MAX_QUEUE) break;
+            if (s->qn >= AL_MAX_QUEUE) {
+                g_stat_queue_dropped += n - i;
+                break;
+            }
         }
         uint32_t id = isaac_r32(bufs_va + 4u * i);
         if (!taken) first = id;
         s->queue[s->qn++] = id;
+        if (s->qn == AL_MAX_QUEUE && ++g_stat_queue_full == 1u)
+            isaac_log("[isaac][audio] source %u reached AL_MAX_QUEUE (%u)", src, (unsigned)AL_MAX_QUEUE);
         isaac_audio_backend_queue(src, id);
         ++taken;
         ++g_stat_queued;
@@ -737,6 +816,9 @@ void isaac_audio_pump(const CpuState *cpu) {
 
 void isaac_audio_report(void) {
     { extern void isaac_al_census(void); isaac_al_census(); }
+    if (g_stat_queue_full)
+        isaac_log("[isaac][audio] AL_MAX_QUEUE reached %u times, %u entries dropped",
+                  g_stat_queue_full, g_stat_queue_dropped);
     if (!g_stat_buffers && !g_stat_plays) {
         isaac_log("[isaac][audio] no audio data was ever submitted (mixer pumped %u iteration(s)).", g_pump_iters);
         return;

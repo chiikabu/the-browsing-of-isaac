@@ -22,10 +22,12 @@
 #endif
 
 #ifdef ISAAC_HAVE_LUA_STATE
+#include <stdlib.h>
 #include <string.h>
 #include "isaac_host.h"
 #include "lua.h"
 #include "lstate.h"
+#include "ldo.h"
 #include "lgc.h"
 #include "lobject.h"
 #include "lstring.h"
@@ -35,6 +37,9 @@
 #ifndef LUA_TABLE_LB_MONITORED
 #define LUA_TABLE_LB_MONITORED 0x80u
 #endif
+#ifndef LUA_TABLE_LB_REG_MONITORED
+#define LUA_TABLE_LB_REG_MONITORED 0x40u
+#endif
 
 extern int  isaac_lua_vm_cache_enabled(void);
 extern void isaac_lua_classify_getter(lua_CFunction gfn, const void *guv,
@@ -43,6 +48,28 @@ extern void isaac_lua_classify_getter(lua_CFunction gfn, const void *guv,
 
 /* 1 = no cycle is in progress (the collector waits for its next one) */
 int isaac_lua_gc_paused(lua_State *L) { return G(L)->gcstate == GCSpause; }
+
+/* The temporary LuaRef in 0x0086ef50 is unobservable only if ref/unref
+ * would restore an existing free slot and no GC can run while it is held.
+ * A cold free list changes registry[0]. Leave that path to the original. */
+int isaac_lua_can_elide_ref(lua_State *L) {
+    if (G(L)->GCdebt > -(l_mem)sizeludata(8u)) return 0;
+    Table *reg = hvalue(&G(L)->l_registry);
+    const TValue *head = luaH_getint(reg, 0);
+    if (!ttisinteger(head) || ivalue(head) <= LUA_RIDX_LAST ||
+        ivalue(head) > INT32_MAX || reg->metatable) return 0;
+    const TValue *next = luaH_getint(reg, ivalue(head));
+    return next != luaO_nilobject && (ttisnil(next) || ttisinteger(next));
+}
+
+/* FindByType's large snapshots are host-owned. Catch only to release the
+ * buffer, then continue unwinding to the original error handler. No Lua
+ * function frame, hook, or change to the Lua arguments/results. */
+void isaac_lua_with_owned_buffer(lua_State *L, void *buffer, Pfunc fn, void *ctx) {
+    const int status = luaD_rawrunprotected(L, fn, ctx);
+    free(buffer);
+    if (status != LUA_OK) luaD_throw(L, status);
+}
 
 /* ---- pre-interned luabridge metadata keys per global_State --------------- */
 static global_State *g_lb_g;
@@ -54,13 +81,12 @@ static char g_lb_anchor_key;
 
 /* Direct-mapped positive caches for luabridge class checks (mt -> derived from
  * registry[key]), registry[key] -> Table* metatable lookups, and (mt, TString*)
- * __index lookups (auto-invalidated in O(1) via Table->flags bit 7 whenever any
- * monitored table is mutated or freed by Lua or C). Positive-only caching keeps
- * all error/nil paths exact and guarantees cached TString/TValue liveness. */
-#define LB_GCL_CACHE  256u
+ * __index lookups. Bit 7 watches all class-table writes. Bit 6 watches only
+ * registry lightuserdata keys, leaving integer LuaRefs independent. */
+#define LB_GCL_CACHE  512u
 #define LB_UDMT_CACHE 64u
-#define LB_IX_CACHE   1024u
-#define LB_EC_CACHE   1024u
+#define LB_IX_CACHE   2048u
+#define LB_EC_CACHE   2048u
 #define LB_CLASSFLAG_VA 0x00c7f4b8u
 
 enum {
@@ -70,8 +96,11 @@ enum {
 enum {
     LB_FASTPROP_NONE    = 0,
     LB_FASTPROP_VEC_F32 = 1,
-    LB_FASTPROP_C829E3  = 2,
-    LB_FASTPROP_BS_I64  = 3
+    LB_FASTPROP_I32     = 2,
+    LB_FASTPROP_BS_I64  = 3,
+    LB_FASTPROP_BOOL_U8 = 4,
+    LB_FASTPROP_U32     = 5,
+    LB_FASTPROP_ENT_FC  = 6
 };
 
 static uint32_t g_lb_cache_epoch = 1u;
@@ -118,6 +147,7 @@ static struct {
 static uint32_t g_lb_ec_hits;
 
 uint32_t isaac_lua_ec_cache_hits(void) { return g_lb_ec_hits; }
+uint32_t isaac_lua_cache_epoch(void) { return g_lb_cache_epoch; }
 
 static inline unsigned lb_ix_hash(const Table *mt, const TString *key) {
     return (unsigned)((((uintptr_t)mt >> 4) * 2654435761u ^
@@ -193,11 +223,13 @@ int isaac_lua_getclass_fast(lua_State *L, int index, const void *key_ptr,
     Table *mt;
     void *ud;
     if (ttisfulluserdata(o)) {
+        if (uvalue(o)->len < 8u) return 0;
         mt = uvalue(o)->metatable;
         ud = getudatamem(uvalue(o));
     } else if (ttislightuserdata(o)) {
         mt = G(L)->mt[LUA_TLIGHTUSERDATA];
         ud = pvalue(o);
+        if (!ud || !isaac_is_guest_range(isaac_va(ud), 8u)) return 0;
     } else {
         return 0;
     }
@@ -222,6 +254,10 @@ int isaac_lua_getclass_fast(lua_State *L, int index, const void *key_ptr,
     setpvalue(&kv, (void *)flag_ptr);
     const TValue *fv = luaH_get(mt, &kv);
     if (!ttisboolean(fv)) return 0;
+    /* lua_setfield goes through luaV_fastset or invalidateTMcache. Arm
+     * every dependency even when this is the first (non-index) class check. */
+    reg->flags |= LUA_TABLE_LB_REG_MONITORED;
+    cls->flags |= LUA_TABLE_LB_MONITORED;
     const TValue *mc = luaH_getshortstr(mt, g_lb_const);
     const int is_const = ttisnil(mc);
     if (is_const) {
@@ -231,6 +267,7 @@ int isaac_lua_getclass_fast(lua_State *L, int index, const void *key_ptr,
         cls = hvalue(cc);
     }
     for (unsigned depth = 0; depth < 64u; ++depth) {
+        mt->flags |= LUA_TABLE_LB_MONITORED;
         if (mt == cls) {
             g_lb_gcl_cache[ch].mt = mt0;
             g_lb_gcl_cache[ch].key = key_ptr;
@@ -269,7 +306,6 @@ static int lb_mt_derives_from(lua_State *L, Table *mt0, uint32_t key_va,
     const TValue *clsv = luaH_get(reg, &kv);
     if (!ttistable(clsv)) return 0;
     Table *cls = hvalue(clsv);
-    if (cls->metatable != NULL) return 0;
     setpvalue(&kv, isaac_g(LB_CLASSFLAG_VA));
     const TValue *fv = luaH_get(mt0, &kv);
     if (!ttisboolean(fv)) return 0;
@@ -280,14 +316,15 @@ static int lb_mt_derives_from(lua_State *L, Table *mt0, uint32_t key_va,
         if (*n_mon >= max_mon) return 0;
         mon[(*n_mon)++] = cls;
         cls = hvalue(cc);
-        if (cls->metatable != NULL) return 0;
     }
     Table *mt = mt0;
     for (unsigned depth = 0; depth < 64u; ++depth) {
-        if (mt->metatable != NULL) return 0;
         if (*n_mon >= max_mon) return 0;
         mon[(*n_mon)++] = mt;
-        if (mt == cls) return 1;
+        if (mt == cls) {
+            reg->flags |= LUA_TABLE_LB_REG_MONITORED;
+            return 1;
+        }
         const TValue *pv = luaH_getshortstr(mt, g_lb_parent);
         if (!ttistable(pv)) return 0;
         mt = hvalue(pv);
@@ -299,7 +336,8 @@ static int lb_mt_derives_from(lua_State *L, Table *mt0, uint32_t key_va,
  * and OP_SELF BEFORE savepc/luaV_finishget). MUST NEVER allocate, trigger GC,
  * modify L->top, or longjmp. Returns 1 after writing *out on hit, else 0. */
 int isaac_lua_vm_ud_index(lua_State *L, Udata *u, TString *key, TValue *out) {
-    if (__builtin_expect(g_lb_g != G(L) || !isaac_lua_vm_cache_enabled(), 0))
+    /* Only mode 1 populates this cache. Changing mode bumps the epoch. */
+    if (__builtin_expect(g_lb_g != G(L), 0))
         return 0;
     Table *mt = u->metatable;
     const unsigned ch = lb_ix_hash(mt, key);
@@ -315,27 +353,43 @@ int isaac_lua_vm_ud_index(lua_State *L, Udata *u, TString *key, TValue *out) {
             const uint32_t *ud = (const uint32_t *)getudatamem(u);
             const uint32_t self = ud[1];
             const uint32_t off = g_lb_ix_cache[ch].prop_off;
-            if (self) {
-                if (fp == LB_FASTPROP_VEC_F32) {
-                    if (isaac_is_guest_va(self + off) && isaac_is_guest_va(self + off + 3u)) {
-                        float f;
-                        memcpy(&f, isaac_g(self + off), 4);
-                        setfltvalue(out, (lua_Number)f);
-                        return 1;
-                    }
-                } else if (fp == LB_FASTPROP_C829E3) {
-                    if (isaac_is_guest_va(self + off) && isaac_is_guest_va(self + off + 3u)) {
-                        setivalue(out, (lua_Integer)(int32_t)isaac_r32(self + off));
-                        return 1;
-                    }
-                } else if (fp == LB_FASTPROP_BS_I64) {
-                    if (isaac_is_guest_va(self + off) && isaac_is_guest_va(self + off + 7u)) {
-                        int64_t v;
-                        memcpy(&v, isaac_g(self + off), 8);
-                        setivalue(out, (lua_Integer)v);
-                        return 1;
-                    }
-                }
+            const uint32_t addr = self + off;
+            const uint32_t width = fp == LB_FASTPROP_BS_I64 ? 8u : fp == LB_FASTPROP_BOOL_U8 ? 1u : 4u;
+            if (!self || addr < self || !isaac_is_guest_range(addr, width)) return 0;
+            if (fp == LB_FASTPROP_BOOL_U8) {
+                setbvalue(out, isaac_r8(addr) != 0u);
+                return 1;
+            }
+            if (fp == LB_FASTPROP_VEC_F32) {
+                float f;
+                memcpy(&f, isaac_g(addr), sizeof f);
+                setfltvalue(out, (lua_Number)f);
+                return 1;
+            }
+            if (fp == LB_FASTPROP_I32) {
+                int32_t v;
+                memcpy(&v, isaac_g(addr), sizeof v);
+                setivalue(out, (lua_Integer)v);
+                return 1;
+            }
+            if (fp == LB_FASTPROP_U32) {
+                uint32_t v;
+                memcpy(&v, isaac_g(addr), sizeof v);
+                setivalue(out, (lua_Integer)v);
+                return 1;
+            }
+            if (fp == LB_FASTPROP_ENT_FC) {
+                /* The cached displacement is 0x328. Both counters are live. */
+                const uint32_t game = isaac_r32(0x00c71678u);
+                if (!game || !isaac_is_guest_range(game, 0x264fcu)) return 0;
+                setivalue(out, (lua_Integer)(int32_t)(isaac_r32(game + 0x264f8u) - isaac_r32(addr)));
+                return 1;
+            }
+            if (fp == LB_FASTPROP_BS_I64) {
+                int64_t v;
+                memcpy(&v, isaac_g(addr), sizeof v);
+                setivalue(out, (lua_Integer)v);
+                return 1;
             }
         }
     }
@@ -421,14 +475,16 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
     }
     Table *mon[24];
     unsigned n_mon = 0u;
-    int mon_ok = allow_cache && (mt0->metatable == NULL);
+    /* Luabridge uses raw lookups even on self-metatable classes. Only
+     * EndClass's newMeta[k] can follow another __index. */
+    int mon_ok = allow_cache;
     if (mon_ok && extra_mon) {
         if (extra_mon->metatable == NULL) mon[n_mon++] = extra_mon;
         else mon_ok = 0;
     }
     for (unsigned depth = 0; depth < 64u; ++depth) {
         if (mon_ok) {
-            if (mt->metatable == NULL && n_mon < 20u) mon[n_mon++] = mt;
+            if (n_mon < 20u) mon[n_mon++] = mt;
             else mon_ok = 0;
         }
         const TValue *v = is_shr ? luaH_getshortstr(mt, ks) : luaH_get(mt, key);
@@ -449,7 +505,7 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
         if (!ttistable(pg)) return 3; /* "missing __propget table" */
         Table *pgt = hvalue(pg);
         if (mon_ok) {
-            if (pgt->metatable == NULL && n_mon < 20u) mon[n_mon++] = pgt;
+            if (n_mon < 20u) mon[n_mon++] = pgt;
             else mon_ok = 0;
         }
         v = is_shr ? luaH_getshortstr(pgt, ks) : luaH_get(pgt, key);
@@ -461,7 +517,7 @@ static int isaac_lua_index_fast_ex(lua_State *L, Table *extra_mon,
             } else {
                 CClosure *cl = clCvalue(v);
                 gfn = cl->f;
-                guv = (cl->nupvalues >= 1 && ttisfulluserdata(&cl->upvalue[0]))
+                guv = (cl->nupvalues >= 1 && ttisfulluserdata(&cl->upvalue[0]) && uvalue(&cl->upvalue[0])->len >= 4u)
                       ? getudatamem(uvalue(&cl->upvalue[0])) : NULL;
             }
             if (getter_fn) *getter_fn = gfn;
@@ -537,6 +593,18 @@ int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
     if (cl->nupvalues < 1 || !ttistable(&cl->upvalue[0])) return 3;
     if (L->top - (ci->func + 1) < 2 || L->stack_last - L->top < 2) return 3;
     Table *nm = hvalue(&cl->upvalue[0]);
+    if (nm->metatable != NULL) {
+        /* newMeta[k] can run Lua and relocate the stack. Reacquire all
+         * arguments in index_fast_ex if the result is false or nil. */
+        lua_pushvalue(L, 2);
+        lua_gettable(L, lua_upvalueindex(1));
+        if (lua_toboolean(L, -1)) {
+            if (was_endclass) *was_endclass = 1;
+            return 0;
+        }
+        lua_pop(L, 1);
+        return isaac_lua_index_fast_ex(L, nm, getter_fn, getter_uv0);
+    }
     const TValue *obj = ci->func + 1;
     const TValue *key = ci->func + 2;
     const int is_ud = ttisfulluserdata(obj);
@@ -564,13 +632,12 @@ int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
     const TValue *v = is_shr ? luaH_getshortstr(nm, ks) : luaH_get(nm, key);
     if (!l_isfalse(v)) {
         if (mt0 && is_shr && isaac_lua_vm_cache_enabled() && nm->metatable == NULL) {
-            Table *ec_mon[1] = { nm };
+            Table *ec_mon[2] = { nm, mt0 };
             lb_ec_monitor_and_store(nm, mt0, ks, LB_IX_VAL, 1u, v, NULL, NULL,
-                                    ec_mon, 1u);
-            if (mt0->metatable == NULL && lb_tm_matches_ci(L, mt0)) {
-                Table *ix_mon[2] = { mt0, nm };
+                                    ec_mon, 2u);
+            if (lb_tm_matches_ci(L, mt0)) {
                 lb_ix_monitor_and_store(mt0, ks, LB_IX_VAL, v, NULL, NULL,
-                                        LB_FASTPROP_NONE, 0u, ix_mon, 2u);
+                                        LB_FASTPROP_NONE, 0u, ec_mon, 2u);
             }
         }
         setobj2s(L, L->top, v);
@@ -662,7 +729,7 @@ int isaac_lua_index_static_fast(lua_State *L, lua_CFunction *getter_fn, void **g
                     CClosure *cl = clCvalue(v);
                     *getter_fn = cl->f;
                     if (getter_uv0) {
-                        *getter_uv0 = (cl->nupvalues >= 1 && ttisfulluserdata(&cl->upvalue[0]))
+                        *getter_uv0 = (cl->nupvalues >= 1 && ttisfulluserdata(&cl->upvalue[0]) && uvalue(&cl->upvalue[0])->len >= 4u)
                                       ? getudatamem(uvalue(&cl->upvalue[0])) : NULL;
                     }
                 }
@@ -700,6 +767,7 @@ void *isaac_lua_new_ud_fast(lua_State *L, size_t sz, const void *reg_key, int no
         if (ttistable(mtv)) {
             mt = hvalue(mtv);
             if (g_lb_g == G(L)) {
+                reg->flags |= LUA_TABLE_LB_REG_MONITORED;
                 g_lb_udmt_cache[ch].key = reg_key;
                 g_lb_udmt_cache[ch].mt = mt;
                 g_lb_udmt_cache[ch].epoch = g_lb_cache_epoch;

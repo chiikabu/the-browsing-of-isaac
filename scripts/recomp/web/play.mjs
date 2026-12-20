@@ -23,7 +23,7 @@ const $ = (id) => document.getElementById(id);
 import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState, isRunSaveKey, buildCrashIssueUrl } from './menu_overlay.mjs';
 import { zipStore, unzip } from './zip.mjs';
 import { createModsMenu, openModDb, listMods, setModEnabled, MODS_DB } from './mods.mjs';
-import { createPackStore, createPackDownloader, createModUpdater } from './mods.mjs';
+import { createPackStore, createPackDownloader, createModUpdater, effectiveLowRamTier } from './mods.mjs';
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
 import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
@@ -544,29 +544,8 @@ hooks.fetchBytes = async (url) => {
   if (expected && got !== expected) console.warn(`${rel}: ${got} bytes, the index says ${expected}`);
   return out;
 };
-function deviceMemoryGb() {
-  try {
-    const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
-    return dm > 0 ? dm : 0;
-  } catch { return 0; }
-}
-function isLowRamDevice() {
-  try {
-    const dm = deviceMemoryGb();
-    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile|CrOS/i.test(ua);
-  } catch { return false; }
-}
 function lowRamTier() {
-  const p = params.get('ISAAC_LOW_RAM');
-  if (p === '0') return 0;
-  if (p === '2') return 2;
-  if (p === '1') return 1;
-  const dm = deviceMemoryGb();
-  if (dm > 0 && dm <= 2) return 2;
-  const st = typeof window !== 'undefined' && window.isaacWasmMemoryStats;
-  if (st && st.maximumMiB > 0 && st.maximumMiB <= 320) return 2;
-  return isLowRamDevice() ? 1 : 0;
+  return effectiveLowRamTier(params.get('ISAAC_LOW_RAM'));
 }
 function moduleImportsMemory(mod) {
   try {
@@ -604,7 +583,7 @@ function createAdaptiveWasmMemory() {
     try {
       const mem = new WebAssembly.Memory(t);
       const maxMiB = Math.floor(t.maximum / 16);
-      const effTier = (params.get('ISAAC_LOW_RAM') == null && maxMiB <= 320) ? 2 : tier;
+      const effTier = effectiveLowRamTier(params.get('ISAAC_LOW_RAM'), { maximumMiB: maxMiB });
       window.isaacWasmMemoryStats = {
         initialPages: t.initial, maximumPages: t.maximum,
         initialMiB: t.initial / 16, maximumMiB: maxMiB,
@@ -673,11 +652,10 @@ hooks.prepareWasm = async (cfg) => {
     } else if (preMem && (!compiledWasm || !moduleImportsMemory(compiledWasm))) {
       preMem = null;
     }
-    if (window.isaacWasmMemoryStats && window.isaacWasmMemoryStats.maximumMiB <= 320 && params.get('ISAAC_LOW_RAM') == null) {
-      if (cfg.ENV) cfg.ENV.ISAAC_LOW_RAM = '2';
-      else cfg.isaacEscalatedLowRam = '2';
-      syncAmbient();
-    }
+    const tier = lowRamTier();
+    if (cfg.ENV) cfg.ENV.ISAAC_LOW_RAM = String(tier);
+    portable.setLowRamTier?.(tier);
+    syncAmbient();
   } catch (e) {
     const rawMsg = (e && e.message) || String(e);
     const detail = /Failed to read from a ReadableStream/i.test(rawMsg) && portable && portable.lastStreamError
@@ -746,6 +724,24 @@ hooks.instantiateWasm = (info, receive) => {
   })().catch((e) => showError('The module failed to load', e.message));
   return {};
 };
+// Only presentation and menu sampling use this. Readiness and save flushing
+// must keep working while the tab is hidden.
+function visibleInterval(fn, ms, resume, enabled = true) {
+  let timer = null;
+  const sync = () => {
+    if (!enabled || document.hidden) {
+      if (timer != null) clearInterval(timer);
+      timer = null;
+    } else if (timer === null) {
+      if (resume) resume();
+      timer = setInterval(fn, ms);
+    }
+  };
+  document.addEventListener('visibilitychange', sync);
+  sync();
+  return (active) => { enabled = active; sync(); };
+}
+
 let moduleRef = null;
 hooks.beforeMain = (m) => new Promise((resolve) => {
   bootReady = true;
@@ -781,7 +777,7 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
     // preserved drawing buffer), and the engine's own request was then ignored.
     const machine = ` -- ${navigator.hardwareConcurrency || '?'} cores, ${navigator.deviceMemory || '?'} GB, ${gpuRenderer}`;
     const fpsEl = $('fps');
-    setInterval(() => {
+    visibleInterval(() => {
       const f = window.isaacFrame || 0, t = performance.now();
       if (f <= 0) return;
       const nr = window.isaacYieldNoRaf || 0, nrDelta = nr - lastNoRaf; lastNoRaf = nr;
@@ -802,7 +798,11 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
         fpsEl.textContent = line; fpsEl.title = line + machine;   // the header's, live during play
       }
       editMenu.setFps(fps, speed);                                                          // the in-game FPS VIEWER, when on
-    }, 1000);
+    }, 1000, () => {
+      last = window.isaacFrame || 0; lastT = performance.now();
+      lastNoRaf = window.isaacYieldNoRaf || 0;
+      readout.ms = null; readout.low = false;
+    });
     watchScreen();
   };
   if (AUTOPLAY) { start(); return; }
@@ -1161,7 +1161,20 @@ $('clearrun-btn').addEventListener('click', async () => {
   try { await clearSavedRuns(); } catch (e) { console.warn('[saves] could not clear saved run:', e.message); }
   location.reload();
 });
-window.addEventListener('error', (ev) => showError('A script error', ev.message));
+window.addEventListener('error', (ev) => {
+  const message = String(ev.message || ev.error?.message || 'Unknown window error');
+  // Boot imports, host logs and onDone have their own failure paths. A
+  // decoration or extension throwing must not latch the startup error panel.
+  if (FATAL_LOG.test(message) || /\b(?:TRAP in |Aborted\(|WebAssembly\.(?:instantiate|compile)|OUT OF MEMORY)/i.test(message)
+      || /\b(?:engine|boot|wasm|module) (?:failed|aborted|trapped)\b/i.test(message)
+      || /^(?:RuntimeError|CompileError|LinkError)$/.test(ev.error?.name)
+      || /(?:^|\/)boot(?:_web)?\.mjs(?:[?#]|$)/.test(ev.filename || '') || window.isaacDone?.error) {
+    showError('A script error', message);
+    return;
+  }
+  console.warn('[isaac] window error', ev.error || message);
+  if (Array.isArray(window.isaacLog) && window.isaacLog.length < 5000) window.isaacLog.push('[window] ' + message);
+});
 window.addEventListener('unhandledrejection', (ev) => showError('The pipeline failed', String(ev.reason && ev.reason.message || ev.reason)));
 
 // ---- which screen the engine is on (round 87) --------------------------------------
@@ -1228,7 +1241,7 @@ const menuView = () => {
   } catch { return ''; }
 };
 let lastView = '', stillPolls = 0;
-const watchScreen = () => setInterval(() => {
+const watchScreen = () => visibleInterval(() => {
   // still for two polls running: a pan can hold one position across a single poll
   const screen = readMenuId(), view = menuView();
   stillPolls = view === lastView ? stillPolls + 1 : 0;
@@ -1241,6 +1254,7 @@ const watchScreen = () => setInterval(() => {
   syncCoopRunState(false);
   refreshPageTags(screen, still);
   tendConsoleRow();
+  syncPadPolling(screen);
   if (screen === MODS_SCREEN && gameReady) syncGameMods();
 }, 200);
 
@@ -1478,13 +1492,20 @@ async function exportSlot(slot) {
 }
 async function importSlot(slot) {
   const input = $('import-file');
-  const file = await new Promise((resolve) => {
-    const onChange = () => { input.removeEventListener('change', onChange); resolve(input.files && input.files[0]); input.value = ''; };
+  const file = await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      input.removeEventListener('change', onChange);
+      input.removeEventListener('cancel', onCancel);
+      input.value = '';
+    };
+    const onChange = () => { const selected = input.files && input.files[0]; cleanup(); resolve(selected); };
+    const onCancel = () => { cleanup(); resolve(null); };
     input.addEventListener('change', onChange);
-    input.click();
+    input.addEventListener('cancel', onCancel);
+    try { input.click(); } catch (e) { cleanup(); reject(e); return; }
     console.log('[menu] the file chooser was asked for');
   });
-  if (!file) throw new Error('NO FILE CHOSEN');
+  if (!file) return 'NO FILE CHOSEN';
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
   try {
@@ -2020,10 +2041,15 @@ window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen() || coopOp
 const padKeys = typeof createPadKeys === 'function' ? createPadKeys() : null;
 let padSeen = false, padHadPaper = false, padWasMods = false;
 if (typeof window.addEventListener === 'function') {
-  window.addEventListener('gamepadconnected', () => { padSeen = true; });
+  window.addEventListener('gamepadconnected', () => { padSeen = true; syncPadPolling(readMenuId()); });
 }
 const PAD_CODES = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', a: 'Enter', b: 'Escape' };
-setInterval(() => {
+// watchScreen also discovers menu changes on browsers without hotplug events.
+function syncPadPolling(screen) {
+  setPadPolling(!!(padKeys && gameReady && !errorShown && !coopGuestActive() &&
+    (padHadPaper || padWasMods || window.isaacPadCaptured() || (screen === MODS_SCREEN && modsBrowsable()))));
+}
+const setPadPolling = visibleInterval(() => {
   const reader = window.isaacPadReader;
   if (!padKeys || !reader || !gameReady || errorShown || coopGuestActive()) return;
   const paper = window.isaacPadCaptured();
@@ -2046,7 +2072,7 @@ setInterval(() => {
       window.isaacKeyCapture(ev, false);
     } else if (k === 'x' && onMods) openModBrowser();
   }
-}, 50);
+}, 50, null, false);
 // Touch: the page's own papers take their taps here, before the game's screens.
 // (gx, gy) is the tap in game pixels, (cx, cy) in client pixels: the browser
 // can cover the whole screen, so it takes the latter.

@@ -244,7 +244,19 @@ int isaac_lazy_decode(const uint8_t *code, size_t len, int gray, uint8_t *px, ui
 static uint32_t g_lazy_band = LAZY_BAND_DEFAULT;
 static uint32_t g_lazy_band_override;
 static int g_lazy_low_ram = -1;
+static uint8_t *g_lazy_scratch;
+static size_t g_lazy_scratch_cap;
+static int g_lazy_scratch_busy, g_lazy_scratch_drop;
+
+void isaac_lazy_scratch_reset(void) {
+    if (g_lazy_scratch_busy) { g_lazy_scratch_drop = 1; return; }
+    free(g_lazy_scratch);
+    g_lazy_scratch = NULL;
+    g_lazy_scratch_cap = 0;
+    g_lazy_scratch_drop = 0;
+}
 void isaac_lazy_set_band(uint32_t bytes) {
+    isaac_lazy_scratch_reset();
     g_lazy_band_override = bytes;
     g_lazy_band = bytes ? bytes : LAZY_BAND_DEFAULT;
 }
@@ -265,13 +277,18 @@ static lazy_tex *lazy_get(uint32_t name) { return name < g_lazy_cap ? g_lazy[nam
 
 int isaac_lazy_tex_pending(uint32_t name) { return lazy_get(name) != NULL; }
 
-void isaac_lazy_tex_drop(uint32_t name) {
+static lazy_tex *lazy_take(uint32_t name) {
     lazy_tex *t = lazy_get(name);
-    if (!t) return;
+    if (!t) return NULL;
     g_lazy[name] = NULL;
     --g_lazy_pending;
     g_lazy_held -= t->len;
     g_lazy_raw_pending -= (uint64_t)t->w * t->h * 4u;
+    return t;
+}
+void isaac_lazy_tex_drop(uint32_t name) {
+    lazy_tex *t = lazy_take(name);
+    if (!t) return;
     free(t->code);
     free(t);
 }
@@ -338,17 +355,28 @@ int isaac_lazy_tex_defer(uint32_t name, uint32_t target, uint32_t level, uint32_
  * A texture larger than a band is allocated first, then filled band by band
  * from one band-sized buffer, decoded straight from the code. */
 int isaac_lazy_tex_materialize(uint32_t name, isaac_lazy_upload_fn up) {
-    lazy_tex *t = lazy_get(name);
+    /* A callback may materialize another texture or redefine this name. */
+    lazy_tex *t = lazy_take(name);
     if (!t) return 0;
-    uint32_t row = t->w * 4u, rows = lazy_band_bytes() / row;
+    uint32_t band = lazy_band_bytes(), row = t->w * 4u, rows = band / row;
     if (!rows) rows = 1;
     if (rows > t->h) rows = t->h;
-    uint8_t *px = (uint8_t *)malloc((size_t)rows * row);
+    const size_t bytes = (size_t)rows * row;
+    const int shared = !g_lazy_scratch_busy && bytes <= band;
+    if (shared && bytes > g_lazy_scratch_cap) {
+        /* No data to preserve. Release the old band before growing. */
+        isaac_lazy_scratch_reset();
+        g_lazy_scratch = (uint8_t *)malloc(bytes);
+        if (g_lazy_scratch) g_lazy_scratch_cap = bytes;
+    }
+    uint8_t *px = shared ? g_lazy_scratch : (uint8_t *)malloc(bytes);
     if (!px) {
         isaac_log("[isaac][gl] texture %u (%ux%u): no memory to give it its pixels; it stays empty", name, t->w, t->h);
-        isaac_lazy_tex_drop(name);
+        free(t->code);
+        free(t);
         return 1;
     }
+    if (shared) g_lazy_scratch_busy = 1;
     isaac_lazy_cursor c = {0};
     int ok = 1;
     if (rows < t->h) up(t->target, t->level, t->ifmt, t->w, t->h, t->border, t->format, t->type, 0, 0, NULL);
@@ -360,10 +388,14 @@ int isaac_lazy_tex_materialize(uint32_t name, isaac_lazy_upload_fn up) {
     }
     if (!ok || c.left || c.p != t->len)
         isaac_log("[isaac][gl] texture %u (%ux%u): its kept pixels do not decode", name, t->w, t->h);
-    free(px);
+    if (shared) {
+        g_lazy_scratch_busy = 0;
+        if (g_lazy_scratch_drop) isaac_lazy_scratch_reset();
+    } else free(px);
     ++g_lazy_materialized;
     g_lazy_raw_materialized += (uint64_t)t->w * t->h * 4u;
-    isaac_lazy_tex_drop(name);
+    free(t->code);
+    free(t);
     return 1;
 }
 
@@ -420,6 +452,7 @@ void isaac_gl_lazy_set_settled(void) {
 }
 
 void isaac_gl_lazy_drip_reset(void) {
+    isaac_lazy_scratch_reset();
     g_cur_floor_gen = 0u;
     g_settled_defer_seq = g_defer_seq;
     g_drip_scan_pos = 0u;
@@ -438,6 +471,7 @@ void isaac_gl_lazy_drip_reset(void) {
 
 void isaac_gl_lazy_on_floor(uint32_t floor_gen) {
     if (floor_gen == g_cur_floor_gen) return;
+    if (g_lazy_low_ram >= 1) isaac_lazy_scratch_reset();
     uint32_t prev_gen = g_cur_floor_gen;
     g_cur_floor_gen = floor_gen;
     g_floor_drip_bytes = 0u;
@@ -491,6 +525,7 @@ int isaac_gl_lazy_drip(double frame_budget_remaining_ms) {
         if (g_devmem_gb < -1.5)
             g_devmem_gb = g_drip_devmem_fn ? g_drip_devmem_fn() : -1.0;
         if (g_devmem_gb > 0.0 && g_devmem_gb < 8.0) {
+            isaac_lazy_scratch_reset();
             if (!lazy_drip_pick(NULL, 0)) {
                 g_drip_exhausted_gen = g_cur_floor_gen;
                 g_drip_exhausted_seq = g_defer_seq;

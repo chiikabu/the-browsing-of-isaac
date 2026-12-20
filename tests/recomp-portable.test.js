@@ -1728,3 +1728,42 @@ test('portable R36 #28: ?coop=XXXXXX guest skips Stream A/B preload downloads (0
   assert.equal(h.provider.startPrefetch(), false, 'startPrefetch is disabled for coop guests');
   assert.equal(h.requests.length, 0);
 });
+﻿
+test('R44 required stream width is four on desktop and two on low memory, including URL tiers', async () => {
+  for (const [dm, tier, width] of [[16, '', 4], [4, '', 2], [16, '2', 2], [2, '0', 2]]) {
+    const h = deferredPortable(chunkData(8, 4), '?noranges=1&ISAAC_LOW_RAM=' + tier, { navigator: { deviceMemory: dm } });
+    await h.provider.ready;
+    const engine = () => h.requests.filter((r) => !r.range && fileName(r).startsWith('a'));
+    assert.equal(engine().length, width);
+    engine()[0].reply(Buffer.alloc(PIECE, 1));
+    await turn();
+    assert.equal(engine().length, width + 1);
+    h.provider.setLowRamTier(2);
+    assert.equal(h.provider.cache().maxMB, 64);
+    h.provider.startPrefetch();
+    await turn();
+    assert.equal(h.requests.filter((r) => fileName(r).startsWith('b')).length, 2);
+  }
+});
+
+test('R44 pending unread slots sleep until completion, with timed eviction only for completed slots', async () => {
+  const timers = new Map(), unread = new Map([['one', false], ['two', false]]);
+  const src = providerSource.slice(providerSource.indexOf('  async function room(key)'), providerSource.indexOf('  async function fetchList('));
+  const waiting = [], loaded = {};
+  const room = new Function('unread', 'waiting', 'loaded', 'AHEAD', 'evict', 'setTimeout', 'clearTimeout', src + '\nreturn room;')(
+    unread, waiting, loaded, 2, (key) => unread.delete(key),
+    (fn, ms) => { timers.set(fn, ms); return fn; }, (id) => timers.delete(id));
+  const pendingRoom = room('three');
+  await turn();
+  assert.equal(timers.size, 0);
+  assert.equal(waiting.length, 1);
+  unread.set('one', true);
+  waiting[0]();
+  await turn();
+  assert.deepEqual([...timers.values()], [1000]);
+  timers.keys().next().value();
+  await pendingRoom;
+  assert.deepEqual([...unread.entries()], [['two', false], ['three', false]]);
+  assert.equal(waiting.length, 0);
+  assert.equal(timers.size, 0);
+});

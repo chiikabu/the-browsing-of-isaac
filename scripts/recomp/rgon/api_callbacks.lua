@@ -42,8 +42,26 @@ end
 -- after the last one handed out, as it always did.
 local DEFAULT_META = getmetatable(GetCallbacks(ModCallbacks.MC_POST_UPDATE, true))   -- main.lua's one metatable for its lists
 local DEFAULT_MATCH = DEFAULT_META and rawget(DEFAULT_META, "__matchParams")
-local epoch = 0                       -- any list changed: every index is stale
-local index = setmetatable({}, { __mode = "k" })     -- list -> { epoch, n, pos = { [param] = places }, ent = { [param] = entries } }
+T.DEFAULT_META = DEFAULT_META
+T.DEFAULT_MATCH = DEFAULT_MATCH
+local epoch = 0                       -- global invalidation fallback (unload, unknown writes)
+local index = setmetatable({}, { __mode = "k" })     -- list -> index, for writes and cold lookups
+local index_by_id = {}                               -- callback id -> same index, for dispatch
+local function bump_list(list)
+  local ix = index[list]
+  if ix then
+    ix.stale = true                                -- active walks still hold ix
+    index[list] = nil
+    if ix.id ~= nil and index_by_id[ix.id] == ix then index_by_id[ix.id] = nil end
+  end
+end
+local function list_mutated(list, id)
+  bump_list(list)
+  if T.on_list_mutated then T.on_list_mutated(list, id) end
+end
+T.invalidate_list = function(list)
+  if list ~= nil then bump_list(list) else epoch = epoch + 1 end
+end
 local indexing = B.env("ISAAC_RGON_CBINDEX") ~= "0" and DEFAULT_MATCH ~= nil
 -- firings walked through an index, firings walked plainly, indexes built,
 -- walks that left their index because the list changed under them, and
@@ -52,96 +70,183 @@ local stats = { built = 0, fast = 0, plain = 0, left = 0, healed = 0, on = index
 T.callback_index_stats = stats
 R.Extras.Misc.CallbackIndex = stats
 do
-  -- the ways a list changes: main.lua's three functions, and an entry put at a
-  -- new place by anything else (table.insert's last store, list[#list + 1] = e)
+  -- Known mutations invalidate only the affected list. Unknown writes,
+  -- unload, and ambiguous calls fall back to bumping the global epoch.
+  local active_id, active_list
+  local function finish_mutate(prev_id, prev_list, id, before_list, ok, ...)
+    if id ~= nil then
+      local after_list = GetCallbacks(id, false)
+      if after_list and after_list ~= before_list and (index[after_list] ~= nil or getmetatable(after_list) ~= nil) then
+        bump_list(after_list)
+      end
+    end
+    active_id, active_list = prev_id, prev_list
+    if not ok then error((...), 0) end
+    return ...
+  end
+  local function mutate_cb(fn, create_on_valid, ...)
+    local id = select(2, ...)
+    if id == nil then
+      epoch = epoch + 1
+      return fn(...)
+    end
+    local prev_id, prev_list = active_id, active_list
+    local list = GetCallbacks(id, create_on_valid)
+    local tracked = list and (index[list] ~= nil or getmetatable(list) ~= nil) and list or nil
+    active_id, active_list = id, tracked
+    if tracked then bump_list(tracked) end
+    return finish_mutate(prev_id, prev_list, id, tracked, pcall(fn, ...))
+  end
+
   local add, remove = Isaac.AddPriorityCallback, Isaac.RemoveCallback
-  rawset(Isaac, "AddPriorityCallback", function(...) epoch = epoch + 1 return add(...) end)
-  rawset(Isaac, "RemoveCallback", function(...) epoch = epoch + 1 return remove(...) end)
+  if type(add) == "function" then
+    rawset(Isaac, "AddPriorityCallback", function(...)
+      local create = type(select(3, ...)) == "number" and type(select(4, ...)) == "function"
+      return mutate_cb(add, create, ...)
+    end)
+  end
+  local add_cb = rawget(Isaac, "AddCallback")
+  if type(add_cb) == "function" then
+    rawset(Isaac, "AddCallback", function(...)
+      local create = type(select(3, ...)) == "function"
+      return mutate_cb(add_cb, create, ...)
+    end)
+  end
+  if type(remove) == "function" then
+    rawset(Isaac, "RemoveCallback", function(...)
+      return mutate_cb(remove, false, ...)
+    end)
+  end
   local unload = rawget(_G, "_UnloadMod")
   if type(unload) == "function" then
-    rawset(_G, "_UnloadMod", function(...) epoch = epoch + 1 return unload(...) end)
+    local function finish_unload(ok, ...)
+      epoch = epoch + 1
+      index_by_id = {}                             -- release lists from unloaded mods
+      if not ok then error((...), 0) end
+      return ...
+    end
+    rawset(_G, "_UnloadMod", function(...)
+      epoch = epoch + 1
+      return finish_unload(pcall(unload, ...))
+    end)
   end
   if DEFAULT_META and rawget(DEFAULT_META, "__newindex") == nil then
     local rawset = rawset
     DEFAULT_META.__newindex = function(t, k, v)
-      epoch = epoch + 1
+      local known = active_list ~= nil and t == active_list
+      if not known and active_id ~= nil and active_list == nil and GetCallbacks(active_id, false) == t then
+        active_list = t
+        known = true
+      end
+      if known then
+        bump_list(t)
+      else
+        epoch = epoch + 1
+      end
       rawset(t, k, v)
-      if T.on_list_mutated then T.on_list_mutated(t) end
+      if not known and T.on_list_mutated then T.on_list_mutated(t) end
     end
   end
 end
 -- What a list's change cannot be seen from: an entry stored over another by
 -- hand (list[i] = e), or an entry's Param changed in place. Neither changes
 -- the list's length or puts anything at a new place. So every AUDIT-th use of
--- an index it is found again from the list, and if it is not what was kept,
--- every index is dropped (and the layer says so once: it means a mod edits a
+-- an index the live list is compared in place against the saved positions and
+-- entries (zero allocations), and if anything differs, the list's index is
+-- dropped and rebuilt (and the layer says so once: it means a mod edits a
 -- callback list in place, and for up to AUDIT firings its edit was not seen).
 local AUDIT = 256
 local function find(list, n, param)
   local pos, ent, k = {}, {}, 0
   for i = 1, n do
     local cb = list[i]
+    if cb == nil then break end
     local p = cb.Param
     if not p or p == -1 or p == param then k = k + 1 pos[k] = i ent[k] = cb end
   end
   return pos, ent, k
 end
+local function audit_same(list, n, param, pos, ent)
+  local k, len = 0, #pos
+  for i = 1, n do
+    local cb = list[i]
+    if cb == nil then break end
+    local p = cb.Param
+    if not p or p == -1 or p == param then
+      k = k + 1
+      if k > len or pos[k] ~= i or ent[k] ~= cb then return false end
+    end
+  end
+  return k == len
+end
 local said_healed = false
-local function places(list, param)
+local function places(list, param, id)
   local n = #list
-  local ix = index[list]
-  if not ix or ix.epoch ~= epoch or ix.n ~= n then
-    ix = { epoch = epoch, n = n, pos = {}, ent = {}, uses = {} }
-    index[list] = ix
+  local ix = id ~= nil and index_by_id[id] or nil
+  if not (ix and ix.list == list and not ix.stale and ix.epoch == epoch and ix.n == n) then
+    ix = index[list]
+    if not ix or ix.stale or ix.epoch ~= epoch or ix.n ~= n then
+      if ix then bump_list(list) end
+      ix = { list = list, stale = false, epoch = epoch, n = n, pos = {}, ent = {}, uses = {} }
+      index[list] = ix
+    end
+    if id ~= nil and id == id then
+      -- A list shared by two ids has only one direct cache entry to evict.
+      if ix.id ~= nil and index_by_id[ix.id] == ix then index_by_id[ix.id] = nil end
+      ix.id = id
+      index_by_id[id] = ix
+    end
   end
   local pos = ix.pos[param]
   if not pos then
     pos, ix.ent[param] = find(list, n, param)
     ix.pos[param], ix.uses[param] = pos, 0
     stats.built = stats.built + 1
-    return pos, ix.ent[param]
+    return pos, ix.ent[param], ix
   end
   local uses = ix.uses[param] + 1
   ix.uses[param] = uses
-  if (uses & 255) == 0 then
-    local ent = ix.ent[param]
-    local pos2, ent2, k = find(list, n, param)
-    local same = k == #pos
-    for j = 1, same and k or 0 do
-      if pos2[j] ~= pos[j] or ent2[j] ~= ent[j] then same = false break end
-    end
-    if not same then
+  if (uses & (AUDIT - 1)) == 0 then
+    if not audit_same(list, n, param, pos, ix.ent[param]) then
       stats.healed = stats.healed + 1
       if not said_healed then
         said_healed = true
         B.log("api_callbacks: a callback list was changed in place (no entry added or removed); its index is found again")
       end
-      epoch = epoch + 1
-      return places(list, param)
+      list_mutated(list, id)
+      return places(list, param, id)
     end
   end
-  return pos, ix.ent[param]
+  return pos, ix.ent[param], ix
 end
 
 local function iterator(id, param, param2)
   local list, i = GetCallbacks(id), 0
   local mt = getmetatable(list)                       -- a list may bring its own rule (the game's runner asks the same)
   local match = mt and mt.__matchParams or matches
+  local is_default = DEFAULT_MATCH ~= nil and mt == DEFAULT_META and match == DEFAULT_MATCH
+  if param == nil and is_default then
+    stats.plain = stats.plain + 1
+    return function()
+      i = i + 1
+      return list[i]
+    end
+  end
   local tp = type(param)
-  if indexing and param2 == nil and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+  if indexing and param2 == nil and is_default and param ~= -1
      and (tp == "string" or (tp == "number" and param == param)) then
-    local pos, ent = places(list, param)
+    local pos, ent, ix = places(list, param, id)
     local at_epoch, j, fast = epoch, 0, true
     stats.fast = stats.fast + 1
     return function()
       if fast then
-        if epoch == at_epoch then
+        if epoch == at_epoch and not ix.stale then
           j = j + 1
           local at = pos[j]
           if at == nil then return nil end
           local cb = list[at]
           if cb == ent[j] then i = at return cb end
-          epoch = epoch + 1                           -- a kept place holds another entry: the list was changed by hand
+          list_mutated(list, id)                      -- a kept place holds another entry
         end
         fast = false                                  -- the list changed under the walk: plainly from here on
         stats.left = stats.left + 1
@@ -369,20 +474,36 @@ local function run_first(id, param, ...)
   local list = GetCallbacks(id)
   local mt = getmetatable(list)
   local match = mt and mt.__matchParams or matches
+  local is_default = DEFAULT_MATCH ~= nil and mt == DEFAULT_META and match == DEFAULT_MATCH
+  if param == nil and is_default then
+    stats.plain = stats.plain + 1
+    local i = 0
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return nil end
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret ~= nil then return ret end
+    end
+  end
   local tp = type(param)
-  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+  if indexing and is_default and param ~= -1
      and (tp == "string" or (tp == "number" and param == param)) then
-    local pos, ent = places(list, param)
+    local pos, ent, ix = places(list, param, id)
     local at_epoch = epoch
     stats.fast = stats.fast + 1
     local i, j = 0, 0
     while true do
-      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      if epoch ~= at_epoch or ix.stale then stats.left = stats.left + 1 break end
       j = j + 1
       local at = pos[j]
       if at == nil then return nil end
       local cb = list[at]
-      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      if cb ~= ent[j] then
+        list_mutated(list, id)
+        stats.left = stats.left + 1
+        break
+      end
       i = at
       local ok, ret = pcall(cb.Function, cb.Mod, ...)
       if not ok then log_error(id, cb, ret) elseif ret ~= nil then return ret end
@@ -414,20 +535,36 @@ local function run_no_return(id, param, ...)
   local list = GetCallbacks(id)
   local mt = getmetatable(list)
   local match = mt and mt.__matchParams or matches
+  local is_default = DEFAULT_MATCH ~= nil and mt == DEFAULT_META and match == DEFAULT_MATCH
+  if param == nil and is_default then
+    stats.plain = stats.plain + 1
+    local i = 0
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return end
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) end
+    end
+  end
   local tp = type(param)
-  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+  if indexing and is_default and param ~= -1
      and (tp == "string" or (tp == "number" and param == param)) then
-    local pos, ent = places(list, param)
+    local pos, ent, ix = places(list, param, id)
     local at_epoch = epoch
     stats.fast = stats.fast + 1
     local i, j = 0, 0
     while true do
-      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      if epoch ~= at_epoch or ix.stale then stats.left = stats.left + 1 break end
       j = j + 1
       local at = pos[j]
       if at == nil then return end
       local cb = list[at]
-      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      if cb ~= ent[j] then
+        list_mutated(list, id)
+        stats.left = stats.left + 1
+        break
+      end
       i = at
       local ok, ret = pcall(cb.Function, cb.Mod, ...)
       if not ok then log_error(id, cb, ret) end
@@ -459,20 +596,36 @@ local function run_false_break(id, param, ...)
   local list = GetCallbacks(id)
   local mt = getmetatable(list)
   local match = mt and mt.__matchParams or matches
+  local is_default = DEFAULT_MATCH ~= nil and mt == DEFAULT_META and match == DEFAULT_MATCH
+  if param == nil and is_default then
+    stats.plain = stats.plain + 1
+    local i = 0
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return end
+      local ok, ret = pcall(cb.Function, cb.Mod, ...)
+      if not ok then log_error(id, cb, ret) elseif ret == false then return false end
+    end
+  end
   local tp = type(param)
-  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+  if indexing and is_default and param ~= -1
      and (tp == "string" or (tp == "number" and param == param)) then
-    local pos, ent = places(list, param)
+    local pos, ent, ix = places(list, param, id)
     local at_epoch = epoch
     stats.fast = stats.fast + 1
     local i, j = 0, 0
     while true do
-      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      if epoch ~= at_epoch or ix.stale then stats.left = stats.left + 1 break end
       j = j + 1
       local at = pos[j]
       if at == nil then return end
       local cb = list[at]
-      if cb ~= ent[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      if cb ~= ent[j] then
+        list_mutated(list, id)
+        stats.left = stats.left + 1
+        break
+      end
       i = at
       local ok, ret = pcall(cb.Function, cb.Mod, ...)
       if not ok then log_error(id, cb, ret) elseif ret == false then return false end
@@ -504,20 +657,38 @@ local function run_pre_render(id, param, ent, offset, ...)
   local list = GetCallbacks(id)
   local mt = getmetatable(list)
   local match = mt and mt.__matchParams or matches
+  local is_default = DEFAULT_MATCH ~= nil and mt == DEFAULT_META and match == DEFAULT_MATCH
+  if param == nil and is_default then
+    stats.plain = stats.plain + 1
+    local i = 0
+    while true do
+      i = i + 1
+      local cb = list[i]
+      if cb == nil then return offset end
+      local ok, ret = pcall(cb.Function, cb.Mod, ent, offset, ...)
+      if not ok then log_error(id, cb, ret)
+      elseif ret == false then return false
+      elseif type(ret) == "userdata" and ret.X and ret.Y then offset = offset + ret end
+    end
+  end
   local tp = type(param)
-  if indexing and mt == DEFAULT_META and match == DEFAULT_MATCH and param ~= -1
+  if indexing and is_default and param ~= -1
      and (tp == "string" or (tp == "number" and param == param)) then
-    local pos, ent_arr = places(list, param)
+    local pos, ent_arr, ix = places(list, param, id)
     local at_epoch = epoch
     stats.fast = stats.fast + 1
     local i, j = 0, 0
     while true do
-      if epoch ~= at_epoch then stats.left = stats.left + 1 break end
+      if epoch ~= at_epoch or ix.stale then stats.left = stats.left + 1 break end
       j = j + 1
       local at = pos[j]
       if at == nil then return offset end
       local cb = list[at]
-      if cb ~= ent_arr[j] then epoch = epoch + 1 stats.left = stats.left + 1 break end
+      if cb ~= ent_arr[j] then
+        list_mutated(list, id)
+        stats.left = stats.left + 1
+        break
+      end
       i = at
       local ok, ret = pcall(cb.Function, cb.Mod, ent, offset, ...)
       if not ok then log_error(id, cb, ret)

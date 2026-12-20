@@ -16,9 +16,8 @@
  *     file-table token in the `file` slot (+0x10).
  *   - FindFirstFileA/Next hand out snapshot handles (0x200+idx).
  *
- * Everything written here is readable back within the same session; nothing
- * persists. The future work unit replaces the backing store with a real
- * host mapping (and IndexedDB for saves) without changing these handlers.
+ * Written files are handed to the optional host store on close. Browser
+ * renames replace the destination and remove the source atomically.
  */
 #include "isaac_host.h"
 #define FS_WIN_SLOTS               32u  /* round 41: max LRU windows per windowed file (desktop) */
@@ -140,11 +139,18 @@ static void fs_hash_remove(uint32_t slot) {
     }
     g_fs_hash[i] = 0;
 }
-static uint32_t g_file_used[FS_FILE_RG];       /* 0 = free */
+static uint32_t g_file_used[FS_FILE_RG];       /* guest FILE* or 0 = free */
 /* open-file registry: guest FILE* -> token -> file index */
 static uint32_t g_file_idx[FS_FILE_RG];
 static uint64_t g_file_pos[FS_FILE_RG];
-static uint8_t  g_file_w[FS_FILE_RG], g_file_app[FS_FILE_RG];
+static uint8_t  g_file_r[FS_FILE_RG], g_file_w[FS_FILE_RG], g_file_app[FS_FILE_RG];
+static int g_file_push[FS_FILE_RG];            /* EOF or one unsigned byte */
+static uint8_t g_file_push_back[FS_FILE_RG];   /* ungetc moved the position back */
+static int fs_is_open(const fs_entry *e) {
+    for (unsigned i = 0; i < FS_FILE_RG; ++i)
+        if (g_file_used[i] && g_file_idx[i] == (uint32_t)(e - g_fs)) return 1;
+    return 0;
+}
 /* Per-open-handle transient read-ahead buffer for ranged packed-mod files:
  * .stb/.anm2/.xml parsers read 2-4 bytes per fread() (2M+ JSPI pread calls
  * for 15 MB on Fiend Folio world entry). A 64 KB buffer allocated on demand
@@ -236,6 +242,7 @@ static int fs_key(const char *p, char *out, size_t cap) {
             memcpy(cleaned, cwd, sizeof cwd);
             cn = sizeof cwd - 1;
         }
+        if (cn + n >= sizeof cleaned) return 0;
         if (n) { memcpy(cleaned + cn, tmp, n + 1); cn += n; }
     } else {
         memcpy(cleaned, tmp, n + 1);
@@ -452,39 +459,91 @@ uint32_t isaac_fs_persisted(void) { return g_persisted; }
 uint32_t isaac_fs_unlinked(void) { return g_unlinked; }
 #ifdef __EMSCRIPTEN__
 EM_JS(int, isaac_fs_persist_js, (const char *key, const char *src, const uint8_t *data, uint32_t len), {
-    if (typeof Module.isaacPersist !== "function") return 0;
     var k = "", s = "";
     for (var i = key; HEAPU8[i]; i++) k += String.fromCharCode(HEAPU8[i]);
     for (var j = src; HEAPU8[j]; j++) s += String.fromCharCode(HEAPU8[j]);
-    return Module.isaacPersist(k, s, data, len) ? 1 : 0;
+    var result;
+    if (typeof Module.isaacPersist === "function") result = Module.isaacPersist(k, s, data, len);
+    else if (typeof window !== "undefined" && typeof window.isaacPersist === "function")
+        result = window.isaacPersist(k, HEAPU8.slice(data, data + len));
+    if (result === false) return 0;
+    if (result !== 0) return 1;
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("persist") === "0" ? -1 : 0;
+});
+EM_JS(int, isaac_fs_persist_rename_js, (const char *src, const char *dst, const uint8_t *ptr, uint32_t len), {
+    var host = typeof window !== "undefined" && typeof window.isaacPersistRename === "function" ? window : Module;
+    if (typeof host.isaacPersistRename !== "function") return -1;
+    var a = "", b = "";
+    for (var i = src; HEAPU8[i]; i++) a += String.fromCharCode(HEAPU8[i]);
+    for (var j = dst; HEAPU8[j]; j++) b += String.fromCharCode(HEAPU8[j]);
+    var result = host.isaacPersistRename(a, b, HEAPU8.slice(ptr, ptr + len));
+    if (result !== false && result !== 0) return 1;
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("persist") === "0" ? -1 : 0;
 });
 EM_JS(int, isaac_fs_unlink_js, (const char *key, const char *src), {
-    if (typeof Module.isaacUnlink !== "function") return 0;
     var k = "", s = "";
     for (var i = key; HEAPU8[i]; i++) k += String.fromCharCode(HEAPU8[i]);
     for (var j = src; HEAPU8[j]; j++) s += String.fromCharCode(HEAPU8[j]);
-    return Module.isaacUnlink(k, s) ? 1 : 0;
+    var result;
+    if (typeof Module.isaacUnlink === "function") result = Module.isaacUnlink(k, s);
+    else if (typeof window !== "undefined" && typeof window.isaacPersistDelete === "function")
+        result = window.isaacPersistDelete(k);
+    else return -1;
+    if (result !== false && result !== 0) return 1;
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("persist") === "0" ? -1 : 0;
 });
 #else
 static int isaac_fs_persist_js(const char *key, const char *src, const uint8_t *data, uint32_t len) {
-    (void)key; (void)src; (void)data; (void)len; return 0;
+    (void)key; (void)src; (void)data; (void)len; return -1;
 }
-static int isaac_fs_unlink_js(const char *key, const char *src) { (void)key; (void)src; return 0; }
+static int isaac_fs_persist_rename_js(const char *src, const char *dst, const uint8_t *ptr, uint32_t len) {
+    (void)src; (void)dst; (void)ptr; (void)len; return -1;
+}
+static int isaac_fs_unlink_js(const char *key, const char *src) { (void)key; (void)src; return -1; }
 #endif
-static void fs_persist(fs_entry *e) {
+/* A missing store is valid (RAM-only run). A configured store may reject
+ * the operation. The web hooks also return zero when persistence is disabled. */
+static int fs_store(const fs_entry *e) {
     static const uint8_t empty[1] = { 0 };
-    if (!e || e->is_dir || e->windowed) return;
+    if (e->size && !e->data) return 0;
     const char *src = e->src ? e->src : "";
     const uint8_t *data = e->data ? e->data : empty;
     int r = g_persist_hook ? g_persist_hook(e->key, src, data, e->size)
                            : isaac_fs_persist_js(e->key, src, data, e->size);
     if (r > 0) ++g_persisted;
+    return g_persist_hook ? r > 0 : r != 0;
 }
-static void fs_unpersist(const fs_entry *e) {
+static void fs_persist(fs_entry *e) {
     if (!e || e->is_dir || e->windowed) return;
+    if (!e->lazy && !e->ranged) fs_store(e);
+}
+static int fs_unpersist(const fs_entry *e) {
+    if (!e || e->is_dir || e->windowed) return 1;
     const char *src = e->src ? e->src : "";
     int r = g_unlink_hook ? g_unlink_hook(e->key, src) : isaac_fs_unlink_js(e->key, src);
     if (r > 0) ++g_unlinked;
+    return g_unlink_hook ? r > 0 : r != 0;
+}
+static int fs_persist_rename(const fs_entry *e, const fs_entry *moved, const fs_entry *previous) {
+    if (moved->size && !moved->data) return 0;
+    if (!g_persist_hook && !g_unlink_hook) {
+        int r = isaac_fs_persist_rename_js(e->key, moved->key, moved->data, moved->size);
+        if (!r) return 0;
+        if (r > 0) {
+            ++g_persisted;
+            ++g_unlinked;
+            return 1;
+        }
+    }
+    /* C hooks and older hosts have no atomic rename. Preserve their
+     * destination-first protocol and compensate a rejected unlink. */
+    if (!fs_store(moved)) return 0;
+    int removed = fs_unpersist(e);
+    if (!removed) {
+        int restored = previous ? fs_store(previous) : fs_unpersist(moved);
+        if (!restored) isaac_log("[isaac][fs] could not roll back store for '%s'", moved->key);
+    }
+    return removed;
 }
 static int fs_pread_avail(void) { return g_lazy_preader ? 1 : isaac_fs_lazy_pread_avail(); }
 static int fs_pread(const char *src, uint8_t *dst, uint32_t off, uint32_t len) {
@@ -1268,6 +1327,7 @@ void imp_kernel32__DeleteFileA(CpuState *restrict cpu) {
     if (!fs_key(p, key, sizeof key)) { fs_err_set(2u); cpu->EAX = 0; return; }
     fs_entry *e = fs_find(key);
     if (!e || e->is_dir) { fs_err_set(2u); cpu->EAX = 0; return; }
+    if (fs_is_open(e)) { fs_err_set(32u); cpu->EAX = 0; return; }
     fs_unpersist(e);
     fs_free_entry(e);
     fs_err_set(0);
@@ -1297,7 +1357,7 @@ void imp_kernel32__RemoveDirectoryA(CpuState *restrict cpu) {
 
 /* ---- FindFirst/Next/Close ---------------------------------------------- */
 
-static void fs_find_fill(CpuState *cpu, uint32_t findbuf, fs_entry *e) {
+static void fs_find_fill(uint32_t findbuf, fs_entry *e) {
     /* WIN32_FIND_DATAA: attr +0, ctime +4, atime +0xc, wtime +0x14,
      * nSizeHigh +0x1c, nSizeLow +0x20, res0 +0x24, res1 +0x28,
      * cFileName +0x2c (260). */
@@ -1305,7 +1365,7 @@ static void fs_find_fill(CpuState *cpu, uint32_t findbuf, fs_entry *e) {
     isaac_w32(findbuf + 0x04u, 0); isaac_w32(findbuf + 0x08u, 0);
     isaac_w32(findbuf + 0x0cu, 0); isaac_w32(findbuf + 0x10u, 0);
     isaac_w32(findbuf + 0x14u, 0); isaac_w32(findbuf + 0x18u, 0);
-    isaac_w32(findbuf + 0x1cu, 0); isaac_w32(findbuf + 0x20u, 0);
+    isaac_w32(findbuf + 0x1cu, 0); isaac_w32(findbuf + 0x20u, e->is_dir ? 0u : e->size);
     isaac_w32(findbuf + 0x24u, 0); isaac_w32(findbuf + 0x28u, 0);
     isaac_w32(findbuf + 0x130u, 0); isaac_w32(findbuf + 0x134u, 0);
     isaac_w32(findbuf + 0x138u, 0); isaac_w32(findbuf + 0x13cu, 0);
@@ -1411,7 +1471,7 @@ void imp_kernel32__FindFirstFileA(CpuState *restrict cpu) {
                   sid >= 0 ? "DIR" : (sid == -1 ? "MISS" : "DIR (empty)"));
     if (sid == -1) { fs_err_set(2u); cpu->EAX = 0xFFFFFFFFu; return; }
     if (sid == -2) { fs_err_set(18u); cpu->EAX = 0xFFFFFFFFu; return; } /* no files -> exhausted */
-    fs_find_fill(cpu, findbuf, &g_fs[g_find_ids[sid][0]]);
+    fs_find_fill(findbuf, &g_fs[g_find_ids[sid][0]]);
     fs_err_set(0);
     cpu->EAX = FIND_TOKEN((uint32_t)sid);
 }
@@ -1423,7 +1483,7 @@ void imp_kernel32__FindNextFileA(CpuState *restrict cpu) {
     uint32_t c = g_find_cur[sid] + 1;
     if (c >= g_find_n[sid]) { fs_err_set(18u); cpu->EAX = 0; return; }
     g_find_cur[sid] = c;
-    fs_find_fill(cpu, findbuf, &g_fs[g_find_ids[sid][c]]);
+    fs_find_fill(findbuf, &g_fs[g_find_ids[sid][c]]);
     fs_err_set(0);
     cpu->EAX = 1;
 }
@@ -1510,13 +1570,29 @@ void imp_kernel32__FindNextFileW(CpuState *restrict cpu) {
 }
 
 /* ---- stdio FILE family -------------------------------------------------- */
-static int fs_token_module(uint32_t v) { return v; }   /* _fileno passthrough */
+static uint32_t fs_file_index(uint32_t fp) {
+    if (!fp || (fp & 3u) || !isaac_is_guest_range(fp, 0x14u)) return UINT32_MAX;
+    uint32_t i = isaac_r32(fp + 0x10u) - FILE_TOKEN(0);
+    return i < FS_FILE_RG && g_file_used[i] == fp ? i : UINT32_MAX;
+}
 
-static uint32_t fs_tok_to_idx(uint32_t tok) {
-    if (tok < FILE_TOKEN(0)) return 0xFFFFFFFFu;
-    uint32_t i = tok - FILE_TOKEN(0);
-    if (i >= FS_FILE_RG || !g_file_used[i]) return 0xFFFFFFFFu;
-    return i;
+/* Check even unopened lazy archives before truncating. Ranged mod files
+ * convert to ordinary writable entries, preserving bytes on a/r+ only. */
+static int fs_prepare_write(fs_entry *e, int truncate) {
+    if (e->is_dir || e->windowed) return 13;
+    if (e->lazy && e->size >= fs_window_min() && fs_pread_avail() &&
+        !e->ranged && !fs_ranged_wanted(e->src ? e->src : e->key)) return 13;
+    if (truncate) {
+        e->lazy = e->ranged = 0;
+        e->size = 0;
+    } else if (e->lazy || e->ranged) {
+        fs_entry before = *e;
+        if (!fs_materialise(e) || !fs_ranged_copy_in(e)) {
+            *e = before;
+            return 5;
+        }
+    }
+    return 0;
 }
 
 static fs_entry *fs_file_entry(uint32_t idx) {
@@ -1531,62 +1607,55 @@ void imp_api_ms_win_crt_stdio__fopen(CpuState *restrict cpu) {
     (void)isaac_guest_cstr(isaac_arg(cpu, 0), p, sizeof p, "fopen");
     if (!fs_key(p, key, sizeof key)) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = 0; return; }
     /* empty key (root) is never a file */
-    if (!key[0]) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = 0; return; }
+    if (!p[0] || !key[0]) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = 0; return; }
     char mode[16];
     (void)isaac_guest_cstr(isaac_arg(cpu, 1), mode, sizeof mode, "fopen mode");
     fs_entry *e = fs_find(key);
     if (fs_trace())
         isaac_log("[isaac][fs] fopen('%s') key='%s' -> %s", p, key,
                   e ? (e->is_dir ? "DIR" : "hit") : "MISS");
-    int reading = 0, writing = 0, append = 0;
-    for (const char *m = mode; *m; ++m) {
-        char c = *m;
-        if (c == 'r') reading = 1;
-        else if (c == 'w') writing = 1;
-        else if (c == 'a') { writing = 1; append = 1; }
-        else if (c == '+') { writing = 1; reading = 1; }
+    const int append = mode[0] == 'a', truncate = mode[0] == 'w';
+    const int update = strchr(mode, '+') != NULL;
+    const int writing = append || truncate || update;
+    cpu->EAX = 0;
+    if ((!append && !truncate && mode[0] != 'r') || strlen(key) >= sizeof e->key) {
+        isaac_w32(ERRNO_CELL_VA, 22u); return;
     }
-    (void)reading; (void)fs_token_module;
-    if (!e && writing) {
-        e = fs_new(key, 0);
-        if (!e) { isaac_w32(ERRNO_CELL_VA, 13u); cpu->EAX = 0; return; }
-    }
-    if (!e || e->is_dir) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = 0; return; }
-    /* round 107: a ranged file opened for writing becomes an ordinary one --
-     * empty for "w" (nothing to keep), copied in first for "a" */
-    if (writing) {
-        if (e->lazy && !e->ranged && fs_ranged_wanted(e->src ? e->src : e->key)) e->ranged = 1;
-        if (e->ranged && !append) { e->ranged = 0; e->lazy = 0; e->size = 0; }
-        else if (e->ranged) {
-            fs_materialise(e);
-            if (e->ranged && !fs_ranged_copy_in(e)) { isaac_w32(ERRNO_CELL_VA, 5u); cpu->EAX = 0; return; }   /* EIO */
-        }
-    }
-    uint32_t fi = 0xFFFFFFFFu;
-    for (unsigned i = 0; i < FS_FILE_RG; ++i) if (!g_file_used[i]) { fi = i; break; }
-    if (fi == 0xFFFFFFFFu) { isaac_w32(ERRNO_CELL_VA, 24u); cpu->EAX = 0; return; } /* EMFILE */
-    if (writing && !append) e->size = 0;        /* "w": truncate */
-    g_file_used[fi] = 1; g_file_idx[fi] = (uint32_t)(e - g_fs);
-    g_file_pos[fi] = append ? e->size : 0;
-    g_file_w[fi] = (uint8_t)(writing ? 1 : 0);
-    g_file_app[fi] = (uint8_t)(append ? 1 : 0);
-    fs_file_rbuf_drop(fi);
+    if ((!e && mode[0] == 'r') || (e && e->is_dir)) { isaac_w32(ERRNO_CELL_VA, 2u); return; }
+    uint32_t fi = 0;
+    while (fi < FS_FILE_RG && g_file_used[fi]) ++fi;
+    if (fi == FS_FILE_RG) { isaac_w32(ERRNO_CELL_VA, 24u); return; }
+    /* Allocate both handle resources before creating or changing the entry. */
     uint32_t fp = fs_iobuf_alloc(FILE_TOKEN(fi));
-    if (!fp) { g_file_used[fi] = 0; isaac_w32(ERRNO_CELL_VA, 12u); cpu->EAX = 0; return; }
+    if (!fp) { isaac_w32(ERRNO_CELL_VA, 12u); return; }
+    if (!e) e = fs_new(key, 0);
+    int error = !e ? 12 : writing ? fs_prepare_write(e, truncate) : 0;
+    if (error) {
+        isaac_guest_free(fp);
+        isaac_w32(ERRNO_CELL_VA, (uint32_t)error);
+        return;
+    }
+    g_file_used[fi] = fp;
+    g_file_idx[fi] = (uint32_t)(e - g_fs);
+    g_file_pos[fi] = append ? e->size : 0;
+    g_file_r[fi] = mode[0] == 'r' || update;
+    g_file_w[fi] = writing;
+    g_file_app[fi] = append;
+    g_file_push[fi] = EOF;
+    fs_file_rbuf_drop(fi);
     cpu->EAX = fp;
 }
 
 void imp_api_ms_win_crt_stdio__fclose(CpuState *restrict cpu) {
     uint32_t fp = isaac_arg(cpu, 0);
-    if (!fp) { cpu->EAX = 0; return; }
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    if (fi != 0xFFFFFFFFu) {
+    uint32_t fi = fs_file_index(fp);
+    if (fi != UINT32_MAX) {
         if (g_file_w[fi]) fs_persist(fs_file_entry(fi));   /* round 31: a written file reaches the host store */
         fs_file_rbuf_drop(fi);
         g_file_used[fi] = 0;
+        g_file_push[fi] = EOF;
+        isaac_guest_free(fp);
     }
-    isaac_guest_free(fp);
     cpu->EAX = 0;
 }
 
@@ -1595,28 +1664,39 @@ void imp_api_ms_win_crt_stdio__fflush(CpuState *restrict cpu) {
     cpu->EAX = 0;
 }
 
+static uint8_t fs_take_push(uint32_t fi) {
+    uint8_t byte = (uint8_t)g_file_push[fi];
+    g_file_push[fi] = EOF;
+    g_file_pos[fi] += g_file_push_back[fi];
+    return byte;
+}
+
 void imp_api_ms_win_crt_stdio__fread(CpuState *restrict cpu) {
     uint32_t dst = isaac_arg(cpu, 0), sz = isaac_arg(cpu, 1),
              nm = isaac_arg(cpu, 2), fp = isaac_arg(cpu, 3);
     uint64_t want = (uint64_t)sz * nm;
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
+    uint32_t fi = fs_file_index(fp);
+    cpu->EAX = 0;
+    if (!want || fi == UINT32_MAX || !g_file_r[fi] || want > UINT32_MAX ||
+        !dst || !isaac_is_guest_range(dst, (uint32_t)want)) return;
+    uint64_t start = g_file_pos[fi];
+    uint32_t pushed = g_file_push[fi] != EOF;
+    if (pushed) *(uint8_t *)isaac_g(dst++) = fs_take_push(fi);
     uint32_t got = 0;
-    if (fi != 0xFFFFFFFFu) {
+    if (want > pushed) {
         fs_entry *e = fs_file_entry(fi);
-        if (e) {
-            uint64_t pos = g_file_pos[fi];
-            uint64_t avail = (pos < e->size) ? e->size - pos : 0;
-            got = (uint32_t)(avail < want ? avail : want);
-            if (got) {
-                if (e->windowed) got = fs_window_read(e, pos, got, (uint8_t *)isaac_g(dst));
-                else if (e->ranged) got = fs_ranged_read_fd(fi, e, pos, got, (uint8_t *)isaac_g(dst));
-                else if (e->data) memcpy(isaac_g(dst), e->data + (size_t)pos, got);
-                else got = 0;
-                g_file_pos[fi] = pos + got;
-            }
+        uint64_t pos = g_file_pos[fi];
+        if (e && pos < e->size) {
+            uint32_t avail = e->size - (uint32_t)pos;
+            got = avail < want - pushed ? avail : (uint32_t)want - pushed;
+            if (e->windowed) got = fs_window_read(e, pos, got, (uint8_t *)isaac_g(dst));
+            else if (e->ranged) got = fs_ranged_read_fd(fi, e, pos, got, (uint8_t *)isaac_g(dst));
+            else if (e->data) memcpy(isaac_g(dst), e->data + (size_t)pos, got);
+            else got = 0;
+            g_file_pos[fi] = pos + got;
         }
     }
+    got += pushed;
     /* ISAAC_FS_READ_TRACE=<substring>: log the reads of the files whose key
      * contains it, with offset and length. The open trace alone cannot tell a
      * file that is merely opened from one whose payload is actually pulled --
@@ -1628,145 +1708,121 @@ void imp_api_ms_win_crt_stdio__fread(CpuState *restrict cpu) {
             fs_entry *e = fs_file_entry(fi);
             if (e && strstr(e->key, pat))
                 isaac_log("[isaac][fs] fread('%s') off=%llu want=%llu got=%u",
-                          e->key, (unsigned long long)(g_file_pos[fi] - got),
-                          (unsigned long long)want, got);
+                          e->key, (unsigned long long)start, (unsigned long long)want, got);
         }
     }
-    cpu->EAX = sz ? got / sz : 0;
+    cpu->EAX = got / sz;
+}
+
+/* Validate before allocating. A failed realloc leaves the old contents,
+ * capacity and position intact. Even a retained tail after "w" is a hole. */
+static int fs_write(uint32_t fi, const void *bytes, uint32_t count) {
+    if (!count || fi == UINT32_MAX || !g_file_w[fi]) return 0;
+    fs_entry *e = fs_file_entry(fi);
+    if (!e || e->lazy || e->ranged) return 0;
+    if (e->windowed) {
+        isaac_log("[isaac][fs] fwrite to the windowed file '%s': refused", e->key);
+        return 0;
+    }
+    uint64_t pos = g_file_app[fi] ? e->size : g_file_pos[fi];
+    if (pos > UINT32_MAX - count) return 0;
+    uint32_t end = (uint32_t)pos + count;
+    if (end > e->cap) {
+        uint32_t cap = e->cap < 4096u ? 4096u : e->cap;
+        while (cap < end) cap = cap > UINT32_MAX / 2u ? end : cap * 2u;
+        uint8_t *data = realloc(e->data, cap);
+        if (!data) return 0;
+        e->data = data;
+        e->cap = cap;
+    }
+    if (pos > e->size) memset(e->data + e->size, 0, (size_t)pos - e->size);
+    memcpy(e->data + (size_t)pos, bytes, count);
+    if (end > e->size) e->size = end;
+    g_file_pos[fi] = end;
+    g_file_push[fi] = EOF;
+    return 1;
 }
 
 void imp_api_ms_win_crt_stdio__fwrite(CpuState *restrict cpu) {
     uint32_t src = isaac_arg(cpu, 0), sz = isaac_arg(cpu, 1),
              nm = isaac_arg(cpu, 2), fp = isaac_arg(cpu, 3);
     uint64_t want = (uint64_t)sz * nm;
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    uint32_t got = 0;
-    if (fi != 0xFFFFFFFFu && g_file_w[fi]) {
-        fs_entry *e = fs_file_entry(fi);
-        if (!e) { cpu->EAX = 0; return; }
-        if (e->windowed) {
-            isaac_log("[isaac][fs] fwrite to the windowed file '%s': refused (archives are read-only here)",
-                      e->key);
-            cpu->EAX = 0;
-            return;
-        }
-        uint64_t pos = g_file_pos[fi], end = pos + want;
-        if (end > e->cap) {
-            uint64_t ncap = end + 4096u;
-            uint8_t *nd = realloc(e->data, (size_t)ncap);
-            if (!nd) { cpu->EAX = 0; return; }
-            e->data = nd; e->cap = (uint32_t)ncap;
-        }
-        if (end > e->size) e->size = (uint32_t)end;
-        memcpy(e->data + (size_t)pos, isaac_g(src), (size_t)want);
-        g_file_pos[fi] = end;
-        got = (uint32_t)nm;
-    }
-    cpu->EAX = sz ? got : 0;
+    cpu->EAX = 0;
+    if (want && want <= UINT32_MAX && src && isaac_is_guest_range(src, (uint32_t)want) &&
+        fs_write(fs_file_index(fp), isaac_g(src), (uint32_t)want)) cpu->EAX = nm;
 }
 
 void imp_api_ms_win_crt_stdio__fgetc(CpuState *restrict cpu) {
-    uint32_t fp = isaac_arg(cpu, 0);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    int c = -1;
-    if (fi != 0xFFFFFFFFu) {
-        fs_entry *e = fs_file_entry(fi);
-        if (e && g_file_pos[fi] < e->size) {
-            if (e->windowed) {
-                uint8_t b = 0;
-                c = fs_window_read(e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
-            } else if (e->ranged) {
-                uint8_t b = 0;
-                c = fs_ranged_read_fd(fi, e, g_file_pos[fi], 1u, &b) == 1u ? (int)b : -1;
-            } else if (e->data) {
-                c = e->data[(size_t)g_file_pos[fi]];
-            }
-            ++g_file_pos[fi];
-        }
+    uint32_t fi = fs_file_index(isaac_arg(cpu, 0));
+    cpu->EAX = UINT32_MAX;
+    if (fi == UINT32_MAX || !g_file_r[fi]) return;
+    if (g_file_push[fi] != EOF) { cpu->EAX = fs_take_push(fi); return; }
+    fs_entry *e = fs_file_entry(fi);
+    uint64_t pos = g_file_pos[fi];
+    if (!e || pos >= e->size) return;
+    uint8_t b;
+    if (e->windowed) {
+        if (fs_window_read(e, pos, 1u, &b) != 1u) return;
+    } else if (e->ranged) {
+        if (fs_ranged_read_fd(fi, e, pos, 1u, &b) != 1u) return;
+    } else {
+        if (!e->data) return;
+        b = e->data[(size_t)pos];
     }
-    cpu->EAX = (uint32_t)c;
+    ++g_file_pos[fi];
+    cpu->EAX = b;
 }
 
 void imp_api_ms_win_crt_stdio__fputc(CpuState *restrict cpu) {
-    uint32_t ch = isaac_arg(cpu, 0), fp = isaac_arg(cpu, 1);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    if (fi == 0xFFFFFFFFu || !g_file_w[fi]) { cpu->EAX = 0xFFFFFFFFu; return; }
-    fs_entry *e = fs_file_entry(fi);
-    if (!e || e->windowed) { cpu->EAX = 0xFFFFFFFFu; return; }   /* archives are read-only here */
-    uint64_t pos = g_file_pos[fi];
-    if (pos + 1 > e->cap) {
-        uint64_t ncap = pos + 4096u;
-        uint8_t *nd = realloc(e->data, (size_t)ncap);
-        if (!nd) { cpu->EAX = 0xFFFFFFFFu; return; }
-        e->data = nd; e->cap = (uint32_t)ncap;
-    }
-    e->data[(size_t)pos] = (uint8_t)ch;
-    if (pos + 1 > e->size) e->size = (uint32_t)(pos + 1);
-    ++g_file_pos[fi];
-    cpu->EAX = ch;
+    uint8_t ch = (uint8_t)isaac_arg(cpu, 0);
+    cpu->EAX = fs_write(fs_file_index(isaac_arg(cpu, 1)), &ch, 1u) ? ch : UINT32_MAX;
 }
 
 void imp_api_ms_win_crt_stdio__ungetc(CpuState *restrict cpu) {
-    (void)isaac_arg(cpu, 0);
-    uint32_t fp = isaac_arg(cpu, 1);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    if (fi != 0xFFFFFFFFu && g_file_pos[fi] > 0) --g_file_pos[fi];
-    cpu->EAX = (uint32_t)-1;
+    uint32_t ch = isaac_arg(cpu, 0), fi = fs_file_index(isaac_arg(cpu, 1));
+    cpu->EAX = UINT32_MAX;
+    if (ch == UINT32_MAX || fi == UINT32_MAX || !g_file_r[fi] || g_file_push[fi] != EOF) return;
+    g_file_push[fi] = (uint8_t)ch;
+    g_file_push_back[fi] = g_file_pos[fi] != 0;
+    g_file_pos[fi] -= g_file_push_back[fi];
+    cpu->EAX = (uint8_t)ch;
+}
+
+static uint32_t fs_seek(uint32_t fp, int64_t off, uint32_t whence) {
+    uint32_t fi = fs_file_index(fp);
+    if (fi == UINT32_MAX || whence > 2) return UINT32_MAX;
+    fs_entry *e = fs_file_entry(fi);
+    if (!e) return UINT32_MAX;
+    int64_t base = whence == 1 ? (int64_t)g_file_pos[fi] : whence == 2 ? e->size : 0;
+    if (off < -base || off > INT64_MAX - base) return UINT32_MAX;
+    g_file_pos[fi] = (uint64_t)(base + off);
+    g_file_push[fi] = EOF;
+    return 0;
 }
 
 void imp_api_ms_win_crt_stdio__fseek(CpuState *restrict cpu) {
-    uint32_t fp = isaac_arg(cpu, 0);
-    int32_t off = (int32_t)isaac_arg(cpu, 1);
-    uint32_t whence = isaac_arg(cpu, 2);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
-    fs_entry *e = fs_file_entry(fi);
-    if (!e) { cpu->EAX = (uint32_t)-1; return; }
-    int64_t base = 0;
-    if (whence == 1) base = (int64_t)g_file_pos[fi];
-    else if (whence == 2) base = (int64_t)e->size;
-    int64_t np = base + off;
-    if (np < 0) { cpu->EAX = (uint32_t)-1; return; }
-    g_file_pos[fi] = (uint64_t)np;
-    cpu->EAX = 0;
+    cpu->EAX = fs_seek(isaac_arg(cpu, 0), (int32_t)isaac_arg(cpu, 1), isaac_arg(cpu, 2));
 }
 
 void imp_api_ms_win_crt_stdio___fseeki64(CpuState *restrict cpu) {
-    /* _fseeki64(fp, __int64 off, int whence): off = edx:eax pair */
-    uint32_t fp = isaac_arg(cpu, 0), lo = isaac_arg(cpu, 1), hi = isaac_arg(cpu, 2);
-    uint32_t whence = isaac_arg(cpu, 3);
-    int64_t off = (int64_t)((uint64_t)lo | ((uint64_t)hi << 32));
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
-    if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
-    fs_entry *e = fs_file_entry(fi);
-    if (!e) { cpu->EAX = (uint32_t)-1; return; }
-    int64_t base = 0;
-    if (whence == 1) base = (int64_t)g_file_pos[fi];
-    else if (whence == 2) base = (int64_t)e->size;
-    int64_t np = base + off;
-    if (np < 0) { cpu->EAX = (uint32_t)-1; return; }
-    g_file_pos[fi] = (uint64_t)np;
-    cpu->EAX = 0;
+    uint64_t off = isaac_arg(cpu, 1) | ((uint64_t)isaac_arg(cpu, 2) << 32);
+    cpu->EAX = fs_seek(isaac_arg(cpu, 0), (int64_t)off, isaac_arg(cpu, 3));
+}
+
+void imp_api_ms_win_crt_stdio__rewind(CpuState *restrict cpu) {
+    (void)fs_seek(isaac_arg(cpu, 0), 0, 0);
 }
 
 void imp_api_ms_win_crt_stdio__ftell(CpuState *restrict cpu) {
     uint32_t fp = isaac_arg(cpu, 0);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
+    uint32_t fi = fs_file_index(fp);
     cpu->EAX = (fi == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)g_file_pos[fi];
     cpu->EDX = 0;
 }
 
 void imp_api_ms_win_crt_stdio__fgetpos(CpuState *restrict cpu) {
     uint32_t fp = isaac_arg(cpu, 0), ppos = isaac_arg(cpu, 1);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
+    uint32_t fi = fs_file_index(fp);
     if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
     uint64_t v = g_file_pos[fi];
     isaac_w32(ppos, (uint32_t)v);
@@ -1776,13 +1832,13 @@ void imp_api_ms_win_crt_stdio__fgetpos(CpuState *restrict cpu) {
 
 void imp_api_ms_win_crt_stdio__fsetpos(CpuState *restrict cpu) {
     uint32_t fp = isaac_arg(cpu, 0), ppos = isaac_arg(cpu, 1);
-    uint32_t tok = isaac_r32(fp + 0x10u);
-    uint32_t fi = fs_tok_to_idx(tok);
+    uint32_t fi = fs_file_index(fp);
     if (fi == 0xFFFFFFFFu) { cpu->EAX = (uint32_t)-1; return; }
     uint64_t v = (uint64_t)isaac_r32(ppos) | ((uint64_t)isaac_r32(ppos + 4) << 32);
     fs_entry *e = fs_file_entry(fi);
     if (!e || v > e->size) { cpu->EAX = (uint32_t)-1; return; }
     g_file_pos[fi] = v;
+    g_file_push[fi] = EOF;
     cpu->EAX = 0;
 }
 
@@ -1813,6 +1869,7 @@ void imp_api_ms_win_crt_filesystem__remove(CpuState *restrict cpu) {
     if (!fs_key(p, key, sizeof key)) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = (uint32_t)-1; return; }
     fs_entry *e = fs_find(key);
     if (!e || e->is_dir) { isaac_w32(ERRNO_CELL_VA, 2u); cpu->EAX = (uint32_t)-1; return; }
+    if (fs_is_open(e)) { isaac_w32(ERRNO_CELL_VA, 13u); cpu->EAX = UINT32_MAX; return; }
     fs_unpersist(e);
     fs_free_entry(e);
     isaac_w32(ERRNO_CELL_VA, 0);
@@ -1823,25 +1880,47 @@ void imp_kernel32__MoveFileExA(CpuState *restrict cpu) {
     char a[512], b[512], ka[256], kb[256];
     (void)isaac_guest_cstr(isaac_arg(cpu, 0), a, sizeof a, "MoveFileExA");
     (void)isaac_guest_cstr(isaac_arg(cpu, 1), b, sizeof b, "MoveFileExA");
-    (void)isaac_arg(cpu, 2);
-    if (!fs_key(a, ka, sizeof ka) || !fs_key(b, kb, sizeof kb)) { cpu->EAX = 0; return; }
+    uint32_t flags = isaac_arg(cpu, 2);
+    cpu->EAX = 0;
+    if (!a[0] || !b[0] || !fs_key(a, ka, sizeof ka) || !fs_key(b, kb, sizeof kb) ||
+        strlen(kb) >= sizeof g_fs[0].key) { fs_err_set(87u); return; }
     fs_entry *e = fs_find(ka);
     if (!e) { fs_err_set(2u); cpu->EAX = 0; return; }
     fs_entry *d = fs_find(kb);
     if (d == e) { fs_err_set(0); cpu->EAX = 1; return; }   /* same file */
-    if (d) fs_free_entry(d);
-    fs_unpersist(e);
+    if (d && !(flags & 1u)) { fs_err_set(183u); return; } /* MOVEFILE_REPLACE_EXISTING */
+    if (d && fs_is_open(d)) { fs_err_set(32u); return; } /* ERROR_SHARING_VIOLATION */
+    if (d && (d->is_dir || e->is_dir)) { fs_err_set(5u); return; }
+    const fs_entry source = *e;
+    fs_entry destination;
+    if (d) destination = *d;
+    if ((d && fs_prepare_write(d, 0)) || (!e->is_dir && fs_prepare_write(e, 0))) goto rollback;
+
+    /* Keep both original slots until the host accepts the move. */
+    fs_entry moved = *e;
+    strcpy(moved.key, kb);
+    moved.src = d ? d->src : NULL;
+    if (!e->is_dir && !fs_persist_rename(e, &moved, d)) goto rollback;
+    if (d) { d->src = NULL; fs_free_entry(d); }
     fs_hash_remove((uint32_t)(e - g_fs));    /* re-index under the new key */
-    strncpy(e->key, kb, sizeof e->key - 1);
-    e->key[sizeof e->key - 1] = 0;
+    free(e->src);
+    *e = moved;
     fs_hash_insert((uint32_t)(e - g_fs));
-    if (!e->is_dir && !e->windowed && !e->lazy && !e->ranged) {
-        if (e->src) { free(e->src); e->src = NULL; }
-        fs_persist(e);
-    }
     ++g_fs_gen;
     fs_err_set(0);
     cpu->EAX = 1;
+    return;
+
+rollback:
+    /* Copy-in can turn a ranged/lazy entry into an eager allocation.
+     * Undo that conversion too. Neither key nor hash slot has moved yet. */
+    if (e->data != source.data) free(e->data);
+    *e = source;
+    if (d) {
+        if (d->data != destination.data) free(d->data);
+        *d = destination;
+    }
+    fs_err_set(5u);
 }
 
 void imp_kernel32__LockFileEx(CpuState *restrict cpu) {

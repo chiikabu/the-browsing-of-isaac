@@ -45,7 +45,10 @@
 #define ALIGN       8u
 #define FLAG_USED   1u
 #define FLAG_LAZY   2u          /* block holds a recorded lazy sound buffer */
-#define FLAG_TCACHE 4u          /* cached in per-size-class LIFO freelist (footer stays USED) */
+#define FLAG_TCACHE 4u          /* free header only: cached, footer stays USED */
+/* The KAGE fast allocator tags USED headers with the original charge in
+ * the upper 30 bits. CRT malloc (including inlined KAGE) leaves them zero. */
+#define KAGE_SHIFT 2u
 #define MIN_BLOCK   24u         /* header + two free-list links + footer */
 #define NBINS       84u
 #define TCACHE_BINS 48u         /* exact 8-byte classes 24..400 B (payload <= 388 B) */
@@ -115,6 +118,8 @@ static struct {
 #define OVF_SEG_BYTES           (16u << 20)
 #define OVF_SEG_BYTES_LOW_RAM2  (8u << 20)
 #define OVF_REQUEST_MAX 0x40000000u          /* one request: 1 GiB, far past anything the game asks for */
+_Static_assert(OVF_REQUEST_MAX - HDR_BYTES - FTR_BYTES <= (UINT32_MAX >> KAGE_SHIFT),
+               "KAGE charge fits the live block header");
 static uint64_t g_ovf_bytes;
 uint32_t isaac_heap_resolve_ovf_seg_bytes(const char *low_ram_env) {
     unsigned long lr = (low_ram_env && *low_ram_env) ? strtoul(low_ram_env, NULL, 10) : 0ul;
@@ -125,7 +130,11 @@ uint32_t isaac_heap_ovf_seg_bytes(void) {
 }
 
 static uint32_t blk_size(uint32_t b) { return isaac_r32(b) & ~(ALIGN - 1u); }
-static int      blk_used(uint32_t b) { return (isaac_r32(b + 4) & (FLAG_USED | FLAG_TCACHE)) != 0u; }
+static int      blk_used(uint32_t b) {
+    /* Non-live headers are either zero or exactly FLAG_TCACHE. A KAGE
+     * charge can overlap that bit only while FLAG_USED is set. */
+    return (isaac_r32(b + 4) & (FLAG_USED | FLAG_TCACHE)) != 0u;
+}
 static void     blk_set(uint32_t b, uint32_t size, int used) {
     isaac_w32(b, size);
     isaac_w32(b + 4, used ? FLAG_USED : 0u);
@@ -354,8 +363,11 @@ static uint32_t guest_malloc(uint32_t n) {
     return b + HDR_BYTES;
 }
 
-static void guest_free(uint32_t p) {
-    if (!p) return;
+static void guest_free_unchecked(uint32_t b, uint32_t r_lo, uint32_t r_hi,
+                                 uint32_t sz, uint32_t bflags);
+
+static int guest_free(uint32_t p) {
+    if (!p) return 0;
     uint32_t r_lo = g_arena_lo, r_hi = g_arena_hi;
     uint32_t b = p - HDR_BYTES;
     if (p < HDR_BYTES || b < r_lo || b >= r_hi) {
@@ -363,22 +375,31 @@ static void guest_free(uint32_t p) {
             isaac_log("[isaac][heap] free(0x%08x): pointer is outside the guest "
                       "arena 0x%08x..0x%08x and its %u overflow segment(s) -- ignoring "
                       "rather than corrupting.", p, g_arena_lo, g_arena_hi, g_isaac_ovf_n);
-            return;
+            return 0;
         }
     }
+    if (r_hi - b < MIN_BLOCK || ((b - r_lo) & (ALIGN - 1u))) return 0;
     const uint32_t bflags = isaac_r32(b + 4);
     if (!(bflags & FLAG_USED)) {
         isaac_log("[isaac][heap] double free at 0x%08x", p);
-        return;
+        return 0;
     }
-    uint32_t sz = blk_size(b);
-    if (sz < MIN_BLOCK || b + sz > r_hi || b + sz < b ||
-        (isaac_r32(b + sz - FTR_BYTES) & ~(ALIGN - 1u)) != sz) {
+    const uint32_t raw = isaac_r32(b), sz = raw & ~(ALIGN - 1u);
+    if (sz < MIN_BLOCK || sz > r_hi - b || raw != sz ||
+        isaac_r32(b + sz - FTR_BYTES) != (sz | FLAG_USED)) {
         ++g_stat.corrupt;
         isaac_log("[isaac][heap] free(0x%08x): header/footer disagree (size %u) "
                   "-- a guest overrun; ignoring the free.", p, sz);
-        return;
+        return 0;
     }
+    guest_free_unchecked(b, r_lo, r_hi, sz, bflags);
+    return 1;
+}
+
+/* Both entry points have validated the live header and footer in this region. */
+static void guest_free_unchecked(uint32_t b, uint32_t r_lo, uint32_t r_hi,
+                                 uint32_t sz, uint32_t bflags) {
+    const uint32_t p = b + HDR_BYTES;
     g_stat.live -= sz;
     ++g_stat.frees;
     /* round 98 + perf: only scan g_snd when this block holds a recorded lazy
@@ -432,9 +453,13 @@ static void guest_free(uint32_t p) {
  * before it (whose footer sits at b - 4 and whose header must say the same size)
  * all agree. Three words that must match, so a block start is told from a payload
  * that happens to hold a size. */
-static int blk_is_used_block(uint32_t b, uint32_t lo, uint32_t hi) {
-    if (b < lo || b > hi - MIN_BLOCK || ((b - lo) & (ALIGN - 1u)) || !(isaac_r32(b + 4) & FLAG_USED)) return 0;
-    const uint32_t sz = blk_size(b);
+static inline int blk_is_used_block(uint32_t b, uint32_t lo, uint32_t hi,
+                                    uint32_t *raw, uint32_t *flags) {
+    if (b < lo || b > hi - MIN_BLOCK || ((b - lo) & (ALIGN - 1u))) return 0;
+    *flags = isaac_r32(b + 4);
+    if (!(*flags & FLAG_USED)) return 0;
+    *raw = isaac_r32(b);
+    const uint32_t sz = *raw & ~(ALIGN - 1u);
     if (sz < MIN_BLOCK || sz > hi - b || isaac_r32(b + sz - FTR_BYTES) != (sz | FLAG_USED)) return 0;
     if (b == lo) return 1;
     const uint32_t pf = isaac_r32(b - FTR_BYTES), ps = pf & ~(ALIGN - 1u);
@@ -451,25 +476,26 @@ static int blk_is_used_block(uint32_t b, uint32_t lo, uint32_t hi) {
  * block of this heap holds p, or the block has no tail worth a free block. */
 int isaac_guest_shrink(uint32_t p, uint32_t keep) {
     uint32_t lo = 0, hi = 0;
-    tcache_flush();
+    /* A cached predecessor has a USED footer, and blk_used also treats a
+     * cached successor as occupied. Leave its LIFO links intact. A later
+     * flush coalesces back through the split tail's new free footer. */
     if (!g_inited || p < HDR_BYTES || !heap_region(p - HDR_BYTES, &lo, &hi)) return 0;
-    uint32_t b = lo + ((p - HDR_BYTES - lo) & ~(ALIGN - 1u)), found = 0;
+    uint32_t b = lo + ((p - HDR_BYTES - lo) & ~(ALIGN - 1u)), found = 0, raw, old_flags;
     for (uint32_t back = 0; back <= 4096u && b >= lo; back += ALIGN, b -= ALIGN) {
-        if (blk_is_used_block(b, lo, hi)) { found = 1; break; }
+        if (blk_is_used_block(b, lo, hi, &raw, &old_flags)) { found = 1; break; }
         if (b - lo < ALIGN) break;
     }
     if (!found) return 0;
-    uint32_t sz = blk_size(b);
+    const uint32_t sz = raw & ~(ALIGN - 1u);
     if (p - (b + HDR_BYTES) >= sz - HDR_BYTES - FTR_BYTES) return 0;   /* p past this block's payload */
     uint64_t need64 = (uint64_t)(p - (b + HDR_BYTES)) + keep + HDR_BYTES + FTR_BYTES;
     need64 = (need64 + (ALIGN - 1)) & ~(uint64_t)(ALIGN - 1);
     if (need64 < MIN_BLOCK) need64 = MIN_BLOCK;
     if ((uint64_t)sz < need64 + MIN_BLOCK) return 0;
     const uint32_t need = (uint32_t)need64;
-    const uint32_t old_flags = isaac_r32(b + 4);
     uint32_t tail = b + need, ts = sz - need;
     blk_set(b, need, 1);
-    if (old_flags & FLAG_LAZY) isaac_w32(b + 4, FLAG_USED | FLAG_LAZY);
+    isaac_w32(b + 4, old_flags);
     g_stat.live -= ts;
     const uint32_t nxt = b + sz;
     if (nxt < hi && !blk_used(nxt)) {          /* no two free blocks side by side */
@@ -490,10 +516,11 @@ int isaac_guest_mark_lazy(uint32_t p) {
     if (!g_inited || p < HDR_BYTES || !heap_region(p - HDR_BYTES, &lo, &hi)) return 0;
     uint32_t b = lo + ((p - HDR_BYTES - lo) & ~(ALIGN - 1u));
     for (uint32_t back = 0; back <= 4096u && b >= lo; back += ALIGN, b -= ALIGN) {
-        if (blk_is_used_block(b, lo, hi)) {
-            uint32_t sz = blk_size(b);
+        uint32_t raw, flags;
+        if (blk_is_used_block(b, lo, hi, &raw, &flags)) {
+            const uint32_t sz = raw & ~(ALIGN - 1u);
             if (p >= b + HDR_BYTES && p - (b + HDR_BYTES) < sz - HDR_BYTES - FTR_BYTES) {
-                isaac_w32(b + 4, isaac_r32(b + 4) | FLAG_LAZY);
+                isaac_w32(b + 4, flags | FLAG_LAZY);
                 return 1;
             }
             return 0;
@@ -543,14 +570,15 @@ int isaac_fast_kage_alloc(CpuState *s) {
     const uint8_t op = (uint8_t)(s->ECX & 0xffu);
     const uint32_t edi = isaac_r32(0x00c7de78u);
     const uint32_t ctr = edi ? edi + 0x30u : 0x00c7f618u;
-    if (!isaac_is_guest_va(ctr) || !isaac_is_guest_va(ctr + 7u)) return 0;
+    if (ctr < edi || !isaac_is_guest_range(ctr, 8u) ||
+        !isaac_is_guest_range(s->ESP, op == 0u ? 12u : 4u)) return 0;
     if (op == 0u) {
-        if (!isaac_is_guest_va(s->ESP) || !isaac_is_guest_va(s->ESP + 11u)) return 0;
         const uint32_t lo = isaac_r32(s->ESP + 4u), hi = isaac_r32(s->ESP + 8u);
         if (hi != 0u || lo > 0xfffffffbu) return 0;
         const uint32_t n = lo + 4u;
         const uint32_t p = guest_malloc(n);
         if (!p) return 0; /* OOM path stays lifted (calls 0xa23200) */
+        isaac_w32(p - HDR_BYTES + 4u, FLAG_USED | (n << KAGE_SHIFT));
         isaac_w32(p, n);
         uint64_t tot;
         memcpy(&tot, isaac_g(ctr), 8);
@@ -564,14 +592,46 @@ int isaac_fast_kage_alloc(CpuState *s) {
     if (op == 1u) {
         const uint32_t edx = s->EDX;
         if (edx != 0u) {
-            if (edx < 4u || !isaac_is_guest_va(edx - 4u) || !isaac_is_guest_va(edx - 1u)) return 0;
             const uint32_t blk = edx - 4u;
-            const uint32_t sz = isaac_r32(blk);
-            uint64_t tot;
-            memcpy(&tot, isaac_g(ctr), 8);
-            tot -= sz;
-            memcpy(isaac_g(ctr), &tot, 8);
-            guest_free(blk);
+            const uint32_t b = blk - HDR_BYTES;
+            uint32_t lo, hi, raw, bflags, bsz = 0, sz = 0;
+            int in_region;
+            if (__builtin_expect(b >= g_arena_lo && b < g_arena_hi, 1)) {
+                lo = g_arena_lo;
+                hi = g_arena_hi;
+                in_region = 1;
+            } else {
+                in_region = edx >= HDR_BYTES + 4u && heap_region(b, &lo, &hi);
+            }
+            int valid = 0;
+            if (in_region && blk_is_used_block(b, lo, hi, &raw, &bflags)) {
+                /* Inlined KAGE allocations (0x00828ea7, 0x009592b6) use CRT
+                 * malloc and write only the prefix. A lazy sound may shrink
+                 * to a stub while retaining its original charge. */
+                bsz = raw & ~(ALIGN - 1u);
+                const uint32_t tagged_sz = bflags >> KAGE_SHIFT;
+                const uint32_t payload_cap = bsz - HDR_BYTES - FTR_BYTES;
+                sz = isaac_r32(blk);
+                valid = sz >= 4u && (tagged_sz ? sz == tagged_sz :
+                                     (sz <= payload_cap || (bflags & FLAG_LAZY)));
+                /* The block search masks low size bits. Free requires the
+                 * exact raw size even if the masked footer agrees. */
+                if (valid && raw != bsz) {
+                    ++g_stat.corrupt;
+                    valid = 0;
+                }
+            }
+            /* A rejected free is handled here. Falling back to the lifted
+             * body would debit its unchecked size prefix anyway. */
+            if (valid) {
+                guest_free_unchecked(b, lo, hi, bsz, bflags);
+                uint64_t tot;
+                memcpy(&tot, isaac_g(ctr), 8);
+                tot -= sz;
+                memcpy(isaac_g(ctr), &tot, 8);
+            } else {
+                isaac_log("[isaac][heap] rejected KAGE free at 0x%08x", edx);
+            }
         }
         s->EAX = 0u;
         s->EIP = isaac_r32(s->ESP);

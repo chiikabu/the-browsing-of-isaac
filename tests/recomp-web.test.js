@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
+import { effectiveLowRamTier } from '../scripts/recomp/web/mods.mjs';
 import { gzipSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -471,12 +472,155 @@ test('round 59: the saves round trip is driven on the shipping page, and the men
   assert.ok(pl.includes("console.log('[menu] the file chooser was asked for');"), 'the import logs the chooser call');
 });
 
+const saveDst = 'c:/isaac/rep+persistentgamedata1.dat', saveTmp = saveDst + '.tmp';
+const saveBak = '__backup__:' + saveDst;
+const saveBytes = tag => new TextEncoder().encode('ISAACNGSAVE09R  ' + tag);
+
+// Stage writes privately until completion. A quota error at commit discards
+// the entire transaction, including any deletes issued after the puts.
+function saveHarness() {
+  const files = new Map(), transactions = [], storage = new Map(), logs = [];
+  const db = {
+    transaction(name, mode) {
+      assert.equal(name, 'files');
+      assert.equal(mode, 'readwrite');
+      const staged = new Map(files), ops = [];
+      transactions.push(ops);
+      const store = {
+        get(key) {
+          ops.push(['get', key]);
+          const req = { result: staged.get(key) };
+          queueMicrotask(() => req.onsuccess());
+          return req;
+        },
+        put(value, key) { ops.push(['put', key]); staged.set(key, structuredClone(value)); },
+        delete(key) {
+          if (db.failDelete) throw new DOMException('cannot queue delete', 'InvalidStateError');
+          ops.push(['delete', key]);
+          staged.delete(key);
+        },
+      };
+      const tx = {
+        objectStore(key) { assert.equal(key, name); return store; },
+        abort() { tx.error = new DOMException('cancelled', 'AbortError'); },
+      };
+      setImmediate(() => {
+        if (db.quota) tx.error = new DOMException('disk full', 'QuotaExceededError');
+        if (tx.error) { tx.onabort(); return; }
+        files.clear();
+        for (const [key, value] of staged) files.set(key, value);
+        tx.oncomplete();
+      });
+      return tx;
+    },
+  };
+  const boot = readFileSync(join(root, 'scripts/recomp/web/boot_web.mjs'), 'utf8');
+  const code = boot.slice(boot.indexOf('const persistOn ='), boot.indexOf('let preads ='));
+  const window = {}, cfg = {}, heap = new Uint8Array(128);
+  new Script(code + '\nsaveDb = db;').runInNewContext({
+    db, window, cfg, m: { HEAPU8: heap }, params: new URLSearchParams(), underMods: () => false,
+    Uint8Array, ArrayBuffer, btoa, atob, log: s => logs.push(s),
+    localStorage: {
+      getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k),
+    },
+  });
+  return { window, cfg, heap, db, files, transactions, storage, logs, flush: window.isaacSaveGuard.flushSaves };
+}
+
+test('save writes and renames synchronously refuse invalid or truncated data without touching storage', () => {
+  const { window: w, cfg, files, transactions, storage, logs } = saveHarness();
+  const old = { bytes: saveBytes('old') }, tmp = { bytes: saveBytes('tmp') };
+  files.set(saveDst, old);
+  files.set(saveTmp, tmp);
+  for (const bad of [null, new Uint8Array(), saveBytes('short').subarray(0, 15), new Uint8Array(32)]) {
+    assert.equal(w.isaacPersist(saveDst, bad), false);
+    assert.equal(w.isaacPersistRename(saveTmp, saveDst, bad), false);
+  }
+  assert.equal(w.isaacPersist('', tmp.bytes), false);
+  assert.equal(w.isaacPersistRename('', saveDst, tmp.bytes), false);
+  assert.equal(cfg.isaacPersist(saveDst, '', 0, 32), false);
+  assert.equal(logs.filter(line => line.includes('REFUSED')).length, 11);
+  assert.equal(transactions.length + storage.size + w.isaacSaveStats().pending, 0);
+  assert.equal(files.get(saveDst), old);
+  assert.equal(files.get(saveTmp), tmp);
+});
+
+test('save rename commits a backup, replacement and source delete in a single transaction', async () => {
+  const { window: w, files, transactions, flush } = saveHarness();
+  const old = saveBytes('old'), next = saveBytes('new');
+  files.set(saveDst, { src: 'old-path', bytes: old });
+  files.set(saveTmp, { bytes: next.slice() });
+  assert.equal(w.isaacPersistRename(saveTmp, saveDst, next), true);
+  next.fill(0);
+  assert.equal(await flush(), true);
+  assert.deepEqual(transactions, [[['get', saveDst], ['put', saveBak], ['put', saveDst], ['delete', saveTmp]]]);
+  assert.deepEqual(files.get(saveBak), { src: 'old-path', bytes: old });
+  assert.deepEqual(files.get(saveDst).bytes, saveBytes('new'));
+  assert.equal(files.has(saveTmp), false);
+  assert.deepEqual(w.isaacSaveGuard.readSaveMirrors()[0].bytes, saveBytes('new'));
+  assert.equal(w.isaacSaveStats().pending, 0);
+});
+
+test('save rename quota abort preserves both files, the previous backup and recoverable pending bytes', async () => {
+  const { window: w, db, files, transactions, flush } = saveHarness();
+  const next = saveBytes('new');
+  files.set(saveTmp, { bytes: next });
+  files.set(saveDst, { bytes: saveBytes('old') });
+  files.set(saveBak, { bytes: saveBytes('older') });
+  const before = structuredClone(files);
+  db.quota = true;
+  assert.equal(w.isaacPersistRename(saveTmp, saveDst, next), true);
+  assert.equal(await flush(), false);
+  assert.equal(transactions.length, 1);
+  assert.deepEqual(files, before);
+  assert.equal(w.isaacSaveStats().pending, 1);
+  assert.match(w.isaacSaveStats().error, /QuotaExceededError/);
+  assert.deepEqual(w.isaacSaveGuard.readSaveMirrors()[0].bytes, next);
+  assert.equal(w.isaacSaveGuard.readSaveMirrors()[0].pending, true);
+  db.quota = false;
+  db.failDelete = true;
+  assert.equal(await flush(), false);
+  assert.match(w.isaacSaveStats().error, /InvalidStateError/);
+  await new Promise(setImmediate); // expose a partial commit even if flush returned early
+  assert.deepEqual(files, before, 'a synchronous exception after both puts must abort the transaction');
+  db.failDelete = false;
+  assert.equal(await flush(), true);
+  assert.equal(files.has(saveTmp), false);
+  assert.deepEqual(files.get(saveDst).bytes, next);
+  assert.deepEqual(files.get(saveBak).bytes, before.get(saveDst).bytes);
+  assert.equal(w.isaacSaveStats().pending, 0);
+  assert.equal(w.isaacSaveStats().error, null);
+  assert.equal(w.isaacSaveGuard.readSaveMirrors()[0].pending, false);
+});
+
+test('save flush drains queued writes, renames and deletes in order across an aborted write', async () => {
+  const { window: w, cfg, heap, db, files, transactions, storage, flush } = saveHarness();
+  const first = saveBytes('first'), second = saveBytes('second');
+  heap.set(first);
+  db.quota = true;
+  assert.equal(cfg.isaacPersist(saveDst, '', 0, first.length), true);
+  heap.fill(0);
+  assert.equal(w.isaacPersist(saveTmp, second), true);
+  assert.equal(w.isaacPersistRename(saveTmp, saveDst, second), true);
+  assert.equal(w.isaacPersistDelete(saveDst), true);
+  assert.equal(await flush(), false);
+  assert.equal(transactions.length, 1);
+  assert.equal(w.isaacSaveStats().pending, 4);
+  assert.deepEqual(w.isaacSaveGuard.readSaveMirrors()[0].bytes, second);
+  db.quota = false;
+  assert.equal(await flush(), true);
+  assert.deepEqual(transactions.slice(1).map(ops => ops.at(-1)), [
+    ['put', saveDst], ['put', saveTmp], ['delete', saveTmp], ['delete', saveBak],
+  ]);
+  assert.equal(files.size + storage.size + w.isaacSaveStats().pending, 0);
+});
+
 test('round 60: after the boot the reader Worker drops what it fetched ahead and keeps a small read-ahead', () => {
   const b = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
   assert.ok(b.includes('const READER_PLAY_BUDGET = 8 << 20, READER_CLEAR_FRAME = 600;'), 'the play budget and the frame');
-  assert.ok(b.includes("if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }"), 'the page tells the Worker at frame 600, unless the run\'s trail already cleared it');
+  assert.ok(b.includes("if (n === READER_CLEAR_FRAME && reader) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }"), 'the page tells the Worker at frame 600, including a menu-only visit with the run trail armed');
   assert.ok(b.includes("reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET + bytes });"), 'the run\'s trail clears the boot\'s leftovers and keeps room for its own windows');
-  assert.ok(b.includes("if (d.clear) { cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0; retiring = true; retireIdle(); return; }"), 'the Worker drops its cache and the trail, keeps what is in flight, takes the new budget, and retires its decode helpers (round 96)');
+  assert.ok(b.includes("cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0;") && b.includes('retiring = true; retireIdle();') && b.includes('if (!entry.want) cancelSpeculation(k, entry)'), 'the Worker drops its cache and the trail, keeps what is in flight, takes the new budget, and retires its decode helpers (round 96)');
 });
 
 test('round 60: a large texture upload goes in bands, so the GL transfer chunk never grows past 4 MB', () => {
@@ -1129,7 +1273,7 @@ function buildPlayDom(search = '') {
 }
 
 function playSourceForVm() {
-  return readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8')
+  return effectiveLowRamTier.toString() + '\n' + readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8')
     .replace(/^import .+ from '.+';\r?$/gm, '')
     .replace("import('./boot_web.mjs')", '__importBoot()');
 }
@@ -1368,11 +1512,13 @@ test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memo
     });
   }
 
-  // Case 3: boot_web.mjs sets ISAAC_LOW_RAM=1 before URL param overrides, calls hooks.prepareWasm, and releases portable boot early
+  // Case 3: boot_web.mjs resolves ISAAC_LOW_RAM=1 with URL overrides and physical safety caps, calls hooks.prepareWasm, and releases portable boot early
   const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
-  const lowRamIdx = boot.indexOf("cfg.ENV.ISAAC_LOW_RAM = '1';");
+  const lowRamIdx = boot.indexOf("cfg.ENV.ISAAC_LOW_RAM = String(readerPolicy.tier);");
   const paramLoopIdx = boot.indexOf("for (const [k, v] of params) if (k.startsWith('ISAAC_'))");
-  assert.ok(lowRamIdx > 0 && paramLoopIdx > lowRamIdx, 'ISAAC_LOW_RAM auto-detection runs before URL param overrides');
+  assert.ok(paramLoopIdx > 0 && lowRamIdx > paramLoopIdx, 'the validated tier incorporates URL overrides and wins on a hard memory cap');
+  assert.equal(effectiveLowRamTier(null, null, { deviceMemory: 4 }), 1);
+  assert.equal(effectiveLowRamTier('0', null, { deviceMemory: 4 }), 0);
   const prepIdx = boot.indexOf('if (typeof hooks.prepareWasm === \'function\') await hooks.prepareWasm(cfg);');
   const modIdx = boot.indexOf('m = await Module(cfg);');
   assert.ok(prepIdx > 0 && modIdx > prepIdx, 'hooks.prepareWasm(cfg) runs immediately before Module(cfg)');
@@ -1704,7 +1850,7 @@ test('R39 #40/#41/#42: 2 GB 128 MiB Wasm cascade, offline mod-blame prevention, 
   // 3. Issue #40/#41/#42 structural & yield-pacing contracts in boot_web.mjs and play.mjs
   const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
-  assert.ok(boot.includes("cfg.ENV.ISAAC_LOW_RAM = '2';"), 'boot_web.mjs sets ISAAC_LOW_RAM=2 on <=2 GB devices');
+  assert.ok(boot.includes("cfg.ENV.ISAAC_LOW_RAM = String(readerPolicy.tier);") && effectiveLowRamTier(null, null, { deviceMemory: 2 }) === 2, 'boot_web.mjs sets ISAAC_LOW_RAM=2 on <=2 GB devices');
   assert.ok(boot.includes('hooks.onModsSeeding'), 'boot_web.mjs invokes hooks.onModsSeeding right before seedMods');
   assert.ok(boot.includes('[mods] offline: skipped uncached mod file ${src}'), 'boot_web.mjs skips uncached offline packed mod files without fatal lazy pread FAILED');
   assert.ok(boot.includes('M.isaacYieldMcRun = 0;') && boot.includes('work < 15 || lowRamYield || mcRun >= 1'),
@@ -1915,10 +2061,166 @@ test('R42 #52: 4 GB ARM Chromebook Wasm cascade down to 128/128 MiB, pre-compile
 
   // 3. boot_web.mjs defers startReader() on low-RAM/CrOS until after Module(cfg) and caps CrOS 4 GB / <=320 MiB decoders to 0
   const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
-  assert.ok(boot.includes('if (!deferReaderForLowRam) startReader();'), 'eager startReader() guarded by !deferReaderForLowRam');
+  assert.equal(boot.match(/\bstartReader\(\);/g).length, 1, 'no eager reader before memory reservation');
   const modIdx = boot.indexOf('m = await Module(cfg);');
-  const postIdx = boot.indexOf('if (deferReaderForLowRam && !reader) startReader();');
+  const postIdx = boot.indexOf('startReader();');
   assert.ok(modIdx > 0 && postIdx > modIdx, 'deferred startReader() runs after Module(cfg) succeeds');
-  assert.ok(boot.includes('/CrOS/i.test(uaReader)') && boot.includes('memCapLow'),
+  assert.ok(boot.includes('/CrOS/i.test(uaReader)') && boot.includes('noHelpers = readerPolicy.tier >= 2') && effectiveLowRamTier(null, { maximumMiB: 320 }) === 2,
     'helper decoder workers are capped to 0 on <=4 GB CrOS and <=320 MiB memory caps');
+});
+﻿
+test('R44 JSPI yield has a single cancellable rAF, including the high-refresh wait', async () => {
+  const boot = readFileSync(join(root, 'scripts/recomp/web/boot_web.mjs'), 'utf8');
+  const frames = new Map(), timers = new Map(), cancelled = [];
+  let sequence = 0;
+  const M = {}, info = { env: { __asyncjs__isaac_yield_js: true } };
+  const ctx = {
+    window: {}, document: { hidden: false }, m: M, cfg: { ENV: {} }, info,
+    WebAssembly: { Suspending: function (fn) { return fn; } },
+    requestAnimationFrame(fn) { frames.set(++sequence, fn); return sequence; },
+    cancelAnimationFrame(id) { cancelled.push(id); frames.delete(id); },
+    setTimeout(fn, ms) { timers.set(++sequence, { fn, ms }); return sequence; },
+    clearTimeout(id) { timers.delete(id); },
+    MessageChannel: class {
+      port1 = {};
+      port2 = { postMessage: () => this.port1.onmessage() };
+    },
+  };
+  new Script(boot.slice(boot.indexOf('let guestResumeWaiters'), boot.indexOf('const cfg = {')) + '\nwrapYieldImport(info);').runInNewContext(ctx);
+  const run = info.env.__asyncjs__isaac_yield_js;
+  const expire = (ms) => {
+    assert.equal(timers.size, 1);
+    const [id, t] = [...timers][0];
+    assert.equal(t.ms, ms); timers.delete(id); t.fn();
+  };
+  const fire = (ts) => {
+    assert.equal(frames.size, 1);
+    const [id, fn] = [...frames][0];
+    frames.delete(id); fn(ts);
+  };
+  assert.equal(await run(18), 0);
+  let pending = run(18);
+  fire(100);
+  assert.equal(await pending, 1);
+  assert.equal(M.isaacRafLast, 100);
+  assert.equal(timers.size, 0);
+  Object.assign(M, { isaacRafPeriod: 8, isaacHighHz: 4, isaacNextPresentTs: 116 });
+  pending = run(1);
+  fire(108);
+  await new Promise(setImmediate);
+  assert.equal(frames.size, 1);
+  expire(100);
+  assert.equal(await pending, 1);
+  assert.equal(frames.size, 0);
+  assert.equal(M.isaacRafLast, 108);
+  ctx.cfg.ENV.ISAAC_LOW_RAM = '2';
+  for (let i = 1; i <= 3; i++) {
+    pending = run(30);
+    assert.equal(frames.size, 1);
+    expire(250);
+    assert.equal(await pending, 1);
+    assert.equal(frames.size, 0);
+    assert.equal(M.isaacYieldNoRaf, i);
+    assert.equal(ctx.window.isaacYieldNoRaf, i);
+  }
+  assert.equal(cancelled.length, 4);
+  ctx.window.isaacSetGuestPaused(true);
+  pending = run(10);
+  assert.equal(timers.size + frames.size, 0);
+  ctx.window.isaacSetGuestPaused(false);
+  assert.equal(await pending, 1);
+  ctx.document.hidden = true;
+  pending = run(10);
+  assert.equal(frames.size, 0);
+  expire(250);
+  assert.equal(await pending, 1);
+  assert.equal(M.isaacYieldNoRaf, 3);
+});
+
+test('R44 slot picker cancel and click errors release both listeners and leave saves alone', async () => {
+  const play = playSourceForVm();
+  const handlers = new Map();
+  let opens = 0;
+  const input = {
+    addEventListener(type, fn) { assert.ok(!handlers.has(type)); handlers.set(type, fn); },
+    removeEventListener(type, fn) { assert.equal(handlers.get(type), fn); handlers.delete(type); },
+    click() {},
+  };
+  const ctx = { $: () => input, openStore() { opens++; return null; }, console: { log() {} } };
+  const pick = new Script(play.slice(play.indexOf('async function importSlot('), play.indexOf('\n}', play.indexOf('async function importSlot(')) + 2) + '\nimportSlot').runInNewContext(ctx);
+  for (const event of ['cancel', 'change', 'cancel']) {
+    const pending = pick(1);
+    assert.equal(handlers.size, 2);
+    handlers.get(event)();
+    assert.equal(await pending, 'NO FILE CHOSEN');
+    assert.equal(handlers.size, 0);
+  }
+  input.click = () => { throw new Error('blocked'); };
+  await assert.rejects(pick(1), /blocked/);
+  assert.equal(handlers.size + opens, 0);
+  input.click = () => {};
+  input.files = [{}];
+  const selected = pick(1);
+  handlers.get('change')();
+  await assert.rejects(selected, /NO SAVE STORE/);
+  assert.equal(opens, 1);
+  assert.equal(handlers.size, 0);
+});
+
+test('R44 unrelated window errors are logged without consuming the fatal panel', () => {
+  const play = playSourceForVm(), fatal = [], warnings = [];
+  let error;
+  const ctx = {
+    window: { isaacLog: [], addEventListener(type, fn) { if (type === 'error') error = fn; } },
+    console: { warn: (...args) => warnings.push(args) }, showError: (...args) => fatal.push(args),
+  };
+  new Script(play.slice(play.indexOf('const FATAL_LOG'), play.indexOf('hooks.onLog =')) +
+    play.slice(play.indexOf("window.addEventListener('error'"), play.indexOf("window.addEventListener('unhandledrejection'"))).runInNewContext(ctx);
+  error({ message: 'ResizeObserver loop limit exceeded' });
+  assert.equal(warnings.length, 1);
+  assert.match(ctx.window.isaacLog[0], /ResizeObserver/);
+  assert.equal(fatal.length, 0);
+  error({ message: 'TRAP in main' });
+  error({ message: 'unreachable', error: { name: 'RuntimeError' } });
+  error({ message: 'boot failure', filename: 'https://game.test/boot_web.mjs?v=2' });
+  assert.equal(fatal.length, 3);
+});
+
+test('R44 visibility suspends optional intervals and menu-only pad polling supports late connections', () => {
+  const play = playSourceForVm(), timers = new Map(), listeners = [], events = {}, keys = [];
+  let paper = false, st = null;
+  const ctx = {
+    document: { hidden: false, addEventListener: (_, fn) => listeners.push(fn) },
+    window: {
+      addEventListener: (type, fn) => { events[type] = fn; },
+      isaacPadReader: { state: () => st }, isaacPadCaptured: () => paper,
+      isaacKeyCapture: (ev, down) => keys.push([ev.code, down]),
+    },
+    performance: { now: () => 50 }, setInterval(fn, ms) { timers.set(fn, ms); return fn; }, clearInterval(id) { timers.delete(id); },
+    createPadKeys: () => ({ settle() {}, read: (s) => s ? ['a'] : [] }),
+    gameReady: true, errorShown: false, coopGuestActive: () => false, MODS_SCREEN: 16, modsBrowsable: () => true, readMenuId: () => -1,
+  };
+  new Script(play.slice(play.indexOf('function visibleInterval('), play.indexOf('let moduleRef =')) +
+    play.slice(play.indexOf('const padKeys ='), play.indexOf('// Touch: the page')) +
+    '\nvisibleInterval(() => {}, 200); visibleInterval(() => {}, 1000);').runInNewContext(ctx);
+  ctx.syncPadPolling(-1);
+  assert.deepEqual([...timers.values()], [200, 1000]);
+  paper = true;
+  ctx.syncPadPolling(-1);
+  const poll = [...timers.keys()].find((fn) => timers.get(fn) === 50);
+  poll();
+  st = { buttons: 1 };
+  events.gamepadconnected();
+  poll();
+  assert.deepEqual(keys, [['Enter', true], ['Enter', false]]);
+  ctx.document.hidden = true;
+  listeners.forEach((f) => f());
+  assert.equal(timers.size, 0);
+  ctx.document.hidden = false;
+  for (let i = 0; i < 2; i++) listeners.forEach((f) => f());
+  assert.deepEqual([...timers.values()].sort((a, b) => a - b), [50, 200, 1000]);
+  paper = false;
+  poll();
+  ctx.syncPadPolling(-1);
+  assert.equal(timers.size, 2);
 });
