@@ -189,11 +189,11 @@ static inline uint32_t bin_find_larger(unsigned i0) {
 /* The region a block lies in: the arena, or one overflow segment. */
 static int heap_region(uint32_t b, uint32_t *lo, uint32_t *hi) {
     if (b >= g_arena_lo && b < g_arena_hi) { *lo = g_arena_lo; *hi = g_arena_hi; return 1; }
-    for (uint32_t i = 0; i < g_isaac_ovf_n; ++i) {
-        const uint32_t s = g_isaac_ovf[i][0], n = g_isaac_ovf[i][1];
-        if (b - s < n) { *lo = s; *hi = s + n; return 1; }
-    }
-    return 0;
+    const uint32_t *seg = isaac_overflow_region(b);
+    if (!seg) return 0;
+    *lo = seg[0];
+    *hi = seg[0] + seg[1];
+    return 1;
 }
 
 /* One more segment, big enough for a block of `need` bytes. ISAAC_HEAP_OVERFLOW=0
@@ -396,31 +396,20 @@ static int guest_free(uint32_t p) {
     return 1;
 }
 
-/* Both entry points have validated the live header and footer in this region. */
-static void guest_free_unchecked(uint32_t b, uint32_t r_lo, uint32_t r_hi,
-                                 uint32_t sz, uint32_t bflags) {
-    const uint32_t p = b + HDR_BYTES;
-    g_stat.live -= sz;
-    ++g_stat.frees;
-    /* round 98 + perf: only scan g_snd when this block holds a recorded lazy
-     * sample (FLAG_LAZY) or an unmarked/verify record exists; skips the binary
-     * search on >99.99% of Lua and engine frees. */
-    const int lazy_check = (int)((bflags & FLAG_LAZY) != 0u || g_isaac_snd_scan_all != 0u);
-    if (lazy_check)
-        isaac_snd_lazy_freed(p, sz - HDR_BYTES - FTR_BYTES);
-    else if (sz < MIN_BLOCK + TCACHE_BINS * ALIGN) {
-        unsigned ci = (sz - MIN_BLOCK) >> 3;
-        const uint16_t lim = ci < 20u ? (uint16_t)TCACHE_MAX_SMALL : (uint16_t)TCACHE_MAX_MED;
-        if (g_tc_len[ci] < lim) {
-            isaac_w32(b + 4, FLAG_TCACHE);
-            isaac_w32(b + 8, g_tc_head[ci]);
-            g_tc_head[ci] = b;
-            ++g_tc_len[ci];
-            ++g_tc_total;
-            return;
-        }
-    }
+static inline int guest_tcache_push(uint32_t b, uint32_t sz) {
+    if (sz >= MIN_BLOCK + TCACHE_BINS * ALIGN) return 0;
+    const unsigned ci = (sz - MIN_BLOCK) >> 3;
+    const unsigned lim = ci < 20u ? TCACHE_MAX_SMALL : TCACHE_MAX_MED;
+    if (g_tc_len[ci] >= lim) return 0;
+    isaac_w32(b + 4, FLAG_TCACHE);
+    isaac_w32(b + 8, g_tc_head[ci]);
+    g_tc_head[ci] = b;
+    ++g_tc_len[ci];
+    ++g_tc_total;
+    return 1;
+}
 
+static void guest_coalesce(uint32_t b, uint32_t r_lo, uint32_t r_hi, uint32_t sz) {
     /* Coalesce forward, then backward (the footer names the block before). */
     uint32_t nxt = b + sz;
     if (nxt < r_hi && !blk_used(nxt)) {
@@ -444,6 +433,50 @@ static void guest_free_unchecked(uint32_t b, uint32_t r_lo, uint32_t r_hi,
     }
     blk_set(b, sz, 0);
     bin_insert(b, sz);
+}
+
+/* Lua never owns KAGE charges or lazy sound buffers. Accept only a plain
+ * live block, with the same alignment, bounds and exact footer checks as
+ * guest_free. In particular a tcache block still has a USED footer. */
+void isaac_guest_free_lua(uint32_t p) {
+    uint32_t lo, hi;
+    const uint32_t b = p - HDR_BYTES;
+    if (p < HDR_BYTES || !heap_region(b, &lo, &hi) ||
+        hi - b < MIN_BLOCK || ((b - lo) & (ALIGN - 1u)) ||
+        isaac_r32(b + 4) != FLAG_USED) return;
+    const uint32_t sz = isaac_r32(b);
+    if (sz < MIN_BLOCK || (sz & (ALIGN - 1u)) || sz > hi - b ||
+        isaac_r32(b + sz - FTR_BYTES) != (sz | FLAG_USED)) {
+        ++g_stat.corrupt;
+        return;
+    }
+    /* An unmarked sound or verification record requires range notification
+     * even for plain blocks. Share the heap's no-tcache policy in this
+     * exceptional mode, or subsequent CRT frees bypass a populated cache. */
+    if (__builtin_expect(g_isaac_snd_scan_all != 0u, 0)) {
+        guest_free_unchecked(b, lo, hi, sz, FLAG_USED);
+        return;
+    }
+    g_stat.live -= sz;
+    ++g_stat.frees;
+    if (!guest_tcache_push(b, sz)) guest_coalesce(b, lo, hi, sz);
+}
+
+/* Both entry points have validated the live header and footer in this region. */
+static void guest_free_unchecked(uint32_t b, uint32_t r_lo, uint32_t r_hi,
+                                 uint32_t sz, uint32_t bflags) {
+    const uint32_t p = b + HDR_BYTES;
+    g_stat.live -= sz;
+    ++g_stat.frees;
+    /* round 98 + perf: only scan g_snd when this block holds a recorded lazy
+     * sample (FLAG_LAZY) or an unmarked/verify record exists; skips the binary
+     * search on >99.99% of Lua and engine frees. */
+    const int lazy_check = (int)((bflags & FLAG_LAZY) != 0u || g_isaac_snd_scan_all != 0u);
+    if (lazy_check)
+        isaac_snd_lazy_freed(p, sz - HDR_BYTES - FTR_BYTES);
+    else if (guest_tcache_push(b, sz)) return;
+
+    guest_coalesce(b, r_lo, r_hi, sz);
     /* round 127: a sample's buffer filled elsewhere goes with the stub the game freed */
     if (lazy_check)
         isaac_snd_lazy_release();

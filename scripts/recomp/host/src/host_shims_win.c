@@ -1251,8 +1251,10 @@ void isaac_render_skipped(CpuState *restrict cpu) {
          * subtract the elapsed interval from the next present's work meter so
          * the following even frame is measured strictly from this wake time. */
         isaac_render_gate_slept((g_rg_resume > 0.0 && t1 > g_rg_resume) ? (t1 - g_rg_resume) : (t1 - t0));
+        isaac_render_gate_resumed(t1);
+    } else {
+        isaac_render_gate_resumed(emscripten_get_now());
     }
-    isaac_render_gate_resumed(emscripten_get_now());
 }
 #else
 int isaac_web_frame_limiter_skip(void) { return 0; }
@@ -1262,11 +1264,13 @@ void isaac_render_skipped(CpuState *restrict cpu) { (void)cpu; }
 /* BOOL SwapBuffers(HDC) -- gdi32, 4 bytes. One call per presented frame. */
 void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
 #ifdef ISAAC_WEB
-    { extern void isaac_web_present(void); isaac_web_present(); }
+    extern double isaac_web_present(void);
+    double now = isaac_web_present();
+#else
+    double now = emscripten_get_now();
 #endif
     (void)isaac_arg(cpu, 0);
     static double last_ms;
-    double now = emscripten_get_now();
     isaac_audio_clock_seed(now);
     isaac_render_gate_presenting(now);           /* round 93: the render that ends here, timed */
     ++g_frames_presented;
@@ -1274,7 +1278,11 @@ void imp_gdi32__SwapBuffers(CpuState *restrict cpu) {
      * of it per presented frame is what feeds OpenAL (round 16b). */
     { extern void isaac_audio_pump(const CpuState *cpu); isaac_audio_pump(cpu); }
     /* every adopted thread job gets one slice per frame (round 24) */
+#ifdef ISAAC_WEB
+    { extern void isaac_threads_slice_at(CpuState *restrict cpu, double now); isaac_threads_slice_at(cpu, now); }
+#else
     { extern void isaac_threads_slice(CpuState *restrict cpu); isaac_threads_slice(cpu); }
+#endif
     /* Release 37 (#28): drain any queued online co-op real-EntityPlayer spawns (1-branch no-op in solo) */
     { extern void isaac_coop_drain_spawns(CpuState *restrict cpu); isaac_coop_drain_spawns(cpu); }
     /* ISAAC_CUTSCENE=<frame>:<id> (round 26): at that presented frame, call

@@ -136,7 +136,6 @@ extern void glDisableVertexAttribArray(GLuint);
 #define ISAAC_MAX_ATTRIBS 16
 
 typedef struct {
-    int      enabled;
     int      configured;
     GLint    size;          /* 1..4 components                         */
     GLenum   type;
@@ -147,6 +146,10 @@ typedef struct {
 } attrib_state;
 
 static attrib_state g_attribs[ISAAC_MAX_ATTRIBS];
+/* Sparse shader layouts usually use three locations. Walk only their set
+ * bits in ascending order. Configuration and enablement are independent. */
+_Static_assert(ISAAC_MAX_ATTRIBS <= 32, "attribute mask width");
+static uint32_t g_enabled_attribs;
 /* Round 39: the staging buffers are rings. Every draw used to glBufferSubData
  * its vertices and indices at offset 0 of one VBO and one IBO -- on top of the
  * bytes the previous draw, still queued on the GPU, was reading. ANGLE keeps
@@ -285,7 +288,7 @@ static int attr_mode(void) {
 }
 static GLuint g_bound_vbo;                          /* what ARRAY_BUFFER holds logically (at tail of cmd stream) */
 static GLuint g_gl_bound_vbo;                       /* what WebGL2 ARRAY_BUFFER actually holds right now */
-static uint8_t g_gl_attr_on[ISAAC_MAX_ATTRIBS];     /* what WebGL has enabled (a new context: none) */
+static uint32_t g_gl_attr_on;                      /* default VAO enable mask at the tail of the command stream */
 typedef struct { GLint size; GLenum type; GLboolean normalized; GLsizei stride; uint32_t off; GLuint buf; int set; } gl_ptr;
 static gl_ptr g_gl_ptr[ISAAC_MAX_ATTRIBS];          /* what each attribute points at */
 /* the still pointers' base: the ring offset of vertex 0 and the layout it was set for */
@@ -425,6 +428,15 @@ EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
     var curUlocs = curProg ? curProg.uniformLocsById : null;
     while (p < end) {
         var op = u32[p++];
+        /* All uniform commands start with a signed location. Emscripten
+         * leaves array elements as numeric placeholders until first use. */
+        if (op >= 24 && op <= 38) {
+            var loc = i32[p++];
+            var ul = curUlocs ? curUlocs[loc] : null;
+            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
+            else if (!curProg) GL.recordError(1282);
+            if (ul === undefined) ul = null;
+        }
         switch (op) {
         case 1: { /* GLC_DRAW_ELEM */
             var mode = u32[p++], count = i32[p++], ty = u32[p++], off = u32[p++];
@@ -457,9 +469,9 @@ EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
         }
         case 8: { /* GLC_USE_PROG */
             var id = u32[p++];
-            curProg = progs[id] || null;
-            gl.useProgram(curProg);
-            gl.currentProgram = curProg;
+            var nextProg = progs[id] || null;
+            gl.useProgram(nextProg);
+            if (nextProg !== curProg) gl.currentProgram = curProg = nextProg;
             curUlocs = curProg ? curProg.uniformLocsById : null;
             break;
         }
@@ -525,125 +537,80 @@ EM_JS(void, isaac_gl_exec_batch_js, (uint32_t vbuf_id, uint32_t vring_base,
             break;
         }
         case 24: { /* GLC_UNI_1I */
-            var loc = i32[p++], v0 = i32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform1i(ul === undefined ? null : ul, v0);
+            var v0 = i32[p++];
+            gl.uniform1i(ul, v0);
             break;
         }
         case 25: { /* GLC_UNI_1F */
-            var loc = i32[p++], f0 = f32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform1f(ul === undefined ? null : ul, f0);
+            var f0 = f32[p++];
+            gl.uniform1f(ul, f0);
             break;
         }
         case 26: { /* GLC_UNI_2F */
-            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform2f(ul === undefined ? null : ul, f0, f1);
+            var f0 = f32[p++], f1 = f32[p++];
+            gl.uniform2f(ul, f0, f1);
             break;
         }
         case 27: { /* GLC_UNI_3F */
-            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++], f2 = f32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform3f(ul === undefined ? null : ul, f0, f1, f2);
+            var f0 = f32[p++], f1 = f32[p++], f2 = f32[p++];
+            gl.uniform3f(ul, f0, f1, f2);
             break;
         }
         case 28: { /* GLC_UNI_4F */
-            var loc = i32[p++], f0 = f32[p++], f1 = f32[p++], f2 = f32[p++], f3 = f32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform4f(ul === undefined ? null : ul, f0, f1, f2, f3);
+            var f0 = f32[p++], f1 = f32[p++], f2 = f32[p++], f3 = f32[p++];
+            gl.uniform4f(ul, f0, f1, f2, f3);
             break;
         }
         case 29: { /* GLC_UNI_MAT4 */
-            var loc = i32[p++], tr = u32[p++] !== 0;
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniformMatrix4fv(ul === undefined ? null : ul, tr, f32, p, 16);
+            var tr = u32[p++] !== 0;
+            gl.uniformMatrix4fv(ul, tr, f32, p, 16);
             p += 16;
             break;
         }
         case 30: { /* GLC_UNI_2I */
-            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform2i(ul === undefined ? null : ul, v0, v1);
+            var v0 = i32[p++], v1 = i32[p++];
+            gl.uniform2i(ul, v0, v1);
             break;
         }
         case 31: { /* GLC_UNI_3I */
-            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++], v2 = i32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform3i(ul === undefined ? null : ul, v0, v1, v2);
+            var v0 = i32[p++], v1 = i32[p++], v2 = i32[p++];
+            gl.uniform3i(ul, v0, v1, v2);
             break;
         }
         case 32: { /* GLC_UNI_4I */
-            var loc = i32[p++], v0 = i32[p++], v1 = i32[p++], v2 = i32[p++], v3 = i32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform4i(ul === undefined ? null : ul, v0, v1, v2, v3);
+            var v0 = i32[p++], v1 = i32[p++], v2 = i32[p++], v3 = i32[p++];
+            gl.uniform4i(ul, v0, v1, v2, v3);
             break;
         }
         case 33: { /* GLC_UNI_1UI */
-            var loc = i32[p++], v0 = u32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform1ui(ul === undefined ? null : ul, v0);
+            var v0 = u32[p++];
+            gl.uniform1ui(ul, v0);
             break;
         }
         case 34: { /* GLC_UNI_2UI */
-            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform2ui(ul === undefined ? null : ul, v0, v1);
+            var v0 = u32[p++], v1 = u32[p++];
+            gl.uniform2ui(ul, v0, v1);
             break;
         }
         case 35: { /* GLC_UNI_3UI */
-            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++], v2 = u32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform3ui(ul === undefined ? null : ul, v0, v1, v2);
+            var v0 = u32[p++], v1 = u32[p++], v2 = u32[p++];
+            gl.uniform3ui(ul, v0, v1, v2);
             break;
         }
         case 36: { /* GLC_UNI_4UI */
-            var loc = i32[p++], v0 = u32[p++], v1 = u32[p++], v2 = u32[p++], v3 = u32[p++];
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniform4ui(ul === undefined ? null : ul, v0, v1, v2, v3);
+            var v0 = u32[p++], v1 = u32[p++], v2 = u32[p++], v3 = u32[p++];
+            gl.uniform4ui(ul, v0, v1, v2, v3);
             break;
         }
         case 37: { /* GLC_UNI_MAT2 */
-            var loc = i32[p++], tr = u32[p++] !== 0;
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniformMatrix2fv(ul === undefined ? null : ul, tr, f32, p, 4);
+            var tr = u32[p++] !== 0;
+            gl.uniformMatrix2fv(ul, tr, f32, p, 4);
             p += 4;
             break;
         }
         case 38: { /* GLC_UNI_MAT3 */
-            var loc = i32[p++], tr = u32[p++] !== 0;
-            var ul = curUlocs ? curUlocs[loc] : null;
-            if (typeof ul === "number") ul = webglGetProgramUniformLocation(curProg, loc);
-            else if (!curProg) GL.recordError(1282);
-            gl.uniformMatrix3fv(ul === undefined ? null : ul, tr, f32, p, 9);
+            var tr = u32[p++] !== 0;
+            gl.uniformMatrix3fv(ul, tr, f32, p, 9);
             p += 9;
             break;
         }
@@ -959,10 +926,10 @@ static void bind_array_buffer(GLuint buf) {
 /* at a draw: the engine's enable set, sent as the difference */
 static void sync_enables(void) {
     if (attr_mode() < 1) return;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
-        uint8_t want = (uint8_t)(g_attribs[i].enabled != 0);
-        if (g_gl_attr_on[i] == want) continue;
-        g_gl_attr_on[i] = want;
+    for (uint32_t bits = g_enabled_attribs ^ g_gl_attr_on; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
+        const uint8_t want = (g_enabled_attribs >> i) & 1u;
+        g_gl_attr_on ^= 1u << i;
         ++g_sent_enable;
         if (want) glEnableVertexAttribArray(i); else glDisableVertexAttribArray(i);
     }
@@ -1027,7 +994,7 @@ void isaac_gl_reset_state(void) {
     g_bound_vbo = 0;
     g_gl_bound_vbo = 0;
     g_bound_ibo = 0;
-    memset(g_gl_attr_on, 0, sizeof g_gl_attr_on);
+    g_enabled_attribs = g_gl_attr_on = 0u;
     memset(g_gl_ptr, 0, sizeof g_gl_ptr);
     memset(&g_seg, 0, sizeof g_seg);
     g_ring_low_ram = -1;
@@ -1076,11 +1043,11 @@ uint32_t isaac_gl_ring_orphans(int which) { return which ? g_iring.orphans : g_v
 /* ------------------------------------------------------- intercepted API -- */
 
 void isaac_gl_enable_vertex_attrib_array(GLuint index) {
-    if (index < ISAAC_MAX_ATTRIBS) g_attribs[index].enabled = 1;
+    if (index < ISAAC_MAX_ATTRIBS) g_enabled_attribs |= 1u << index;
 }
 
 void isaac_gl_disable_vertex_attrib_array(GLuint index) {
-    if (index < ISAAC_MAX_ATTRIBS) g_attribs[index].enabled = 0;
+    if (index < ISAAC_MAX_ATTRIBS) g_enabled_attribs &= ~(1u << index);
 }
 
 void isaac_gl_vertex_attrib_pointer(GLuint index, GLint size, GLenum type,
@@ -1252,9 +1219,10 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
     uint32_t base = 0xFFFFFFFFu, top = 0, mask = 0;
     int any = 0, interleaved = 1;
     GLsizei stride0 = 0;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+    for (uint32_t bits = g_enabled_attribs; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
         attrib_state *a = &g_attribs[i];
-        if (!a->enabled || !a->configured || !a->client_ptr) continue;
+        if (!a->configured || !a->client_ptr) continue;
         if (!any) { stride0 = a->stride; any = 1; }
         else if (a->stride != stride0) interleaved = 0;
         mask |= 1u << i;
@@ -1274,8 +1242,8 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
             /* the pointers describe this layout: place the bytes a whole number of
              * 4-vertex groups past their base (4 * stride is a multiple of 16) */
             int same = 1;
-            for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS && same; ++i) {
-                if (!(mask & (1u << i))) continue;
+            for (uint32_t bits = mask; bits && same; bits &= bits - 1u) {
+                const unsigned i = __builtin_ctz(bits);
                 const attrib_state *a = &g_attribs[i];
                 const gl_ptr *p = &g_gl_ptr[i];
                 same = g_seg.rel[i] == a->client_ptr - base && p->set && p->buf == g_vring.buf
@@ -1301,9 +1269,9 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
         uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(),
                                isaac_g(base), bytes);
         g_vertex_bytes += bytes;
-        for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+        for (uint32_t bits = mask; bits; bits &= bits - 1u) {
+            const unsigned i = __builtin_ctz(bits);
             attrib_state *a = &g_attribs[i];
-            if (!a->enabled || !a->configured || !a->client_ptr) continue;
             point_attrib(i, a, at + (a->client_ptr - base));
             g_seg.rel[i] = a->client_ptr - base;
         }
@@ -1317,17 +1285,17 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
     /* Fallback: separate arrays. Upload them back to back into one buffer and
      * hand each attribute its own offset. */
     uint32_t total = 0;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+    for (uint32_t bits = mask; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
         attrib_state *a = &g_attribs[i];
-        if (!a->enabled || !a->configured || !a->client_ptr) continue;
         if (vertex_count) total = attribute_offset(total, a);
         total += attribute_span(a, vertex_count);
     }
     uint32_t at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(), 0, total);
     uint32_t off = 0;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+    for (uint32_t bits = mask; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
         attrib_state *a = &g_attribs[i];
-        if (!a->enabled || !a->configured || !a->client_ptr) continue;
         if (vertex_count) off = attribute_offset(off, a);
         uint32_t bytes = attribute_span(a, vertex_count);
 #ifdef __EMSCRIPTEN__
@@ -1344,10 +1312,10 @@ static uint32_t stage_attributes(uint32_t vertex_count, uint32_t shift_limit) {
 #ifdef ISAAC_WEB
 static void sync_enables_batched(void) {
     if (attr_mode() < 1) return;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
-        uint8_t want = (uint8_t)(g_attribs[i].enabled != 0);
-        if (g_gl_attr_on[i] == want) continue;
-        g_gl_attr_on[i] = want;
+    for (uint32_t bits = g_enabled_attribs ^ g_gl_attr_on; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
+        const uint8_t want = (g_enabled_attribs >> i) & 1u;
+        g_gl_attr_on ^= 1u << i;
         ++g_sent_enable;
         cmd_push_attrib_enable(i, want);
     }
@@ -1408,8 +1376,8 @@ static GLuint vao_lookup_or_create(GLuint ibo, uint32_t vao_base, uint32_t mask,
         if (!e->valid || e->vbo != g_vring.buf || e->ibo != ibo ||
             e->base != vao_base || e->mask != mask || e->stride != stride0) continue;
         int match = 1;
-        for (unsigned i = 0u; i < ISAAC_MAX_ATTRIBS && match; ++i) {
-            if (!(mask & (1u << i))) continue;
+        for (uint32_t bits = mask; bits && match; bits &= bits - 1u) {
+            const unsigned i = __builtin_ctz(bits);
             const attrib_state *a = &g_attribs[i];
             match = (e->rel[i] == a->client_ptr - base) &&
                     (e->size[i] == a->size) &&
@@ -1457,6 +1425,9 @@ static GLuint vao_lookup_or_create(GLuint ibo, uint32_t vao_base, uint32_t mask,
     return e->vao;
 }
 
+static int queue_quad_span(GLenum mode, GLsizei count, GLenum type, uint32_t vertex_count,
+                           uint32_t base, uint32_t bytes, uint32_t mask, GLsizei stride0);
+
 /* Attempt to queue a canonical quad draw into the deferred vertex staging +
  * linear-memory WebGL2 command buffer. Continues staging across layout changes,
  * FBO switches, clears, and viewports until the ring wraps or staging fills.
@@ -1466,9 +1437,10 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     uint32_t base = 0xFFFFFFFFu, top = 0u, mask = 0u;
     int any = 0, interleaved = 1;
     GLsizei stride0 = 0;
-    for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+    for (uint32_t bits = g_enabled_attribs; bits; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
         const attrib_state *a = &g_attribs[i];
-        if (!a->enabled || !a->configured || !a->client_ptr) continue;
+        if (!a->configured || !a->client_ptr) continue;
         if (!any) { stride0 = a->stride; any = 1; }
         else if (a->stride != stride0) interleaved = 0;
         mask |= 1u << i;
@@ -1480,7 +1452,13 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     if (!any || !interleaved || stride0 <= 0 || stride0 > 255 || (stride0 & 3) != 0) return 0;
     if (vertex_count) base &= ~3u;
     if ((top - base) > (uint32_t)stride0 * vertex_count + 256u) return 0;
-    const uint32_t bytes = top - base;
+    return queue_quad_span(mode, count, type, vertex_count, base, top - base, mask, stride0);
+}
+
+/* Both the generic client-array path and native flush share all decisions
+ * about ring offsets, VAOs, command barriers and draw coalescing. */
+static int queue_quad_span(GLenum mode, GLsizei count, GLenum type, uint32_t vertex_count,
+                           uint32_t base, uint32_t bytes, uint32_t mask, GLsizei stride0) {
     if (bytes == 0u || bytes > GL_VSTAGE_BYTES) return 0;
 
     if (g_cmd_n + 160u > GL_CMD_WORDS) isaac_gl_flush_batch();
@@ -1494,8 +1472,8 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
     /* Release 33: WebGL2 VAO layout cache fastpath (1 bindVertexArray per
      * layout switch instead of per-draw vertexAttribPointer/enable/disable). */
     int try_vao = vao_mode() && vertex_count <= shift_limit;
-    for (unsigned i = 0u; i < ISAAC_MAX_ATTRIBS && try_vao; ++i) {
-        if (!(mask & (1u << i))) continue;
+    for (uint32_t bits = mask; bits && try_vao; bits &= bits - 1u) {
+        const unsigned i = __builtin_ctz(bits);
         if (!attrib_vao_ok(&g_attribs[i], g_attribs[i].client_ptr - base)) try_vao = 0;
     }
     if (try_vao) {
@@ -1568,8 +1546,8 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
         if (g_seg.valid && g_seg.gen == g_vring.gen && g_vring.buf &&
             g_seg.stride == stride0 && g_seg.mask == mask) {
             int same = 1;
-            for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS && same; ++i) {
-                if (!(mask & (1u << i))) continue;
+            for (uint32_t bits = mask; bits && same; bits &= bits - 1u) {
+                const unsigned i = __builtin_ctz(bits);
                 const attrib_state *a = &g_attribs[i];
                 const gl_ptr *p = &g_gl_ptr[i];
                 same = g_seg.rel[i] == a->client_ptr - base && p->set && p->buf == g_vring.buf
@@ -1610,9 +1588,9 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
                 at = ring_put(GL_ARRAY_BUFFER, &g_vring, ring_vertex_bytes(), NULL, bytes);
             }
             sync_enables_batched();
-            for (unsigned i = 0; i < ISAAC_MAX_ATTRIBS; ++i) {
+            for (uint32_t bits = mask; bits; bits &= bits - 1u) {
+                const unsigned i = __builtin_ctz(bits);
                 const attrib_state *a = &g_attribs[i];
-                if (!a->enabled || !a->configured || !a->client_ptr) continue;
                 point_attrib_batched(i, a, at + (a->client_ptr - base));
                 g_seg.rel[i] = a->client_ptr - base;
             }
@@ -1687,8 +1665,7 @@ static int try_batch_quad_draw(GLenum mode, GLsizei count, GLenum type, uint32_t
 
 /* Direct canonical quad draw for native QuadBatch::Flush (0x00a67bd0): skips
  * index scanning when the static quad IBO matches {0, 2, 1, 1, 2, 3}. */
-int isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type) {
-    if (!quads) return 1;
+static int canonical_ready(GLenum type) {
     if (!quad_mode() || type != GL_UNSIGNED_SHORT) return 0;
     if (!g_quad_pat_set) {
         g_quad_pat[0] = 0u; g_quad_pat[1] = 2u; g_quad_pat[2] = 1u;
@@ -1699,7 +1676,51 @@ int isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type) {
         return 0;
     }
     ensure_buffers();
-    return try_batch_quad_draw(mode, (GLsizei)(quads * 6u), type, quads * 4u);
+    return 1;
+}
+
+int isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type) {
+    if (!quads) return 1;
+    return canonical_ready(type) && try_batch_quad_draw(mode, (GLsizei)(quads * 6u), type, quads * 4u);
+}
+
+void isaac_gl_draw_elements(GLenum mode, GLsizei count, GLenum type, uint32_t indices_va);
+
+/* Flush already validated a tightly interleaved GL_FLOAT layout. Install
+ * the persistent pointer state and derive its exact referenced span in one
+ * pass. Disabled attributes still occupy space in the stride. */
+void isaac_glw_draw_prevalidated_quads(uint32_t stride, uint32_t attr_count,
+                                       const int32_t *loc, const uint8_t *comps, const uint8_t *bytes,
+                                       uint32_t vread, uint32_t quads, uint32_t ib_base) {
+    uint32_t mask = 0, ptr = vread, lo = UINT32_MAX, hi = 0;
+    int unique = 1;
+    for (uint32_t i = 0; i < attr_count; ++i) {
+        if (loc[i] >= 0) {
+            const uint32_t index = (uint32_t)loc[i], bit = 1u << index;
+            if (mask & bit) unique = 0;
+            mask |= bit;
+            g_attribs[index] = (attrib_state){ .configured = 1, .size = comps[i], .type = GL_FLOAT,
+                .stride = (GLsizei)stride, .client_ptr = ptr, .width = bytes[i] };
+            if (ptr < lo) lo = ptr;
+            hi = ptr + bytes[i];
+        }
+        ptr += bytes[i];
+    }
+    g_enabled_attribs |= mask;
+    const GLsizei count = (GLsizei)(quads * 6u);
+    const uint32_t verts = quads * 4u;
+    int handled = 0;
+    if (quads && canonical_ready(GL_UNSIGNED_SHORT)) {
+        if (unique && mask && mask == g_enabled_attribs && stride <= 255u && quad_batch_on()) {
+            lo &= ~3u;
+            const uint32_t span = (verts - 1u) * stride + (hi - lo);
+            handled = queue_quad_span(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, verts, lo, span, mask, (GLsizei)stride);
+        } else {
+            handled = try_batch_quad_draw(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, verts);
+        }
+    }
+    if (!handled) isaac_gl_draw_elements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, ib_base);
+    g_enabled_attribs &= ~mask;
 }
 #endif
 

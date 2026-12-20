@@ -161,13 +161,34 @@ extern "C" {
 __attribute__((weak)) uint32_t g_isaac_ovf_n;
 __attribute__((weak)) uint32_t g_isaac_ovf[ISAAC_OVF_MAX][2];
 
+/* Four direct-mapped segment hints. Tag each index with the table length
+ * so adding/removing segments invalidates it. A page can contain a hole
+ * or two segments, so always validate against the current row as well. */
+__attribute__((weak)) uint16_t g_isaac_ovf_hint[4];
+static inline const uint32_t *isaac_overflow_region(uint32_t va) {
+    const uint32_t count = g_isaac_ovf_n;
+    if (!count || count > ISAAC_OVF_MAX) return NULL;
+    const unsigned slot = ((va >> 20) ^ (va >> 24)) & 3u;
+    const unsigned hint = g_isaac_ovf_hint[slot];
+    if ((hint >> 8) == count && (hint & 255u) < count) {
+        const uint32_t *seg = g_isaac_ovf[hint & 255u];
+        if (va - seg[0] < seg[1]) return seg;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t *seg = g_isaac_ovf[i];
+        if (va - seg[0] < seg[1]) {
+            g_isaac_ovf_hint[slot] = (uint16_t)((count << 8) | i);
+            return seg;
+        }
+    }
+    return NULL;
+}
+
 /* True if `va` is somewhere the guest is allowed to touch. Host code uses this
  * to reject a guest-supplied pointer before dereferencing it. */
 static inline int isaac_is_guest_va(uint32_t va) {
     if (va < ISAAC_GUEST_LIMIT_VA) return 1;
-    for (uint32_t i = 0; i < g_isaac_ovf_n; ++i)
-        if (va - g_isaac_ovf[i][0] < g_isaac_ovf[i][1]) return 1;
-    return 0;
+    return isaac_overflow_region(va) != NULL;
 }
 
 /* Exclusive end VA of the contiguous guest region containing `va`
@@ -175,11 +196,8 @@ static inline int isaac_is_guest_va(uint32_t va) {
  * when `va` is not guest memory. */
 static inline uint32_t isaac_guest_region_end(uint32_t va) {
     if (va < ISAAC_GUEST_LIMIT_VA) return ISAAC_GUEST_LIMIT_VA;
-    for (uint32_t i = 0; i < g_isaac_ovf_n; ++i) {
-        const uint32_t s = g_isaac_ovf[i][0], n = g_isaac_ovf[i][1];
-        if (va - s < n) return s + n;
-    }
-    return 0u;
+    const uint32_t *seg = isaac_overflow_region(va);
+    return seg ? seg[0] + seg[1] : 0u;
 }
 
 /* True if the non-wrapping byte range [va, va + len) lies wholly within ONE
@@ -189,7 +207,7 @@ static inline uint32_t isaac_guest_region_end(uint32_t va) {
 static inline int isaac_is_guest_range(uint32_t va, uint32_t len) {
     if (!len) return isaac_is_guest_va(va);
     const uint32_t end = isaac_guest_region_end(va);
-    return end != 0u && len <= end - va;
+    return end > va && len <= end - va;
 }
 
 /* ------------------------------------------------------- guest accessors -- */
@@ -367,6 +385,7 @@ static inline const char *isaac_guest_cstr(uint32_t va, char *buf,
 
 extern uint32_t isaac_guest_alloc(uint32_t n);
 extern void     isaac_guest_free(uint32_t p);
+extern void     isaac_guest_free_lua(uint32_t va);  /* untagged blocks owned by Lua */
 extern uint32_t isaac_guest_realloc(uint32_t p, uint32_t n);
 extern int      isaac_guest_shrink(uint32_t p, uint32_t keep);   /* round 127 */
 extern void isaac_guest_call(uint32_t va, isaac_cpu *cpu);

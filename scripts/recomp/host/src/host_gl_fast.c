@@ -26,6 +26,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 /* From host_gl_cache.c and host_fastpath.c */
 uint32_t isaac_glc_loc_gen(void);
@@ -59,14 +62,14 @@ void isaac_glw_uniform_iv(int32_t loc, uint8_t n, const void *vals);
 void isaac_glw_uniform_uiv(int32_t loc, uint8_t n, const void *vals);
 void isaac_glw_uniform_mat4(int32_t loc, const void *vals);
 void isaac_glw_uniform_mat_other(uint32_t utype, int32_t loc, const void *vals);
-void isaac_glw_draw_canonical_quads(uint32_t mode, uint32_t quads, uint32_t type, uint32_t fallback_ibo_va);
+void isaac_glw_before_quad_draw(void);
+void isaac_glw_draw_prevalidated_quads(uint32_t stride, uint32_t attr_count,
+                                       const int32_t *loc, const uint8_t *comps, const uint8_t *bytes,
+                                       uint32_t vread, uint32_t quads, uint32_t ib_base);
 #endif
 
 static inline int glf_range_ok(uint32_t va, uint32_t len) {
-    if (!len) return 1;
-    if (!va) return 0;
-    uint64_t end = (uint64_t)va + (uint64_t)len - 1u;
-    return end <= UINT32_MAX && isaac_is_guest_va(va) && isaac_is_guest_va((uint32_t)end);
+    return !len || (va && isaac_is_guest_range(va, len));
 }
 static inline int glf_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
     return an && bn && a < b + bn && b < a + an;
@@ -124,6 +127,93 @@ static const uint8_t k_fmt_bytes[8] = { 4u, 8u, 12u, 16u, 12u, 16u, 8u, 4u };
 
 static uint32_t g_pack_hits, g_pack_fallbacks, g_pack_quads_in, g_pack_quads_kept;
 
+typedef struct {
+    int do_cull, snap_active;
+    uint32_t tex;
+    float cull_w, cull_h, alpha_thresh, snap_s, tex_w_f, tex_h_f, tex_mx, tex_my;
+} glf_quad_params;
+
+/* Both layouts use the same ordered cull, alpha, UV and snap operations. */
+static inline __attribute__((always_inline)) int glf_prepare_quad(
+    const glf_quad_params *p, const uint8_t *qsrc, const uint8_t *usrc, float pos[8], float uvf[8]) {
+    memcpy(pos, qsrc, 32u);
+
+    if (p->do_cull) {
+        /* Exact 0x00a10ab0 minss/maxss + comiss/jae culling. */
+        const float min_x = glf_minss(pos[6], glf_minss(pos[4], glf_minss(pos[2], glf_minss(pos[0], p->cull_w))));
+        const float max_x = glf_maxss(pos[6], glf_maxss(pos[4], glf_maxss(pos[2], glf_maxss(pos[0], 0.0f))));
+        const float min_y = glf_minss(pos[7], glf_minss(pos[5], glf_minss(pos[3], glf_minss(pos[1], p->cull_h))));
+        const float max_y = glf_maxss(pos[7], glf_maxss(pos[5], glf_maxss(pos[3], glf_maxss(pos[1], 0.0f))));
+        if (min_x >= p->cull_w || 0.0f >= max_x || min_y >= p->cull_h || 0.0f >= max_y)
+            return 0;
+    }
+
+    float alpha[4];
+    for (unsigned v = 0; v < 4; ++v) memcpy(alpha + v, qsrc + 0x2cu + v * 20u, 4u);
+
+    /* Alpha threshold (0x00a673d5): ((a1 + a0) + a2) + a3 < 0.001f skips. */
+    const float asum = ((alpha[1] + alpha[0]) + alpha[2]) + alpha[3];
+    if (p->alpha_thresh > asum) return 0;
+
+    memcpy(uvf, usrc, 32u);
+
+    if (p->tex) {
+        if (usrc[32] != 0u) {
+            uvf[0] /= p->tex_w_f; uvf[1] /= p->tex_h_f;
+            uvf[2] /= p->tex_w_f; uvf[3] /= p->tex_h_f;
+            uvf[4] /= p->tex_w_f; uvf[5] /= p->tex_h_f;
+            uvf[6] /= p->tex_w_f; uvf[7] /= p->tex_h_f;
+        }
+        uvf[0] *= p->tex_mx; uvf[1] *= p->tex_my;
+        uvf[2] *= p->tex_mx; uvf[3] *= p->tex_my;
+        uvf[4] *= p->tex_mx; uvf[5] *= p->tex_my;
+        uvf[6] *= p->tex_mx; uvf[7] *= p->tex_my;
+
+        /* Pixel snap (0x00a6758a..0x00a676eb): x87 fdiv uses double precision. */
+        if (p->snap_active && pos[0] == pos[4]) {
+            const double ds = (double)p->snap_s;
+            const float v0 = (float)((double)roundf(pos[0] * p->snap_s) / ds);
+            const float v1 = (float)((double)roundf(pos[1] * p->snap_s) / ds);
+            const float v2 = (float)((double)roundf(pos[6] * p->snap_s) / ds);
+            const float v3 = (float)((double)roundf(pos[7] * p->snap_s) / ds);
+            pos[0] = v0; pos[4] = v0;
+            pos[1] = v1; pos[3] = v1;
+            pos[2] = v2; pos[6] = v2;
+            pos[5] = v3; pos[7] = v3;
+        }
+    }
+    return 1;
+}
+
+#ifdef __wasm_simd128__
+static inline v128_t glf_offset_pair(v128_t offset, const float *xy) {
+    const v128_t sum = wasm_f32x4_add(offset, wasm_v128_load(xy));
+    if (__builtin_expect(!wasm_v128_any_true(wasm_f32x4_ne(sum, sum)), 1)) return sum;
+    /* SIMD NaN payload selection is unspecified. Restore the scalar SSE
+     * operand priority, including opposite infinities and signaling NaNs. */
+    uint32_t bits[4];
+    wasm_v128_store(bits, offset);
+    for (unsigned i = 0; i < 4; ++i) bits[i] = glf_add32(bits[i], glf_bits_f32(xy[i]));
+    return wasm_v128_load(bits);
+}
+#endif
+
+static inline void glf_store_color(uint8_t *dst, const uint8_t *rgba, int tint) {
+#ifdef __wasm_simd128__
+    v128_t c = wasm_v128_load(rgba);
+    if (tint) {
+        v128_t rgb = wasm_f32x4_mul(c, wasm_i32x4_shuffle(c, c, 3, 3, 3, 3));
+        c = wasm_i32x4_shuffle(rgb, c, 0, 1, 2, 7);  /* preserve raw alpha */
+    }
+    wasm_v128_store(dst, c);
+#else
+    float c[4];
+    memcpy(c, rgba, 16u);
+    if (tint) { c[0] *= c[3]; c[1] *= c[3]; c[2] *= c[3]; }
+    memcpy(dst, c, 16u);
+#endif
+}
+
 int isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va,
                              uint32_t count, uint32_t *out_dst) {
     if (count == 0u) {
@@ -162,7 +252,7 @@ int isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va,
     if (isaac_r32(self + 0x34u) != 0x00ba046cu) { ++g_pack_fallbacks; return 0; }
     const uint32_t pages = isaac_r32(self + 0x38u);
     const uint32_t cur = isaac_r32(self + 0x3cu);
-    if (!pages || cur > 0x00100000u) { ++g_pack_fallbacks; return 0; }
+    if (!pages || cur > 0x00100000u || pages > UINT32_MAX - cur * 20u) { ++g_pack_fallbacks; return 0; }
     const uint32_t page = pages + cur * 20u;
     if (!glf_range_ok(page, 20u)) { ++g_pack_fallbacks; return 0; }
     const uint32_t base = isaac_r32(page + 4u);
@@ -249,85 +339,46 @@ int isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va,
     uint8_t *out = (uint8_t *)isaac_g(write_ptr);
     uint32_t kept = 0u;
 
-    for (uint32_t qi = 0u; qi < count; ++qi, qsrc += 112u, usrc += 36u) {
-        float pos[8];
-        memcpy(pos, qsrc, 32u);
-
-        if (do_cull) {
-            /* Exact 0x00a10ab0 minss/maxss + comiss/jae culling. */
-            const float min_x = glf_minss(pos[6], glf_minss(pos[4], glf_minss(pos[2], glf_minss(pos[0], cull_w))));
-            const float max_x = glf_maxss(pos[6], glf_maxss(pos[4], glf_maxss(pos[2], glf_maxss(pos[0], 0.0f))));
-            const float min_y = glf_minss(pos[7], glf_minss(pos[5], glf_minss(pos[3], glf_minss(pos[1], cull_h))));
-            const float max_y = glf_maxss(pos[7], glf_maxss(pos[5], glf_maxss(pos[3], glf_maxss(pos[1], 0.0f))));
-            if (min_x >= cull_w || 0.0f >= max_x || min_y >= cull_h || 0.0f >= max_y)
-                continue;
+    const glf_quad_params p = { do_cull, snap_active, tex, cull_w, cull_h, alpha_thresh,
+                                snap_s, tex_w_f, tex_h_f, tex_mx, tex_my };
+    if (fast_36) {
+        /* Select the standard pos3 / color4 / uv2 loop once per batch. */
+#ifdef __wasm_simd128__
+        const v128_t offset = wasm_u32x4_make(ox_bits, oy_bits, ox_bits, oy_bits);
+#endif
+        for (uint32_t qi = 0; qi < count; ++qi, qsrc += 112u, usrc += 36u) {
+            float pos[8], uvf[8];
+            if (!glf_prepare_quad(&p, qsrc, usrc, pos, uvf)) continue;
+#ifdef __wasm_simd128__
+            v128_t xy01 = glf_offset_pair(offset, pos);
+            v128_t xy23 = glf_offset_pair(offset, pos + 4);
+            wasm_v128_store64_lane(out,        xy01, 0);
+            wasm_v128_store64_lane(out + 36u,  xy01, 1);
+            wasm_v128_store64_lane(out + 72u,  xy23, 0);
+            wasm_v128_store64_lane(out + 108u, xy23, 1);
+#endif
+            for (unsigned v = 0; v < 4; ++v) {
+                uint8_t *vp = out + v * 36u;
+#ifndef __wasm_simd128__
+                uint32_t px = glf_add32(ox_bits, glf_bits_f32(pos[2u * v]));
+                uint32_t py = glf_add32(oy_bits, glf_bits_f32(pos[2u * v + 1u]));
+                memcpy(vp, &px, 4u);
+                memcpy(vp + 4u, &py, 4u);
+#endif
+                memcpy(vp + 8u, &depth_bits, 4u);
+                glf_store_color(vp + 12u, qsrc + 0x20u + v * 20u, do_tint);
+                memcpy(vp + 28u, &uvf[2u * v], 8u);
+            }
+            depth_bits = glf_sub32(depth_bits, dec_bits);
+            out += 144u;
+            ++kept;
         }
-
-        /* Four corners: 16B rgba each at +0x20, +0x34, +0x48, +0x5c. */
-        float col[16];
-        memcpy(col + 0,  qsrc + 0x20u, 16u);
-        memcpy(col + 4,  qsrc + 0x34u, 16u);
-        memcpy(col + 8,  qsrc + 0x48u, 16u);
-        memcpy(col + 12, qsrc + 0x5cu, 16u);
-
-        /* Alpha threshold (0x00a673d5): ((a1 + a0) + a2) + a3 < 0.001f skips. */
-        const float asum = ((col[7] + col[3]) + col[11]) + col[15];
-        if (alpha_thresh > asum) continue;
-
-        float uvf[8];
-        memcpy(uvf, usrc, 32u);
-
-        if (tex) {
-            if (usrc[32] != 0u) {
-                uvf[0] /= tex_w_f; uvf[1] /= tex_h_f;
-                uvf[2] /= tex_w_f; uvf[3] /= tex_h_f;
-                uvf[4] /= tex_w_f; uvf[5] /= tex_h_f;
-                uvf[6] /= tex_w_f; uvf[7] /= tex_h_f;
-            }
-            uvf[0] *= tex_mx; uvf[1] *= tex_my;
-            uvf[2] *= tex_mx; uvf[3] *= tex_my;
-            uvf[4] *= tex_mx; uvf[5] *= tex_my;
-            uvf[6] *= tex_mx; uvf[7] *= tex_my;
-
-            /* Pixel snap (0x00a6758a..0x00a676eb): x87 fdiv uses double precision. */
-            if (snap_active && pos[0] == pos[4]) {
-                const double ds = (double)snap_s;
-                const float v0 = (float)((double)roundf(pos[0] * snap_s) / ds);
-                const float v1 = (float)((double)roundf(pos[1] * snap_s) / ds);
-                const float v2 = (float)((double)roundf(pos[6] * snap_s) / ds);
-                const float v3 = (float)((double)roundf(pos[7] * snap_s) / ds);
-                pos[0] = v0; pos[4] = v0;
-                pos[1] = v1; pos[3] = v1;
-                pos[2] = v2; pos[6] = v2;
-                pos[5] = v3; pos[7] = v3;
-            }
-        }
-
-        if (do_tint) {
-            for (unsigned c = 0u; c < 4u; ++c) {
-                const float a = col[c * 4u + 3u];
-                col[c * 4u + 0u] *= a;
-                col[c * 4u + 1u] *= a;
-                col[c * 4u + 2u] *= a;
-            }
-        }
-
-        uint32_t pos_b[8];
-        memcpy(pos_b, pos, 32u);
-
-        if (fast_36) {
-            /* Standard 36-byte vertex layout: pos3 (12) + color4 (16) + uv2 (8). */
-            uint8_t *vout = out;
-            for (unsigned v = 0u; v < 4u; ++v, vout += 36u) {
-                uint32_t px = glf_add32(ox_bits, pos_b[v * 2u]);
-                uint32_t py = glf_add32(oy_bits, pos_b[v * 2u + 1u]);
-                memcpy(vout + 0u,  &px, 4u);
-                memcpy(vout + 4u,  &py, 4u);
-                memcpy(vout + 8u,  &depth_bits, 4u);
-                memcpy(vout + 12u, &col[v * 4u], 16u);
-                memcpy(vout + 28u, &uvf[v * 2u], 8u);
-            }
-        } else {
+    } else {
+        for (uint32_t qi = 0; qi < count; ++qi, qsrc += 112u, usrc += 36u) {
+            float pos[8], uvf[8];
+            if (!glf_prepare_quad(&p, qsrc, usrc, pos, uvf)) continue;
+            uint32_t pos_b[8];
+            memcpy(pos_b, pos, 32u);
             uint32_t aoff = 0u;
             for (uint32_t ai = 0u; ai < attr_count; ++ai) {
                 const uint8_t f = fmts[ai];
@@ -342,18 +393,17 @@ int isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va,
                     }
                 } else if (f == 6u) {
                     for (unsigned v = 0u; v < 4u; ++v)
-                        memcpy(out + aoff + v * stride, &col[v * 4u], 16u);
+                        glf_store_color(out + aoff + v * stride, qsrc + 0x20u + v * 20u, do_tint);
                 } else if (f == 7u) {
                     for (unsigned v = 0u; v < 4u; ++v)
                         memcpy(out + aoff + v * stride, &uvf[v * 2u], 8u);
                 }
                 aoff += k_fmt_bytes[f - 1u];
             }
+            depth_bits = glf_sub32(depth_bits, dec_bits);
+            out += quad_stride;
+            ++kept;
         }
-
-        depth_bits = glf_sub32(depth_bits, dec_bits);
-        out += quad_stride;
-        ++kept;
     }
 
     ++g_pack_hits;
@@ -390,7 +440,7 @@ int isaac_fast_quad_pack_verify_run(uint32_t self, uint32_t uvs_va, uint32_t qua
     if (!count || !glf_range_ok(self, 0x44u) || isaac_r32(self + 0x34u) != 0x00ba046cu) return 0;
     const uint32_t pages = isaac_r32(self + 0x38u);
     const uint32_t cur = isaac_r32(self + 0x3cu);
-    if (!pages || cur > 0x00100000u) return 0;
+    if (!pages || cur > 0x00100000u || pages > UINT32_MAX - cur * 20u) return 0;
     const uint32_t page = pages + cur * 20u;
     if (!glf_range_ok(page, 20u)) return 0;
 
@@ -461,6 +511,13 @@ typedef struct {
 } glf_attr_ent;
 static glf_attr_ent g_attr_cache[GLF_ATTR_SLOTS];
 
+/* host_gl_cache.c reads up to GLC_NAME bytes, stopping at the first NUL.
+ * Keep the whole lookup inside a single guest region even at its last byte. */
+static inline int glf_name_ok(uint32_t va) {
+    const uint32_t end = isaac_guest_region_end(va);
+    return va && end > va && (end - va >= 48u || memchr(isaac_g(va), 0, end - va));
+}
+
 static const glf_attr_ent *glf_attr_resolve(uint32_t prog, uint32_t attrs_va, uint32_t attr_count) {
     if (!attr_count || attr_count > 16u || !glf_range_ok(attrs_va, attr_count * 8u)) return NULL;
     const uint32_t gen = isaac_glc_loc_gen();
@@ -478,7 +535,7 @@ static const glf_attr_ent *glf_attr_resolve(uint32_t prog, uint32_t attrs_va, ui
     for (uint32_t i = 0u; i < attr_count; ++i) {
         const uint32_t name_va = isaac_r32(attrs_va + i * 8u);
         const uint32_t fmt = isaac_r32(attrs_va + i * 8u + 4u);
-        if (fmt < 1u || fmt > 8u || !name_va || !isaac_is_guest_va(name_va)) return NULL;
+        if (fmt < 1u || fmt > 8u || !glf_name_ok(name_va)) return NULL;
         int32_t loc = -1;
         if (!isaac_glc_loc_get(prog, 0, (const char *)isaac_g(name_va), &loc)) return NULL;
         if (loc >= 0 && !isaac_gl_attr_deferred((GLuint)loc)) return NULL;
@@ -570,27 +627,106 @@ static uint32_t glf_utype_bytes(uint32_t utype) {
     }
 }
 
-/* Read-only RB-tree find in std::map<Shader*, bool> at 0x00c379c4 (0x00a143f0).
- * Returns node VA when key == sh is present, or 0 when absent (caller falls back
- * to lifted so std::map inserts). */
-static uint32_t glf_dirty_map_find(uint32_t sh) {
-    const uint32_t head = isaac_r32(0x00c379c4u);
-    if (!glf_range_ok(head, 0x18u)) return 0u;
+/* 0x00a14250 -> 0x00a143f0, map<Shader*, bool>. The renderer clears
+ * this tree every pass. A missing key is normal, but an invalid search
+ * path must decline before allocating a node or submitting any GL state. */
+typedef struct { uint32_t head, parent, side, node; } glf_dirty_plan;
+
+static int glf_dirty_prepare(uint32_t sh, glf_dirty_plan *p) {
+    const uint32_t head = isaac_r32(0x00c379c4u), size = isaac_r32(0x00c379c8u);
+    if (!glf_range_ok(head, 24u) || isaac_r16(head + 12u) != 0x0101u) return 0;
     uint32_t cur = isaac_r32(head + 4u);
-    uint32_t lb = head;
-    for (unsigned step = 0u; step < 64u; ++step) {
-        if (!glf_range_ok(cur, 0x18u)) return 0u;
-        if (isaac_r8(cur + 0x0du) != 0u) break;
-        const uint32_t key = isaac_r32(cur + 0x10u);
-        if (key < sh) {
-            cur = isaac_r32(cur + 8u);
+    *p = (glf_dirty_plan){ head, head, 0, 0 };
+    if (cur == head)
+        return !size && isaac_r32(head) == head && isaac_r32(head + 8u) == head;
+    for (uint32_t step = 0; step < 64u && step < size; ++step) {
+        if (!glf_range_ok(cur, 24u) || isaac_r16(cur + 12u) > 1u ||
+            isaac_r32(cur + 4u) != p->parent) return 0;
+        if (!isaac_r8(cur + 12u) && (cur == isaac_r32(head + 4u) ||
+            !isaac_r8(p->parent + 12u))) return 0;
+        const uint32_t key = isaac_r32(cur + 16u);
+        if (key == sh) { p->node = cur; return 1; }
+        p->parent = cur;
+        p->side = key < sh ? 8u : 0u;
+        /* Rebalancing can recolor the sibling or reparent a subtree. */
+        const uint32_t sibling = isaac_r32(cur + (8u - p->side));
+        if (sibling != head && (!glf_range_ok(sibling, 24u) ||
+            isaac_r16(sibling + 12u) > 1u || isaac_r32(sibling + 4u) != cur)) return 0;
+        cur = isaac_r32(cur + p->side);
+        if (cur == head) return size < 0x0aaaaaaau;
+    }
+    return 0;
+}
+
+/* 0x00415f80 / 0x00415fe0 promote the left / right child respectively. */
+static void glf_dirty_rotate(uint32_t head, uint32_t x, uint32_t side) {
+    const uint32_t y = isaac_r32(x + side), mid = isaac_r32(y + (8u - side));
+    const uint32_t parent = isaac_r32(x + 4u);
+    isaac_w32(x + side, mid);
+    if (mid != head) isaac_w32(mid + 4u, x);
+    isaac_w32(y + 4u, parent);
+    if (parent == head) isaac_w32(head + 4u, y);
+    else isaac_w32(parent + (isaac_r32(parent) == x ? 0u : 8u), y);
+    isaac_w32(y + (8u - side), x);
+    isaac_w32(x + 4u, y);
+}
+
+/* Exactly the inlined KAGE allocation convention (0xa0f4c0 -> 0xa648b0):
+ * a 24-byte node with its four-byte charge prefix. The ordinary KAGE free
+ * path debits that prefix when the guest clears the map. Last fallible step. */
+static uint32_t glf_dirty_alloc(void) {
+    const uint32_t mgr = isaac_r32(0x00c7de78u);
+    if (mgr && !glf_range_ok(mgr, 0x38u)) return 0;
+    const uint32_t ctr = mgr ? mgr + 0x30u : 0x00c7f618u;
+    const uint32_t ptr = isaac_guest_alloc(28u);
+    if (!ptr) return 0;
+    uint64_t total;
+    memcpy(&total, isaac_g(ctr), 8u);
+    total += 28u;
+    memcpy(isaac_g(ctr), &total, 8u);
+    isaac_w32(ptr, 28u);
+    return ptr + 4u;
+}
+
+static void glf_dirty_insert(const glf_dirty_plan *p, uint32_t node, uint32_t sh) {
+    const uint32_t head = p->head;
+    isaac_w32(node, head);
+    isaac_w32(node + 4u, p->parent);
+    isaac_w32(node + 8u, head);
+    isaac_w16(node + 12u, 0);
+    isaac_w32(node + 16u, sh);
+    isaac_w32(0x00c379c8u, isaac_r32(0x00c379c8u) + 1u);
+    if (p->parent == head) {
+        isaac_w32(head, node);
+        isaac_w32(head + 4u, node);
+        isaac_w32(head + 8u, node);
+    } else {
+        isaac_w32(p->parent + p->side, node);
+        if (isaac_r32(head + p->side) == p->parent) isaac_w32(head + p->side, node);
+    }
+    uint32_t parent = p->parent;
+    while (!isaac_r8(parent + 12u)) {
+        const uint32_t gp = isaac_r32(parent + 4u);
+        const uint32_t side = isaac_r32(gp) == parent ? 0u : 8u;
+        const uint32_t uncle = isaac_r32(gp + (8u - side));
+        if (!isaac_r8(uncle + 12u)) {
+            glf_w8(parent + 12u, 1);
+            glf_w8(uncle + 12u, 1);
+            glf_w8(gp + 12u, 0);
+            node = gp;
+            parent = isaac_r32(node + 4u);
         } else {
-            lb = cur;
-            cur = isaac_r32(cur + 0u);
+            if (isaac_r32(parent + (8u - side)) == node) {
+                glf_dirty_rotate(head, parent, 8u - side);
+                parent = node;
+            }
+            glf_w8(parent + 12u, 1);
+            glf_w8(gp + 12u, 0);
+            glf_dirty_rotate(head, gp, side);
+            break;
         }
     }
-    if (!glf_range_ok(lb, 0x18u) || isaac_r8(lb + 0x0du) != 0u) return 0u;
-    return (isaac_r32(lb + 0x10u) == sh) ? lb : 0u;
+    glf_w8(isaac_r32(head + 4u) + 12u, 1);
 }
 
 /* Exact 0x00a18530 ortho matrix calculation into 16 floats. */
@@ -635,7 +771,7 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
     /* Vertex buffer page (self + 0x34). */
     const uint32_t vpages = isaac_r32(self + 0x38u);
     const uint32_t vcur = isaac_r32(self + 0x3cu);
-    if (!vpages || vcur > 0x00100000u) { ++g_flush_fallbacks; return 0; }
+    if (!vpages || vcur > 0x00100000u || vpages > UINT32_MAX - vcur * 20u) { ++g_flush_fallbacks; return 0; }
     const uint32_t vpage = vpages + vcur * 20u;
     if (!glf_range_ok(vpage, 20u)) { ++g_flush_fallbacks; return 0; }
     const uint32_t vwrite = isaac_r32(vpage + 0x0cu);
@@ -670,21 +806,20 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
     const uint32_t quads = nverts >> 2;
     if (!glf_range_ok(vread, nbytes)) { ++g_flush_fallbacks; return 0; }
 
-    /* Dirty shader map (0x00c379c4) must already contain sh. */
-    const uint32_t dirty_node = glf_dirty_map_find(sh);
-    if (!dirty_node) { ++g_flush_fallbacks; return 0; }
+    glf_dirty_plan dirty;
+    if (!glf_dirty_prepare(sh, &dirty)) { ++g_flush_fallbacks; return 0; }
 
     /* Shared index buffer [0x00c7367c] must already hold >= quads*6 indices. */
     const uint32_t ib = isaac_r32(0x00c7367cu);
     if (!glf_range_ok(ib, 0x10u) || isaac_r32(ib) != 0x00ba046cu) { ++g_flush_fallbacks; return 0; }
     const uint32_t ib_pages = isaac_r32(ib + 4u);
     const uint32_t ib_cur = isaac_r32(ib + 8u);
-    if (!ib_pages || ib_cur > 0x00100000u) { ++g_flush_fallbacks; return 0; }
+    if (!ib_pages || ib_cur > 0x00100000u || ib_pages > UINT32_MAX - ib_cur * 20u) { ++g_flush_fallbacks; return 0; }
     const uint32_t ib_page = ib_pages + ib_cur * 20u;
     if (!glf_range_ok(ib_page, 20u)) { ++g_flush_fallbacks; return 0; }
     const uint32_t ib_base = isaac_r32(ib_page + 4u);
     const uint32_t ib_cap = isaac_r32(ib_page + 8u);
-    if (!ib_base || quads * 6u > (ib_cap >> 1)) { ++g_flush_fallbacks; return 0; }
+    if (quads * 6u > (ib_cap >> 1) || !glf_range_ok(ib_base, quads * 12u)) { ++g_flush_fallbacks; return 0; }
 
     /* RenderTarget validity if active. */
     const uint32_t rt = isaac_r32(0x00c79948u);
@@ -721,7 +856,7 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
         const uint32_t vb = isaac_r32(self + 0x28u);
         const uint32_t ve = isaac_r32(self + 0x2cu);
         const int32_t n_idx = (int32_t)(ve - vb) >> 2;
-        if (n_idx < 0 || n_idx > 32) { ++g_flush_fallbacks; return 0; }
+        if (ve < vb || ((ve - vb) & 3u) || n_idx < 0 || n_idx > 32) { ++g_flush_fallbacks; return 0; }
         if (n_idx > 0) {
             const uint32_t ulist = isaac_r32(sh + 0x34u);
             if (!glf_range_ok(vb, (uint32_t)n_idx * 4u) ||
@@ -734,9 +869,10 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
                 const uint32_t idx = isaac_r32(vb + i * 4u);
                 const uint32_t val_beg = isaac_r32(rec + 0x0cu);
                 const uint32_t val_end = isaac_r32(rec + 0x10u);
-                const uint32_t val_cnt = (uint32_t)((int32_t)(val_end - val_beg) >> 2);
+                if (val_end < val_beg || ((val_end - val_beg) & 3u)) { ++g_flush_fallbacks; return 0; }
+                const uint32_t val_cnt = (val_end - val_beg) >> 2;
                 if (idx >= val_cnt) continue;
-                if (!glf_range_ok(val_beg + idx * 4u, 4u)) { ++g_flush_fallbacks; return 0; }
+                if (!glf_range_ok(val_beg, (idx + 1u) * 4u)) { ++g_flush_fallbacks; return 0; }
                 const uint32_t val = isaac_r32(val_beg + idx * 4u);
                 const uint32_t utype = isaac_r32(rec + 8u);
                 if (utype <= 7u) {
@@ -744,13 +880,13 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
                     continue;
                 }
                 const uint32_t name_va = isaac_r32(rec);
-                if (!name_va || !isaac_is_guest_va(name_va)) { ++g_flush_fallbacks; return 0; }
+                if (utype > 28u || !glf_name_ok(name_va)) { ++g_flush_fallbacks; return 0; }
                 int32_t loc = -1;
                 if (!isaac_glc_loc_get(prog, 1, (const char *)isaac_g(name_va), &loc)) {
                     ++g_flush_fallbacks;
                     return 0;
                 }
-                if (loc >= 0 && utype >= 8u && utype <= 28u) {
+                if (loc >= 0) {
                     const uint32_t need = glf_utype_bytes(utype);
                     if (!need || !glf_range_ok(val, need)) { ++g_flush_fallbacks; return 0; }
                     unis[n_unis].loc = loc;
@@ -774,7 +910,7 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
         const uint32_t custom_name_va = isaac_r32(sh + 0x14u + u * 4u);
         const char *sname;
         if (custom_name_va) {
-            if (!isaac_is_guest_va(custom_name_va)) { ++g_flush_fallbacks; return 0; }
+            if (!glf_name_ok(custom_name_va)) { ++g_flush_fallbacks; return 0; }
             sname = (const char *)isaac_g(custom_name_va);
         } else {
             sname = k_tex_names[u];
@@ -791,6 +927,9 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
         ++g_flush_fallbacks;
         return 0;
     }
+
+    const uint32_t dirty_node = dirty.node ? dirty.node : glf_dirty_alloc();
+    if (!dirty_node) { ++g_flush_fallbacks; return 0; }
 
     /* ---- All pre-checks passed: execute flush directly ---- */
     isaac_glw_blend_equation(k_blend_eq[beq]);
@@ -829,28 +968,12 @@ int isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes) {
         isaac_glw_uniform_mat4(xform_loc, mat);
     }
 
+    if (!dirty.node) glf_dirty_insert(&dirty, dirty_node, sh);
     glf_w8(dirty_node + 0x14u, 1u);
 
-    /* Bind vertex attributes (all pre-validated as deferred). */
-    {
-        uint32_t ptr = vread;
-        for (uint32_t i = 0u; i < ae->attr_count; ++i) {
-            if (ae->loc[i] >= 0) {
-                isaac_gl_enable_vertex_attrib_array((GLuint)ae->loc[i]);
-                isaac_gl_vertex_attrib_pointer((GLuint)ae->loc[i], (GLint)ae->comps[i],
-                                               0x1406u, 0, (GLsizei)ae->stride, ptr);
-            }
-            ptr += ae->bytes[i];
-        }
-    }
-
-    isaac_glw_draw_canonical_quads(0x0004u /* GL_TRIANGLES */, quads,
-                                   0x1403u /* GL_UNSIGNED_SHORT */, ib_base);
-
-    for (uint32_t i = 0u; i < ae->attr_count; ++i) {
-        if (ae->loc[i] >= 0)
-            isaac_gl_disable_vertex_attrib_array((GLuint)ae->loc[i]);
-    }
+    isaac_glw_before_quad_draw();
+    isaac_glw_draw_prevalidated_quads(ae->stride, ae->attr_count, ae->loc, ae->comps, ae->bytes,
+                                      vread, quads, ib_base);
 
     /* Advance vertex page read ptr, reset shared index buffer, clear slots & flags. */
     isaac_w32(vpage + 0x10u, vwrite);

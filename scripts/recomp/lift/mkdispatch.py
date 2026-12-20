@@ -361,7 +361,14 @@ static int dispatch_block(uint32_t va, CpuState *restrict cpu) {
  * dispatched, plus block re-entries and misses. isaac_dispatch_report()
  * prints the hottest targets; the stub report calls it at exit. */
 static uint32_t *g_dcount;
-static uint32_t g_dcalls, g_dblocks, g_dmisses;
+/* The parked-jump guard and diagnostics require the exact dispatch count.
+ * In Wasm use a mutable global instead of a linear-memory read/modify/write. */
+#if defined(__wasm__) && defined(__clang__)
+static uint32_t __attribute__((address_space(1))) g_dcalls;
+#else
+static uint32_t g_dcalls;
+#endif
+static uint32_t g_dblocks, g_dmisses;
 static int g_hb_every = -1;   /* ISAAC_HEARTBEAT */
 static int g_watch_n = -1;    /* ISAAC_DISPATCH_WATCH */
 static uint32_t g_watch_va[8], g_watch_hits[8];
@@ -382,7 +389,7 @@ typedef struct { uint32_t va[2]; recomp_fn fn[2]; uint16_t id[2]; uint8_t next; 
 static dcache_set g_dcache[1u << DCACHE_BITS];
 /* Release 31 (Hog #3): L1/L2-friendly 64 KiB 2-way fast cache (no 84 KiB
  * g_dcount RMW on hot calls) + 8 KiB direct-mapped block re-entry cache for
- * recomp_run_pending continuations, paired with per-site monomorphic ICs. */
+ * recomp_run_pending continuations, paired with two-entry call-site ICs. */
 #define FCACHE_BITS 12           /* 4096 sets x 16 bytes = 64 KiB on wasm32 */
 typedef struct { uint32_t va[2]; recomp_fn fn[2]; } fcache_set;
 static fcache_set g_fcache[1u << FCACHE_BITS];
@@ -392,7 +399,10 @@ static bcache_ent g_bcache[1u << BCACHE_BITS];
 static int g_dfast;      /* 1 once the modes are read and none is on */
 static uint32_t g_dchits, g_dcmiss;
 static inline uint32_t dcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 16)) & ((1u << DCACHE_BITS) - 1u); }
-static inline uint32_t fcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 14)) & ((1u << FCACHE_BITS) - 1u); }
+/* gu-df007e2e: shifts 3/7 give 83,553 colliding pairs across 26,587
+ * entries (9,421 between non-16-byte-aligned entries), down from 84,946
+ * (9,869) with shifts 2/14. Worst set occupancy drops from 16 to 15. */
+static inline uint32_t fcache_slot(uint32_t va) { return ((va >> 3) ^ (va >> 7)) & ((1u << FCACHE_BITS) - 1u); }
 static inline uint32_t bcache_slot(uint32_t va) { return ((va >> 1) ^ (va >> 11)) & ((1u << BCACHE_BITS) - 1u); }
 static inline void dcache_fill(uint32_t va, uint16_t id, recomp_fn fn) {
   dcache_set *c = &g_dcache[dcache_slot(va)];
@@ -429,33 +439,36 @@ int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_v
   recomp_fn fn = NULL;
   if (__builtin_expect(c->va[0] == va, 1)) {
     fn = c->fn[0];
-  } else if (c->va[1] == va) {
-    fn = c->fn[1];
   } else {
-    uint32_t off = va - G_TEXT_LO;
-    if (__builtin_expect(off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO), 0)) return 0;
-    uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
-    if (__builtin_expect(id == 0xFFFFu, 0)) {
+    if (c->va[1] == va) {
+      fn = c->fn[1];
+    } else {
+      uint32_t off = va - G_TEXT_LO;
+      if (__builtin_expect(off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO), 0)) return 0;
+      uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
+      if (__builtin_expect(id == 0xFFFFu, 0)) {
 #if G_NBLOCK
-      bcache_ent *bc = &g_bcache[bcache_slot(va)];
-      if (__builtin_expect(bc->va == va, 1)) {
+        bcache_ent *bc = &g_bcache[bcache_slot(va)];
+        if (__builtin_expect(bc->va == va, 1)) {
+          g_reentry_eip = va;
+          bc->fn(cpu);
+          return 1;
+        }
+        if (!g_bindex) build_bindex();
+        uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+        if (oid == 0xFFFFFFFFu) return 0;
+        recomp_fn bfn = bfn_from_oid(oid);
+        bc->va = va; bc->fn = bfn;
         g_reentry_eip = va;
-        bc->fn(cpu);
+        bfn(cpu);
         return 1;
-      }
-      if (!g_bindex) build_bindex();
-      uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
-      if (oid == 0xFFFFFFFFu) return 0;
-      recomp_fn bfn = bfn_from_oid(oid);
-      bc->va = va; bc->fn = bfn;
-      g_reentry_eip = va;
-      bfn(cpu);
-      return 1;
 #else
-      return 0;
+        return 0;
 #endif
+      }
+      fn = g_dfn[id];
     }
-    fn = g_dfn[id];
+    /* Promote a second-way hit and install a new entry identically. */
     c->va[1] = c->va[0]; c->fn[1] = c->fn[0];
     c->va[0] = va;       c->fn[0] = fn;
   }
@@ -539,9 +552,7 @@ int isaac_lifted_dispatch(uint32_t va, CpuState *restrict cpu) {
   fn(cpu);
   return 1;
 }
-/* Monotonic progress signal for recomp_run_pending: unlike the RECOMP_VA
- * trace index this counts in every profile, including --fast, where the
- * trace is compiled out. */
+/* Monotonic progress signal for recomp_run_pending in every build. */
 uint32_t isaac_dispatch_calls(void) { return g_dcalls; }
 void isaac_dispatch_report(void) {
   fprintf(stderr, "[isaac][dispatch] %u dispatches (%u block re-entries, %u misses; cache %u hits / %u fills); hottest entries:\\n",

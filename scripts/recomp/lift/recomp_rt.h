@@ -321,11 +321,6 @@ static inline void recomp_bitop(uint8_t *dst, const uint8_t *a,
   static inline UTY recomp_rems##BITS(UTY a, UTY b) {                      \
     return b ? (UTY)((STY)a % (STY)b) : (UTY)0;                            \
   }                                                                        \
-  static inline uint32_t recomp_popcount##BITS(UTY a) {                    \
-    uint32_t n = 0;                                                        \
-    while (a) { n += (uint32_t)(a & 1u); a >>= 1; }                        \
-    return n;                                                              \
-  }                                                                        \
   static inline uint32_t recomp_lzcount##BITS(UTY a) {                     \
     uint32_t n = 0;                                                        \
     for (int i = BITS - 1; i >= 0; --i) {                                  \
@@ -339,6 +334,31 @@ RECOMP_DEF_INT(8, uint8_t, int8_t)
 RECOMP_DEF_INT(16, uint16_t, int16_t)
 RECOMP_DEF_INT(32, uint32_t, int32_t)
 RECOMP_DEF_INT(64, uint64_t, int64_t)
+
+/* Narrow explicitly before i32.popcnt, even when the input is a wide
+ * register. Keep all 64 bits for the distinct i64.popcnt operation. */
+static inline uint32_t recomp_popcount64(uint64_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+  return (uint32_t)__builtin_popcountll(a);
+#else
+  uint32_t n = 0;
+  while (a) { n += (uint32_t)(a & 1u); a >>= 1; }
+  return n;
+#endif
+}
+static inline uint32_t recomp_popcount32(uint32_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+  return (uint32_t)__builtin_popcount(a);
+#else
+  return recomp_popcount64(a);
+#endif
+}
+static inline uint32_t recomp_popcount16(uint32_t a) {
+  return recomp_popcount32((uint32_t)(uint16_t)a);
+}
+static inline uint32_t recomp_popcount8(uint32_t a) {
+  return recomp_popcount32((uint32_t)(uint8_t)a);
+}
 
 /* ---- float helpers (bit-pattern in, bit-pattern out) -------------- */
 
@@ -435,19 +455,25 @@ void recomp_call_indirect(struct CpuState *s, uint32_t target);
 void recomp_call_indirect_ic(struct CpuState *restrict s, uint32_t target,
                              uint32_t *va_slot, recomp_ic_fn *fn_slot);
 #if defined(RECOMP_CALL_IC) && RECOMP_CALL_IC && !defined(RECOMP_NO_IC)
-/* Per-call-site monomorphic inline cache (Release 31, Hog #3). Each lexical
- * call site gets its own 8-byte .bss slot (_rc_va, _rc_fn). Lifted entry hits
- * execute a direct call_indirect without entering host_trap.c or dispatch_tbl.c;
- * diagnostic modes leave _rc_va == 0 so every call takes the slow path. */
+/* Two lifted entries per hot call site (16 bytes on wasm32). Promote
+ * before invoking a hit or entering the host on a miss: either can call
+ * back into this site. Only the host can install a newly resolved entry.
+ * Zero is never a hit, including when diagnostics suppress both fills. */
 #define recomp_call_indirect(s, target)                                    \
   do {                                                                     \
-    static uint32_t _rc_va;                                                \
-    static recomp_ic_fn _rc_fn;                                            \
+    static uint32_t _rc_va0, _rc_va1;                                      \
+    static recomp_ic_fn _rc_fn0, _rc_fn1;                                  \
     uint32_t _rc_t = (uint32_t)(target);                                   \
-    if (__builtin_expect(_rc_t == _rc_va && _rc_t != 0u, 1)) {             \
-      _rc_fn((s));                                                         \
+    if (__builtin_expect(_rc_t == _rc_va0 && _rc_t != 0u, 1)) {            \
+      _rc_fn0((s));                                                        \
+    } else if (_rc_t == _rc_va1 && _rc_t != 0u) {                          \
+      recomp_ic_fn _rc_hit = _rc_fn1;                                      \
+      _rc_va1 = _rc_va0; _rc_fn1 = _rc_fn0;                                \
+      _rc_va0 = _rc_t; _rc_fn0 = _rc_hit;                                  \
+      _rc_hit((s));                                                        \
     } else {                                                               \
-      recomp_call_indirect_ic((s), _rc_t, &_rc_va, &_rc_fn);               \
+      _rc_va1 = _rc_va0; _rc_fn1 = _rc_fn0;                                \
+      recomp_call_indirect_ic((s), _rc_t, &_rc_va0, &_rc_fn0);             \
     }                                                                      \
   } while (0)
 #endif

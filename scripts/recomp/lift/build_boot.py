@@ -220,6 +220,33 @@ def py_cmd(*args):
     return [sys.executable, *args]
 
 
+def ensure_lua_archive(lib: Path, emcc: str, sjlj: str) -> bool:
+    """Only link a verified archive for this compiler, Lua tree and longjmp ABI."""
+    if str(HOST) not in sys.path:
+        sys.path.insert(0, str(HOST))
+    import lua_build as lua
+
+    inputs = lua.lua_inputs(emcc, sjlj, LUA_SRC)
+    if lua.lua_is_fresh(lib, inputs):
+        return True
+    print("lua  : rebuilding missing or stale %s (%s)" % (lib, sjlj))
+    if lib.parent != lua.build_dir(sjlj):
+        r = run(py_cmd(str(HOST / "lua_build.py"), "--build", "--sjlj", sjlj,
+                       "--out-dir", str(lib.parent)))
+    elif sjlj == "wasm":
+        r = run(py_cmd(str(HOST / "lua_build.py"), "--build", "--sjlj", "wasm"))
+    else:
+        r = run(py_cmd(str(HOST / "lua_build.py"), "--build"))
+    if r.returncode:
+        print(r.stdout, r.stderr)
+        return False
+    # The builder can extract a newly placed source tarball on first use.
+    if not lua.lua_is_fresh(lib, lua.lua_inputs(emcc, sjlj, LUA_SRC)):
+        print("lua  : invalid receipt after rebuild of %s" % lib)
+        return False
+    return True
+
+
 def main():
     ensure_emsdk_env()
     ap = argparse.ArgumentParser()
@@ -354,13 +381,7 @@ def main():
     if not any(lift_dir.glob("lifted_*.c")):
         print("no lifted_*.c in %s" % lift_dir)
         return 2
-    if args.web and not LUA_LIB.exists():
-        # the wasm-sjlj Lua is a half-minute build from the same source tree
-        print("lua  : building %s (setjmp/longjmp as Wasm EH, round 25)" % LUA_LIB)
-        r = run(py_cmd(str(HOST / "lua_build.py"), "--build", "--sjlj", "wasm"))
-        print("\n".join(((r.stdout or "") + (r.stderr or "")).splitlines()[-3:]))
-    if not LUA_LIB.exists():
-        print("liblua.a missing at %s -- run scripts/recomp/host/lua_build.py" % LUA_LIB)
+    if not ensure_lua_archive(LUA_LIB, emcc, "wasm" if args.web else "emscripten"):
         return 2
 
     # ---- source-level overrides of the generated C (idempotent) ----------

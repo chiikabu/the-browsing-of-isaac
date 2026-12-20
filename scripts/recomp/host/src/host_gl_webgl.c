@@ -156,7 +156,6 @@ int  isaac_gl_batch_bind_rb(uint32_t target, uint32_t name);
 int  isaac_gl_batch_fbo_tex2d(uint32_t target, uint32_t attach, uint32_t textarget, uint32_t tex, int32_t level);
 int  isaac_gl_batch_fbo_rb(uint32_t target, uint32_t attach, uint32_t rb_target, uint32_t rb);
 int  isaac_gl_batch_tex_parami(uint32_t target, uint32_t pname, int32_t param);
-int  isaac_gl_draw_canonical_quads(GLenum mode, uint32_t quads, GLenum type);
 void isaac_gl_fast_report(void);
 int  isaac_web_gl_ready(void);
 static inline int gl_check_mode(void);
@@ -475,8 +474,10 @@ static void web_present_readback(void) {
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
     isaac_present_js(g_present_buf, w, h);
 }
-void isaac_web_present(void) {
-    if (!isaac_web_gl_ready()) return;
+/* SwapBuffers also needs the time at the end of presentation. Reuse the
+ * post-readback sample unless we actually upload another texture. */
+double isaac_web_present(void) {
+    if (!isaac_web_gl_ready()) return emscripten_get_now();
     isaac_gl_flush_batch();
     ++g_present_count;
     /* Round 37 + Release 39: glGetError is a synchronous GPU-process IPC
@@ -498,12 +499,12 @@ void isaac_web_present(void) {
         isaac_gl_lazy_set_drip_hooks(web_lazy_drip_exec, isaac_device_memory_gb_js);
         drip_hooks_wired = 1;
     }
-    double t_frame = emscripten_get_now();
-    double dt_ms = g_prev_present_ms > 0.0 ? (t_frame - g_prev_present_ms) : 999.0;
     int idle_ok = isaac_preload_tick();
     isaac_gl_lazy_set_settled();
     web_present_readback();
-    g_prev_present_ms = emscripten_get_now();
+    double t_frame = emscripten_get_now();
+    double dt_ms = g_prev_present_ms > 0.0 ? (t_frame - g_prev_present_ms) : 999.0;
+    g_prev_present_ms = t_frame;
     {
         double rg_work = isaac_render_gate_update_ms() + isaac_render_gate_render_ms();
         double active_ms = (rg_work > 0.0) ? rg_work : dt_ms;
@@ -516,10 +517,13 @@ void isaac_web_present(void) {
         } else if (!frame_idle) {
             isaac_gl_lazy_drip(0.0);
         } else if (g_drip_idle_streak >= 2u) {
-            if (isaac_gl_lazy_drip(5.0 - active_ms))
+            if (isaac_gl_lazy_drip(5.0 - active_ms)) {
                 g_drip_cooldown = 1u;
+                return emscripten_get_now();
+            }
         }
     }
+    return g_prev_present_ms;
 }
 void isaac_web_gl_report(void) {
     isaac_log("[isaac][gl] web backend: %u GL calls, %u GL errors, %u frames presented",
@@ -1561,11 +1565,9 @@ void isaac_glw_uniform_mat_other(uint32_t utype, int32_t loc, const void *vals) 
     default: break;
     }
 }
-void isaac_glw_draw_canonical_quads(uint32_t mode, uint32_t quads, uint32_t type, uint32_t fallback_ibo_va) {
+void isaac_glw_before_quad_draw(void) {
     ++g_gl_calls;
     lazy_before_draw();
-    if (!isaac_gl_draw_canonical_quads((GLenum)mode, quads, (GLenum)type))
-        isaac_gl_draw_elements((GLenum)mode, (GLsizei)(quads * 6u), (GLenum)type, fallback_ibo_va);
 }
 
 #endif /* ISAAC_WEB */

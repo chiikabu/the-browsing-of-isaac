@@ -33,6 +33,11 @@ static int fastpath_mode(void) {          /* 0 = lifted only, 1 = host, 2 = veri
 }
 int isaac_fastpath_mode(void) { return fastpath_mode(); }
 
+/* Both ends can be guest addresses with a host allocation in between. */
+static inline int fast_guest_ok(uint32_t va, uint32_t n) {
+    return va >= 0x1000u && n <= UINT32_MAX - va && isaac_is_guest_range(va, n);
+}
+
 /* Round 49: stb_vorbis's imdct_step3_inner_r_loop (0x00aa3270), the inner
  * butterfly of the inverse MDCT the engine runs for every 64 KB music chunk
  * (two streams) and every sound effect it decodes. The 6x profile put the
@@ -330,28 +335,23 @@ static void imdct_ld654_loop(int cnt, float *e, int i_off, const float *A, int b
 int isaac_fast_inverse_mdct_ok(uint32_t buf_va, uint32_t n, uint32_t f_va, uint32_t bt) {
     uint32_t n2, n4, n8, a, b, c, br;
     if (n < 64u || n > IMDCT_MAX_N || (n & (n - 1u)) || bt > 1u) return 0;
-    if (!isaac_is_guest_va(f_va) || !isaac_is_guest_va(f_va + 0x460u + bt * 4u + 3u)) return 0;
+    if (!fast_guest_ok(f_va, 0x464u + bt * 4u)) return 0;
     n2 = n >> 1; n4 = n >> 2; n8 = n >> 3;
     {   /* alloc_buffer installed: the scratch is guest memory at temp_offset - n2*4 */
         uint32_t ab = *(const uint32_t *)isaac_g(f_va + 0x60u);
         if (ab) {
             int32_t so = *(const int32_t *)isaac_g(f_va + 0x68u), to = *(const int32_t *)isaac_g(f_va + 0x6cu);
-            int32_t off = to - (int32_t)(n2 * 4u);
-            if (off < so) return 0;                                       /* the original would crash here */
-            if (!isaac_is_guest_va(ab + (uint32_t)off) || !isaac_is_guest_va(ab + (uint32_t)off + n2 * 4u - 1u)) return 0;
+            int64_t off = (int64_t)to - n2 * 4u;
+            if (off < so || off < 0 || !fast_guest_ok(ab, (uint32_t)to)) return 0;
         }
     }
     a = *(const uint32_t *)isaac_g(f_va + 0x43cu + bt * 4u);
     b = *(const uint32_t *)isaac_g(f_va + 0x444u + bt * 4u);
     c = *(const uint32_t *)isaac_g(f_va + 0x44cu + bt * 4u);
     br = *(const uint32_t *)isaac_g(f_va + 0x45cu + bt * 4u);
-    if (!buf_va || !a || !b || !c || !br) return 0;
-    if (!isaac_is_guest_va(buf_va) || !isaac_is_guest_va(buf_va + n * 4u - 1u)) return 0;
-    if (!isaac_is_guest_va(a) || !isaac_is_guest_va(a + n2 * 4u - 1u)) return 0;
-    if (!isaac_is_guest_va(b) || !isaac_is_guest_va(b + n2 * 4u - 1u)) return 0;
-    if (!isaac_is_guest_va(c) || !isaac_is_guest_va(c + n4 * 4u - 1u)) return 0;
-    if (!isaac_is_guest_va(br) || !isaac_is_guest_va(br + n8 * 2u - 1u)) return 0;
-    return 1;
+    return fast_guest_ok(buf_va, n * 4u) && fast_guest_ok(a, n2 * 4u)
+        && fast_guest_ok(b, n2 * 4u) && fast_guest_ok(c, n4 * 4u)
+        && fast_guest_ok(br, n8 * 2u);
 }
 
 void isaac_fast_inverse_mdct(uint32_t buf_va, uint32_t n_u, uint32_t f_va, uint32_t bt) {
@@ -637,10 +637,20 @@ void isaac_fast_imdct_r_loop_range(uint32_t lim, uint32_t e_va, uint32_t d0, uin
 int isaac_fast_imdct_r_loop_ok(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off,
                                uint32_t a_va, uint32_t k1, uint32_t *lo, uint32_t *len) {
     int n = (int)lim >> 2;
-    if (n <= 0) return 0;
+    if (n <= 0 || lim > IMDCT_MAX_N || k1 > IMDCT_MAX_N) return 0;
+    /* Check both runs in 64-bit so 32-bit pointer wrap cannot alias into guest memory. */
+    int64_t e2_64 = (int64_t)(uint64_t)e_va + ((int64_t)(int32_t)d0 + (int64_t)(int32_t)k_off) * 4;
+    int64_t e0_64 = e2_64 - (int64_t)(int32_t)k_off * 4 - 8;
+    int64_t lo0_64 = e0_64 - (int64_t)(8 * n - 3) * 4, hi0_64 = e0_64 + 12;
+    int64_t lo2_64 = e2_64 - (int64_t)(8 * n - 1) * 4, hi2_64 = e2_64 + 4;
+    if (lo0_64 < 0x1000 || hi0_64 > (int64_t)UINT32_MAX + 1 || hi0_64 <= lo0_64) return 0;
+    if (lo2_64 < 0x1000 || hi2_64 > (int64_t)UINT32_MAX + 1 || hi2_64 <= lo2_64) return 0;
+    if (!fast_guest_ok((uint32_t)lo0_64, (uint32_t)(hi0_64 - lo0_64))) return 0;
+    if (!fast_guest_ok((uint32_t)lo2_64, (uint32_t)(hi2_64 - lo2_64))) return 0;
     isaac_fast_imdct_r_loop_range(lim, e_va, d0, k_off, lo, len);
-    if (!*len || !isaac_is_guest_va(*lo) || !isaac_is_guest_va(*lo + *len - 1u)) return 0;
-    if (!isaac_is_guest_va(a_va) || !isaac_is_guest_va(a_va + ((uint32_t)(4 * n - 1) * k1 + 1u) * 4u)) return 0;
+    if (!*len || !fast_guest_ok(*lo, *len)) return 0;
+    uint64_t a_bytes = ((uint64_t)(uint32_t)(4 * n - 1) * (uint64_t)k1 + 2u) * 4u;
+    if (a_bytes > UINT32_MAX || !fast_guest_ok(a_va, (uint32_t)a_bytes)) return 0;
     return 1;
 }
 
@@ -650,11 +660,12 @@ int isaac_fast_imdct_r_loop_ok(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_
  * byte, as libpng passes them; filter 0..4 per the PNG spec. */
 void isaac_fast_unfilter(uint32_t row_info_va, uint32_t row_va, uint32_t prev_va,
                          uint32_t filter) {
+    if (!fast_guest_ok(row_info_va, 12u)) return;
     uint32_t rowbytes = isaac_r32(row_info_va + 4u);
     uint32_t bpp = (uint32_t)(*(const uint8_t *)isaac_g(row_info_va + 0xbu) + 7u) >> 3;
-    if (!rowbytes || !isaac_is_guest_va(row_va + rowbytes - 1u)) return;
+    if (!rowbytes || !fast_guest_ok(row_va, rowbytes)) return;
     uint8_t *row = (uint8_t *)isaac_g(row_va);
-    const uint8_t *prev = (prev_va && isaac_is_guest_va(prev_va + rowbytes - 1u))
+    const uint8_t *prev = fast_guest_ok(prev_va, rowbytes)
                               ? (const uint8_t *)isaac_g(prev_va) : NULL;
     uint32_t i;
     switch (filter) {
@@ -689,7 +700,7 @@ void isaac_fast_unfilter(uint32_t row_info_va, uint32_t row_va, uint32_t prev_va
 /* zlib adler32(adler, buf, len): RFC 1950, BASE 65521, NMAX 5552. */
 uint32_t isaac_fast_adler32(uint32_t adler, uint32_t buf_va, uint32_t len) {
     if (!buf_va) return 1u;
-    if (len && !isaac_is_guest_va(buf_va + len - 1u)) return adler;
+    if (len && !fast_guest_ok(buf_va, len)) return adler;
     const uint8_t *p = (const uint8_t *)isaac_g(buf_va);
     uint32_t s1 = adler & 0xffffu, s2 = adler >> 16;
     while (len) {
@@ -712,8 +723,8 @@ void isaac_premultiply_census(uint64_t *pixels, uint64_t *opaque4, uint64_t *cle
     if (clear4) *clear4 = g_pm_clear4; if (mixed4) *mixed4 = g_pm_mixed4;
 }
 void isaac_fast_premultiply(uint32_t pixels_va, uint32_t count, uint32_t table_va) {
-    if (!count || !isaac_is_guest_va(pixels_va + count * 4u - 1u) ||
-        !isaac_is_guest_va(table_va + 0xffffu)) return;
+    if (!count || count > UINT32_MAX / 4u || !fast_guest_ok(pixels_va, count * 4u)
+        || !fast_guest_ok(table_va, 0x10000u)) return;
     uint8_t *p = (uint8_t *)isaac_g(pixels_va);
     const uint8_t *t = (const uint8_t *)isaac_g(table_va);
     uint32_t i = 0;
@@ -750,7 +761,8 @@ void isaac_fast_premultiply(uint32_t pixels_va, uint32_t count, uint32_t table_v
 
 /* Verify-mode support: compare a guest range against a host snapshot. */
 int isaac_fast_verify_equal(const void *snapshot, uint32_t va, uint32_t len) {
-    if (!isaac_is_guest_va(va + len - 1u)) return 1;
+    if (!len) return 1;
+    if (!fast_guest_ok(va, len)) return 0;
     return memcmp(snapshot, isaac_g(va), len) == 0;
 }
 
@@ -1002,11 +1014,15 @@ int isaac_fast_mutex_free(uint32_t mutex) {
 }
 /* The refcount handles reach their (embedded) mutex through its vtable, +0xc
  * Lock and +0x10 Unlock; the host stands in for the engine's own pair only. */
-int isaac_fast_mutex_std(uint32_t mutex) {
-    if (!isaac_fast_mutex_free(mutex)) return 0;
+static inline uint32_t mutex_standard_cs(uint32_t mutex) {
+    uint32_t cs = mutex_cs(mutex);
+    if (!cs || isaac_r8(cs + 0x18u)) return 0;
     uint32_t vt = isaac_r32(mutex);
-    if (!isaac_is_guest_va(vt) || !isaac_fast_guest_range(vt, 0x14u)) return 0;
-    return isaac_r32(vt + 0xcu) == 0x00a157f0u && isaac_r32(vt + 0x10u) == 0x00a159a0u;
+    if (!fast_guest_ok(vt, 0x14u)) return 0;
+    return isaac_r32(vt + 0xcu) == 0x00a157f0u && isaac_r32(vt + 0x10u) == 0x00a159a0u ? cs : 0u;
+}
+int isaac_fast_mutex_std(uint32_t mutex) {
+    return mutex_standard_cs(mutex) != 0u;
 }
 extern void isaac_threads_note_cs(uint32_t cs);          /* host_shims_module.c */
 void isaac_fast_mutex_take(uint32_t mutex) {             /* Lock(INFINITE), uncontended */
@@ -1575,7 +1591,7 @@ common_exit:
 int isaac_fast_vorbis_bitrev_ok(uint32_t init_va, uint32_t x_va) {
     uint32_t n, half, trig, bitrev, k, entries;
     static int reported;
-    if (!isaac_is_guest_va(init_va) || !isaac_is_guest_va(init_va + 0x13u)) return 0;
+    if (!fast_guest_ok(init_va, 0x14u)) return 0;
     n = isaac_r32(init_va);
     trig = isaac_r32(init_va + 0x08u);
     bitrev = isaac_r32(init_va + 0x0cu);
@@ -1583,9 +1599,8 @@ int isaac_fast_vorbis_bitrev_ok(uint32_t init_va, uint32_t x_va) {
     if (n < 64u || n > 8192u || (n & (n - 1u)) != 0u) goto bad;
     half = n >> 1;
     entries = n >> 2;                       /* bitrev holds n/4 ints */
-    if (!isaac_is_guest_va(x_va) || !isaac_is_guest_va(x_va + n * 4u - 1u)) goto bad;
-    if (!isaac_is_guest_va(trig) || !isaac_is_guest_va(trig + n * 4u - 1u)) goto bad;
-    if (!isaac_is_guest_va(bitrev) || !isaac_is_guest_va(bitrev + entries * 4u - 1u)) goto bad;
+    if (!fast_guest_ok(x_va, n * 4u) || !fast_guest_ok(trig, n * 4u)
+        || !fast_guest_ok(bitrev, entries * 4u)) goto bad;
     /* and every index it will actually use has to land inside x[0..n) */
     for (k = 0; k < entries; k++) {
         int32_t idx = (int32_t)isaac_r32(bitrev + k * 4u);
@@ -1620,8 +1635,7 @@ bad:
  * on the game's own data, which is how this is checked rather than argued.
  */
 int isaac_fast_quad_copy_ok(uint32_t self_va, uint32_t src_va) {
-    if (!isaac_is_guest_va(self_va) || !isaac_is_guest_va(self_va + 111u)) return 0;
-    if (!isaac_is_guest_va(src_va) || !isaac_is_guest_va(src_va + 111u)) return 0;
+    if (!fast_guest_ok(self_va, 112u) || !fast_guest_ok(src_va, 112u)) return 0;
     return 1;
 }
 
@@ -1633,8 +1647,7 @@ void isaac_fast_quad_copy(uint32_t self_va, uint32_t src_va) {
  * render both call. thiscall, source on the stack, ret 4, EAX = this.
  * Two movups, one movq, one dword: 16+16+8+4. Nothing else is touched. */
 int isaac_fast_copy44_ok(uint32_t self_va, uint32_t src_va) {
-    if (!isaac_is_guest_va(self_va) || !isaac_is_guest_va(self_va + 43u)) return 0;
-    if (!isaac_is_guest_va(src_va) || !isaac_is_guest_va(src_va + 43u)) return 0;
+    if (!fast_guest_ok(self_va, 44u) || !fast_guest_ok(src_va, 44u)) return 0;
     return 1;
 }
 
@@ -1648,8 +1661,7 @@ void isaac_fast_copy44(uint32_t self_va, uint32_t src_va) {
  * 0x00a112a0's 24 callers are all in the room render; 0x00a11210 is the
  * per-quad call inside the vertex packer. */
 int isaac_fast_copy36_ok(uint32_t self_va, uint32_t src_va) {
-    if (!isaac_is_guest_va(self_va) || !isaac_is_guest_va(self_va + 35u)) return 0;
-    if (!isaac_is_guest_va(src_va) || !isaac_is_guest_va(src_va + 35u)) return 0;
+    if (!fast_guest_ok(self_va, 36u) || !fast_guest_ok(src_va, 36u)) return 0;
     return 1;
 }
 
@@ -1685,16 +1697,20 @@ typedef struct {
 /* The original writes its dead stack frame and temporarily changes FS:[0].
  * Do not skip those writes when they could change an input read. The lookup's
  * last PUSH reaches aligned EBP-0x64; no other callee runs on this exit. */
-static int uniform_frame(const CpuState *s, UniformFrame *f) {
-    if (s->ESP < 0x1080u || !isaac_fast_guest_range(s->ESP, 20u)
-        || s->FS_OFFSET < 0x1000u || !isaac_fast_guest_range(s->FS_OFFSET, 4u))
+static int uniform_frame_at(uint32_t esp, uint32_t seh, UniformFrame *f) {
+    if (esp < 0x1080u || !isaac_fast_guest_range(esp, 20u)
+        || seh < 0x1000u || !isaac_fast_guest_range(seh, 4u))
         return 0;
-    f->lo = ((s->ESP - 12u) & ~7u) - 0x64u;
-    f->hi = s->ESP;
-    f->seh = s->FS_OFFSET;
-    return !(f->seh < s->ESP + 20u && f->seh + 4u > f->lo)
+    f->lo = ((esp - 12u) & ~7u) - 0x64u;
+    f->hi = esp;
+    f->seh = seh;
+    return !(f->seh < esp + 20u && f->seh + 4u > f->lo)
         && !(f->seh < 0x00bf93b8u && f->seh + 4u > 0x00bf93b4u)
         && !(f->lo < 0x00bf93b8u && f->hi > 0x00bf93b4u);
+}
+
+static int uniform_frame(const CpuState *s, UniformFrame *f) {
+    return uniform_frame_at(s->ESP, s->FS_OFFSET, f);
 }
 
 static int uniform_range(uint32_t va, uint32_t len, const UniformFrame *f) {
@@ -1731,6 +1747,19 @@ typedef struct {
 } UniformCacheEntry;
 static UniformCacheEntry g_su_cache[256];
 
+/* Both spans are checked by the caller. Two possibly overlapping loads
+ * include the final byte without reading past a name or a vec3. */
+static inline __attribute__((always_inline)) int uniform_same_bytes(uint32_t a, uint32_t b, uint32_t n) {
+    if (n >= 8u && n <= 16u) {
+        uint64_t x, y, u, v;
+        memcpy(&x, isaac_g(a), 8u); memcpy(&y, isaac_g(b), 8u);
+        memcpy(&u, isaac_g(a + n - 8u), 8u); memcpy(&v, isaac_g(b + n - 8u), 8u);
+        return ((x ^ y) | (u ^ v)) == 0u;
+    }
+    if (n == 4u) return uniform_r32(a) == uniform_r32(b);
+    return memcmp(isaac_g(a), isaac_g(b), n) == 0;
+}
+
 static int uniform_cached_match(const UniformCacheEntry *e, const UniformFrame *f,
                                 int name_in_rdata) {
     const uint32_t slot = e->slot_va, name = e->name;
@@ -1741,7 +1770,7 @@ static int uniform_cached_match(const UniformCacheEntry *e, const UniformFrame *
     /* Recheck both spans, including the NUL, even at reused addresses.
      * Longer strings take the full bounded lookup below. */
     if (!n || n > 64u || !uniform_range(name, n, f) || isaac_r8(name + n - 1u)) return 0;
-    if (sn != name && (!uniform_range(sn, n, f) || memcmp(isaac_g(name), isaac_g(sn), n))) return 0;
+    if (sn != name && (!uniform_range(sn, n, f) || !uniform_same_bytes(name, sn, n))) return 0;
     if (slot == e->vec_beg) return 1;
 
     /* An earlier row could have become the first active match in place.
@@ -1763,6 +1792,9 @@ static int uniform_cached_match(const UniformCacheEntry *e, const UniformFrame *
         uint64_t other;
         memcpy(&other, isaac_g(prev), 8u);
         if (((other ^ prefix) & mask) == 0u) {
+            /* Even an inactive duplicate must be readable up to the
+             * incoming terminator. It cannot shadow the cached match. */
+            if (n <= limit - prev && uniform_r32(p + 4u) != 1u) continue;
             if (zeros || n <= 8u || n > limit - prev
                 || uniform_name_equal(name + 8u, n - 8u, prev + 8u, n - 8u) != 0) return 0;
         }
@@ -1821,6 +1853,15 @@ static uint32_t uniform_find_slot(uint32_t shader, uint32_t name, uint32_t begin
     return 0;
 }
 
+static inline uint32_t uniform_latest(uint32_t slot, uint32_t size, const UniformFrame *f) {
+    uint32_t versions = uniform_r32(slot + 12u);
+    uint32_t vend = uniform_r32(slot + 16u);
+    if (vend <= versions || (vend - versions) % 4u
+        || !uniform_range(versions, vend - versions, f)) return 0;
+    uint32_t latest = uniform_r32(vend - 4u);
+    return uniform_range(latest, size, f) ? latest : 0u;
+}
+
 int isaac_fast_shader_uniform(CpuState *s) {
     UniformFrame f;
     if (!uniform_frame(s, &f) || !uniform_range(s->ECX, 0x4cu, &f)) return 0;
@@ -1834,12 +1875,8 @@ int isaac_fast_shader_uniform(CpuState *s) {
         || !uniform_range(begin, end - begin, &f)) return 0;
     uint32_t slot = uniform_find_slot(s->ECX, name, begin, end, &f);
     if (!slot) return 0;
-    uint32_t versions = uniform_r32(slot + 12u);
-    uint32_t vend = uniform_r32(slot + 16u);
-    if (vend <= versions || (vend - versions) % 4u
-        || !uniform_range(versions, vend - versions, &f)) return 0;
-    uint32_t latest = uniform_r32(vend - 4u);
-    if (!uniform_range(latest, size, &f)) return 0;
+    uint32_t latest = uniform_latest(slot, size, &f);
+    if (!latest) return 0;
     const uint8_t *lp = (const uint8_t *)isaac_g(latest);
     const uint8_t *dp = (const uint8_t *)isaac_g(data);
     if (size == 4u) {
@@ -1866,6 +1903,177 @@ int isaac_fast_shader_uniform(CpuState *s) {
     s->PF = s->ZF = 1u;
     s->EIP = uniform_r32(s->ESP);
     s->ESP += 20u;
+    return 1;
+}
+
+/* 0x00683060. The first three keys are always submitted, the last two
+ * only with color. Only cache vectors filled entirely by distinct active
+ * requested keys. In such a vector a duplicate would necessarily displace a
+ * required key. Extra rows (including inactive rows) always get the ordered
+ * search, since they could become the first match without a vector resize. */
+enum { U_TEXTURE, U_PIXEL, U_CLIP, U_OFFSET, U_COLOR, U_COUNT };
+typedef struct {
+    uint32_t shader, begin, end, count, slot_off[U_COUNT];
+} UniformBatchLayout;
+static UniformBatchLayout g_uniform_batch[32];
+
+static inline uint64_t uniform_word(const void *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+/* Callers check the spans up front. Include the terminator, even for the
+ * live PE literals. Each comparison stays inside the checked span. */
+static inline int uniform_key12(const char *p, const char *key) {
+    uint32_t a, b;
+    memcpy(&a, p + 8, 4);
+    memcpy(&b, key + 8, 4);
+    return uniform_word(p) == uniform_word(key) && a == b;
+}
+
+static inline __attribute__((always_inline)) int uniform_key(const char *p, unsigned id) {
+    switch (id) {
+    case U_TEXTURE: return uniform_key12(p, "TextureSize");
+    case U_PIXEL:   return uniform_word(p) == uniform_word("PixelationAmount")
+                        && uniform_word(p + 8) == uniform_word("onAmount") && !p[16];
+    case U_CLIP:    return uniform_word(p) == uniform_word("ClipPlane") && p[8] == 'e' && !p[9];
+    case U_OFFSET:  return uniform_key12(p, "ColorOffset");
+    case U_COLOR:   return uniform_word(p) == uniform_word("Colorize") && !p[8];
+    default:        return 0;
+    }
+}
+
+/* Most names, versions and payloads live below both the skipped stack and
+ * FS:[0]. For higher addresses keep the full alias and overflow checks. */
+static inline __attribute__((always_inline)) int uniform_batch_value(
+        uint32_t slot, unsigned id, uint32_t esp, uint32_t color,
+        uint32_t limit, const UniformFrame *f) {
+    static const uint8_t widths[U_COUNT] = {8, 4, 12, 12, 16};
+    static const uint8_t offsets[U_COUNT] = {16, 24, 28, 32, 16};
+    uint32_t width = widths[id], data = (id < U_OFFSET ? esp : color) + offsets[id];
+    uint32_t begin = uniform_r32(slot + 12u), end = uniform_r32(slot + 16u);
+    uint32_t latest;
+    if (begin >= 0x1000u && end > begin && end <= limit && !((end - begin) & 3u)) {
+        latest = uniform_r32(end - 4u);
+        if (latest < 0x1000u || (latest > limit - width && !uniform_range(latest, width, f))) return 0;
+    } else {
+        latest = uniform_latest(slot, width, f);
+        if (!latest) return 0;
+    }
+    return uniform_same_bytes(latest, data, width);
+}
+
+/* A cache miss also covers a shader reused at the same address and a
+ * permutation of the rows in place. Do not publish a partial layout. */
+static int uniform_batch_scan(UniformBatchLayout *entry, uint32_t shader, uint32_t begin,
+                              uint32_t end, unsigned count, uint32_t esp, uint32_t color,
+                              uint32_t limit, const UniformFrame *f) {
+    UniformBatchLayout next = {shader, begin, end, count, {0}};
+    unsigned need = (1u << count) - 1u;
+    for (uint32_t slot = begin; slot < end; slot += 24u) {
+        uint32_t name = uniform_r32(slot);
+        /* The PE reads names before testing the active flag. */
+        if ((name < 0x1000u || name > limit - 17u) && !uniform_range(name, 17u, f)) return 0;
+        if (uniform_r32(slot + 4u) != 1u) continue;
+        const char *p = isaac_g(name);
+        unsigned id;
+        switch (p[0]) {
+        case 'T': id = U_TEXTURE; break;
+        case 'P': id = U_PIXEL; break;
+        case 'C':
+            id = p[1] == 'l' ? U_CLIP : p[5] == 'i' ? U_COLOR : U_OFFSET;
+            break;
+        default: continue;
+        }
+        if (!(need & (1u << id)) || !uniform_key(p, id)) continue;
+        if (!uniform_batch_value(slot, id, esp, color, limit, f)) return 0;
+        next.slot_off[id] = slot - begin;
+        need &= ~(1u << id);
+        if (!need) {
+            if (end - begin == count * 24u) *entry = next;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The cached offsets form a permutation of the entire vector. Revalidate
+ * each name, active flag, latest version and payload. Never cache guest
+ * pointers to names, version lists or data. A changed key needs a rescan. */
+static inline __attribute__((always_inline)) int uniform_batch_row(
+        const UniformBatchLayout *entry, unsigned id, uint32_t esp, uint32_t color,
+        uint32_t limit, const UniformFrame *f) {
+    uint32_t slot = entry->begin + entry->slot_off[id];
+    uint32_t name = uniform_r32(slot);
+    if (uniform_r32(slot + 4u) != 1u) return 0;
+    if ((name < 0x1000u || name > limit - 17u) && !uniform_range(name, 17u, f)) return 0;
+    if (!uniform_key(isaac_g(name), id)) return -1;
+    return uniform_batch_value(slot, id, esp, color, limit, f);
+}
+
+/* In the van-heavy trace TextureSize changed in 7355 of 7811 changed
+ * batches. Keep each width constant and test the common rejects first. */
+static int uniform_batch_cached(const UniformBatchLayout *entry, uint32_t esp, uint32_t color,
+                                uint32_t limit, const UniformFrame *f) {
+    int r = uniform_batch_row(entry, U_TEXTURE, esp, color, limit, f);
+    if (r == 1 && entry->count == 5u) {
+        r = uniform_batch_row(entry, U_OFFSET, esp, color, limit, f);
+        if (r == 1) r = uniform_batch_row(entry, U_COLOR, esp, color, limit, f);
+    }
+    if (r == 1) r = uniform_batch_row(entry, U_PIXEL, esp, color, limit, f);
+    if (r == 1) r = uniform_batch_row(entry, U_CLIP, esp, color, limit, f);
+    return r;
+}
+
+int isaac_fast_683060_uniforms(CpuState *s, uint32_t esp, uint32_t shader,
+                               uint32_t color, uint32_t with_color) {
+    if (esp < 0x1094u) return 0;
+    UniformFrame f = {((esp - 32u) & ~7u) - 0x64u, esp, s->FS_OFFSET};
+    const int colors = (with_color & 0xffu) != 0u;
+    /* All setters use the same ESP. Exclude the five pushes, the aligned
+     * callee frame and the temporary exception chain from every input. */
+    if (!fast_guest_ok(f.lo, esp - f.lo + 64u) || !fast_guest_ok(f.seh, 4u)
+        || (f.seh < esp + 64u && f.seh + 4u > f.lo)
+        || !uniform_range(shader, 0x4cu, &f)) return 0;
+    uint32_t begin = uniform_r32(shader + 0x34u), end = uniform_r32(shader + 0x38u);
+    if (end <= begin || !uniform_range(begin, end - begin, &f)) return 0;
+    uint32_t limit = f.lo < f.seh ? f.lo : f.seh;
+    if (limit > ISAAC_GUEST_LIMIT_VA) limit = ISAAC_GUEST_LIMIT_VA;
+    unsigned count = colors ? 5u : 3u;
+    unsigned hash = (((shader >> 3) ^ (shader >> 12)) & 15u) * 2u + colors;
+    UniformBatchLayout *entry = &g_uniform_batch[hash];
+    if (colors && !uniform_range(color, 44u, &f)) return 0;
+    int matched = -1;
+    if (entry->shader == shader && entry->begin == begin && entry->end == end && entry->count == count)
+        matched = uniform_batch_cached(entry, esp, color, limit, &f);
+    if (!matched) return 0;
+    if (matched < 0 && ((end - begin) % 24u ||
+        !uniform_batch_scan(entry, shader, begin, end, count, esp, color, limit, &f))) return 0;
+
+    /* Defer the live literal checks until the batch can actually succeed. */
+    if (!uniform_range(0x00bf93b4u, 4u, &f) || !uniform_range(0x00b65040u, 0x6cdu, &f)
+        || !uniform_key(isaac_g(0x00b656f0u), U_TEXTURE)
+        || !uniform_key(isaac_g(0x00b656fcu), U_PIXEL)
+        || !uniform_key(isaac_g(0x00b655d8u), U_CLIP)
+        || (colors && (!uniform_key(isaac_g(0x00b650a0u), U_COLOR)
+                   || !uniform_key(isaac_g(0x00b65040u), U_OFFSET)))) return 0;
+
+    /* Rebuild the last call's five pushes and its return state. The lifted
+     * tail retains the virtual call, release callback and SEH cleanup. */
+    uint32_t cookie = uniform_r32(0x00bf93b4u) ^ ((esp - 32u) & ~7u);
+    uint32_t args[] = {0x00683175u, 0x00b655d8u, 10u, esp + 0x1cu, cookie};
+    memcpy(isaac_g(esp - 20u), args, sizeof args);
+    s->ESP = esp;
+    s->EBP = esp + 60u;
+    s->ESI = shader;
+    s->EDI = color;
+    s->EAX = uniform_r32(esp + 0x24u);
+    s->ECX = cookie;
+    s->EDX = esp + 0x28u;
+    s->EIP = 0x00683175u;
+    s->CF = s->AF = s->SF = s->OF = 0u;
+    s->PF = s->ZF = 1u;
     return 1;
 }
 
@@ -1907,18 +2115,22 @@ static int uniform_capture_vector(uint8_t *out, size_t *used, uint32_t begin,
         && uniform_capture(out, used, begin, end - begin, f);
 }
 
-static int uniform_snapshot_walk(const CpuState *s, uint8_t *out, size_t *used) {
+static int uniform_snapshot_walk(const CpuState *s, uint8_t *out, size_t *used, int batch) {
     UniformFrame f;
-    if (!uniform_frame(s, &f) || !uniform_capture(out, used, s->ECX, 0x4cu, &f)
-        || !uniform_capture(out, used, s->ESP, 20u, &f)
+    if (!uniform_frame(s, &f)) return 0;
+    if (batch) f.hi += 20u; /* Exclude the five pushes from the live graph. */
+    if (!uniform_capture(out, used, s->ECX, 0x4cu, &f)
         || !uniform_capture(out, used, 0x00bf93b4u, 4u, &f)) return 0;
     /* FS:[0] is restored on return, but cannot pass the input-alias guard. */
     UniformFrame no_seh = f;
     no_seh.seh = 0u;
-    if (!uniform_capture(out, used, s->FS_OFFSET, 4u, &no_seh)
-        || !uniform_capture_name(out, used, uniform_r32(s->ESP + 4u), &f)
-        || !uniform_capture(out, used, uniform_r32(s->ESP + 12u),
-                            uniform_size(uniform_r32(s->ESP + 8u)), &f)) return 0;
+    if (!uniform_capture(out, used, s->FS_OFFSET, 4u, &no_seh)) return 0;
+    if (batch) {
+        if (!uniform_capture(out, used, s->ESP + 36u, 24u, &f)) return 0;
+    } else if (!uniform_capture(out, used, s->ESP, 20u, &f)
+               || !uniform_capture_name(out, used, uniform_r32(s->ESP + 4u), &f)
+               || !uniform_capture(out, used, uniform_r32(s->ESP + 12u),
+                                   uniform_size(uniform_r32(s->ESP + 8u)), &f)) return 0;
     uint32_t begin = uniform_r32(s->ECX + 0x34u), end = uniform_r32(s->ECX + 0x38u);
     if (!uniform_capture_vector(out, used, begin, end, 24u, &f)
         || !uniform_capture_vector(out, used, uniform_r32(s->ECX + 0x40u),
@@ -1938,19 +2150,23 @@ static int uniform_snapshot_walk(const CpuState *s, uint8_t *out, size_t *used) 
     return 1;
 }
 
-void *isaac_fast_shader_uniform_snapshot(const CpuState *s) {
+static UniformSnapshot *uniform_snapshot(const CpuState *s, int batch) {
     size_t bytes = 0u;
-    if (!uniform_snapshot_walk(s, NULL, &bytes) || bytes > SIZE_MAX - sizeof(UniformSnapshot))
+    if (!uniform_snapshot_walk(s, NULL, &bytes, batch) || bytes > SIZE_MAX - sizeof(UniformSnapshot))
         return NULL;
     UniformSnapshot *snapshot = malloc(sizeof(*snapshot) + bytes);
     if (!snapshot) return NULL;
     snapshot->bytes = bytes;
     bytes = 0u;
-    if (!uniform_snapshot_walk(s, snapshot->records, &bytes)) {
+    if (!uniform_snapshot_walk(s, snapshot->records, &bytes, batch)) {
         free(snapshot);
         return NULL;
     }
     return snapshot;
+}
+
+void *isaac_fast_shader_uniform_snapshot(const CpuState *s) {
+    return uniform_snapshot(s, 0);
 }
 
 int isaac_fast_shader_uniform_verify(const void *saved, int restore) {
@@ -1967,6 +2183,53 @@ int isaac_fast_shader_uniform_verify(const void *saved, int restore) {
         p += 8u + len;
     }
     return equal;
+}
+
+/* Mode 2 takes its baseline before trying the batch. Restore the five
+ * pushes, run the original calls (including each setter's own verifier),
+ * then compare at 0x683175 before the first virtual call can change state. */
+typedef struct {
+    UniformSnapshot *graph;
+    CpuState cpu;
+    uint32_t pushes[5];
+} UniformBatchCheck;
+
+void *isaac_fast_683060_predict(const CpuState *s, uint32_t esp, uint32_t shader,
+                               uint32_t color, uint32_t with_color) {
+    if (esp < 20u || !fast_guest_ok(esp - 20u, 84u)) return NULL;
+    CpuState entry = *s;
+    entry.ESP = esp - 20u;
+    entry.ECX = shader;
+    UniformSnapshot *graph = uniform_snapshot(&entry, 1);
+    if (!graph) return NULL;
+    uint32_t saved[5];
+    memcpy(saved, isaac_g(entry.ESP), sizeof saved);
+    CpuState host = *s;
+    int handled = isaac_fast_683060_uniforms(&host, esp, shader, color, with_color);
+    UniformBatchCheck *check = handled ? malloc(sizeof(*check)) : NULL;
+    if (check) {
+        check->graph = graph;
+        check->cpu = host;
+        memcpy(check->pushes, isaac_g(entry.ESP), sizeof saved);
+    }
+    if (!handled && (memcmp(&host, s, sizeof host) || memcmp(saved, isaac_g(entry.ESP), sizeof saved)))
+        isaac_fastpath_mismatch("683060 reject", esp, shader);
+    memcpy(isaac_g(entry.ESP), saved, sizeof saved);
+    if (!isaac_fast_shader_uniform_verify(graph, 1))
+        isaac_fastpath_mismatch("683060 host write", esp, shader);
+    if (!check) free(graph);
+    return check;
+}
+
+void isaac_fast_683060_verify(void *prediction, const CpuState *s) {
+    UniformBatchCheck *check = prediction;
+    if (memcmp(&check->cpu, s, sizeof *s)
+        || memcmp(check->pushes, isaac_g(check->cpu.ESP - 20u), sizeof check->pushes)
+        || !isaac_fast_shader_uniform_verify(check->graph, 0))
+        isaac_fastpath_mismatch("683060", check->cpu.ESP, s->ESP);
+    isaac_fastpath_count(0x00683060u, 2);
+    free(check->graph);
+    free(check);
 }
 
 /* ---- per-quad scale inside the vertex packer (0x00a671b0) ---------------
@@ -2268,6 +2531,237 @@ uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source
     return pairs;
 }
 
+/* R45 leaves. In verification the CPU is private and expected[] receives
+ * the live writes instead of applying them. The lift then runs exactly once
+ * on the original inputs. Reject aliases of the skipped saves and locals. */
+static inline void leaf_flags(CpuState *s, uint32_t value) {
+    s->ZF = value == 0u;
+    s->SF = value >> 31;
+    s->PF = !__builtin_parity(value & 0xffu);
+    s->CF = s->OF = s->AF = 0;
+}
+
+static inline float leaf_float(uint32_t va) {
+    float f;
+    memcpy(&f, isaac_g(va), 4);
+    return f;
+}
+
+static inline void leaf_movss(uint8_t *reg, float f) {
+    memcpy(reg, &f, 4);
+    memset(reg + 4, 0, 12);
+}
+
+static inline void leaf_return(CpuState *s, uint32_t bytes) {
+    s->EIP = uniform_r32(s->ESP);
+    s->ESP += bytes;
+}
+
+/* 0x00943190: two linear weight ramps over a ring. In the nonnegative
+ * nonwrapping range, IDIV's signed remainder is a cursor with one wrap.
+ * Keep DIVSS per sample and the rounded reciprocal before the final MULSS.
+ * [esp+4] is reused for the running weight and is live after ret 8. */
+int isaac_fast_943190(CpuState *s, uint32_t *expected) {
+#pragma clang fp contract(off)
+    uint32_t sp = s->ESP;
+    if (sp < 28u || !fast_guest_ok(sp - 28u, 40u)) return 0;
+    uint32_t out = uniform_r32(sp + 4u), ring = uniform_r32(sp + 8u);
+    if (!fast_guest_ok(out, 8u) || !fast_guest_ok(ring, 16u)
+        || isaac_fast_pack_overlap(out, 8u, sp - 28u, 40u)
+        || isaac_fast_pack_overlap(ring, 16u, sp - 28u, 40u)
+        || isaac_fast_pack_overlap(out, 8u, ring, 16u)
+        || isaac_fast_pack_overlap(out, 8u, 0x00c7b640u, 8u)
+        || isaac_fast_pack_overlap(out, 8u, 0x00baa454u, 0x900u)
+        || isaac_fast_pack_overlap(sp - 28u, 40u, 0x00c7b640u, 8u)
+        || isaac_fast_pack_overlap(sp - 28u, 40u, 0x00baa454u, 0x900u)) return 0;
+    int32_t count = (int32_t)uniform_r32(ring + 8u);
+    float x = leaf_float(0x00c7b640u), y = leaf_float(0x00c7b644u);
+    float one = leaf_float(0x00baa454u), sum = 0.0f;
+    if (one != 1.0f) return 0;
+    if (count > 0) {
+        uint32_t base = uniform_r32(ring), cap = uniform_r32(ring + 4u);
+        uint32_t cursor = uniform_r32(ring + 12u);
+        if (cap > UINT32_MAX / 8u || cursor >= cap || (uint32_t)count > cap
+            || !fast_guest_ok(base, cap * 8u)
+            || isaac_fast_pack_overlap(base, cap * 8u, out, 8u)
+            || isaac_fast_pack_overlap(base, cap * 8u, sp - 28u, 40u)) return 0;
+        float scale;
+        memcpy(&scale, s->ZMM3, 4);
+        float scaled = (float)count * scale;
+        int32_t pivot = scaled >= -0x1p31f && scaled < 0x1p31f ? (int32_t)scaled : INT32_MIN;
+        float left = leaf_float(0x00baad50u), right = (float)count + one;
+        if (left != -1.0f || (pivot < count - 1 && (float)pivot == right)) return 0;
+        float weight = 0.0f;
+        for (int32_t i = 0; i < count; ++i) {
+            float edge = i <= pivot ? left : right;
+            weight = ((float)i - edge) / ((float)pivot - edge);
+            uint32_t sample = base + cursor * 8u;
+            sum += weight;
+            x = leaf_float(sample) * weight + x;
+            y = leaf_float(sample + 4u) * weight + y;
+            if (++cursor == cap) cursor = 0u;
+        }
+        /* Avoid relying on Wasm's choice between two NaN payloads. */
+        if (isnan(x) || isnan(y)) return 0;
+        s->EDX = cursor ? cursor - 1u : cap - 1u;
+        leaf_movss(s->ZMM1, weight);
+    }
+    float inv = one / sum, result[2] = { inv * x, inv * y };
+    if (isnan(result[0]) || isnan(result[1])) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!isnan(result[i])) continue;
+            uint32_t bits;
+            memcpy(&bits, i ? &y : &x, 4);
+            bits = isaac_fast_pack_nan32(0u, bits);
+            memcpy(&result[i], &bits, 4);
+        }
+    }
+    leaf_movss(s->ZMM0, result[0]);
+    leaf_movss(s->ZMM2, x);
+    leaf_movss(s->ZMM3, result[1]);
+#ifdef ISAAC_HAVE_LIFTER_STATE
+    leaf_movss(s->ZMM4, y);
+    leaf_movss(s->ZMM5, sum);
+#endif
+    leaf_flags(s, count > 0 ? 0u : (uint32_t)count);
+    s->EAX = out; s->ECX = ring;
+    if (expected) {
+        expected[0] = out;
+        memcpy(expected + 1, result, 8);
+        memcpy(expected + 3, &sum, 4);
+    } else {
+        memcpy(isaac_g(out), result, 8);
+        memcpy(isaac_g(sp + 4u), &sum, 4);
+    }
+    leaf_return(s, 12u);
+    return 1;
+}
+
+/* 0x00a648b0. Keep the allocator's KAGE tags, lazy sound charges, tcache
+ * and invalid-free checks in host_shims_heap.c. A replay is consumed at one
+ * specific import on one CPU. Even on OOM the broadcast runs with the
+ * original frame, without asking the heap for the same allocation twice. */
+static struct {
+    const CpuState *cpu;
+    uint32_t op, arg, result;
+} kage_replay;
+
+int isaac_fast_kage_replay(const CpuState *s, uint32_t op, uint32_t arg, uint32_t *eax) {
+    if (s != kage_replay.cpu) return 0;
+    kage_replay.cpu = NULL;
+    if (op != kage_replay.op || arg != kage_replay.arg)
+        isaac_fastpath_mismatch("a648b0 import", arg, kage_replay.arg);
+    *eax = kage_replay.result;
+    return 1;
+}
+
+/* A declined mode-1 allocation either failed the shim's argument guards
+ * or already tried malloc. Replay NULL only in the latter case, so the
+ * original broadcast runs once and doesn't charge a second failed malloc. */
+void isaac_fast_kage_alloc_failed(const CpuState *s) {
+    uint32_t owner = isaac_r32(0x00c7de78u);
+    uint32_t ctr = owner ? owner + 0x30u : 0x00c7f618u;
+    if (ctr < owner || !isaac_is_guest_range(ctr, 8u)
+        || !isaac_is_guest_range(s->ESP, 12u) || uniform_r32(s->ESP + 8u)
+        || uniform_r32(s->ESP + 4u) > UINT32_MAX - 4u) return;
+    kage_replay.cpu = s;
+    kage_replay.op = 0u;
+    kage_replay.arg = uniform_r32(s->ESP + 4u) + 4u;
+    kage_replay.result = 0u;
+}
+
+static inline int kage_apply(CpuState *s, uint32_t op, uint32_t ctr) {
+    if (op == 0u || (op == 1u && s->EDX)) {
+        if (!isaac_fast_kage_alloc(s)) {
+            if (op == 0u) isaac_fast_kage_alloc_failed(s);
+            return 0;
+        }
+        if (op == 0u) {
+            /* ADD EAX,4 after the high-word ADC. */
+            uint32_t raw = s->EAX - 4u;
+            leaf_flags(s, s->EAX);
+            s->CF = s->EAX < raw;
+            s->OF = (~(raw ^ 4u) & (raw ^ s->EAX)) >> 31;
+            s->AF = ((raw ^ s->EAX) >> 4) & 1u;
+            return 1;
+        }
+        s->ECX = s->EDX - 4u;
+    } else {
+        if (op == 2u) {
+            uint64_t total, pending;
+            memcpy(&total, isaac_g(ctr), 8);
+            memcpy(&pending, isaac_g(0x00c7f618u), 8);
+            total += pending;  /* The PE leaves the pending pair intact. */
+            memcpy(isaac_g(ctr), &total, 8);
+        }
+        s->EAX = 0;
+        leaf_return(s, 4u);
+    }
+    leaf_flags(s, 0u);  /* XOR EAX,EAX */
+    return 1;
+}
+
+/* Allocate once, then let the lift charge that same pointer. On free,
+ * run the lift first while the prefix is still live, delaying the actual
+ * release until the host path. No allocator internals are snapshotted. */
+static int kage_verify(CpuState *s, uint32_t op, uint32_t ctr, void (*lifted)(CpuState *)) {
+    CpuState ref = *s;
+    uint64_t before, host, guest;
+    memcpy(&before, isaac_g(ctr), 8);
+    int equal = 1;
+    if (!op) {
+        uint32_t charge = uniform_r32(s->ESP + 4u) + 4u;
+        if (!kage_apply(s, op, ctr)) return 0;
+        uint32_t raw = s->EAX - 4u, prefix = uniform_r32(raw);
+        memcpy(&host, isaac_g(ctr), 8);
+        memcpy(isaac_g(ctr), &before, 8);
+        isaac_w32(raw, ~prefix);
+        kage_replay.cpu = &ref;
+        kage_replay.op = 0u;
+        kage_replay.arg = charge;
+        kage_replay.result = raw;
+        lifted(&ref);
+        memcpy(&guest, isaac_g(ctr), 8);
+        equal = uniform_r32(raw) == prefix;
+    } else {
+        if (op == 1u && s->EDX) {
+            kage_replay.cpu = &ref;
+            kage_replay.op = 1u;
+            kage_replay.arg = s->EDX - 4u;
+            kage_replay.result = 0u;
+        }
+        lifted(&ref);
+        memcpy(&guest, isaac_g(ctr), 8);
+        memcpy(isaac_g(ctr), &before, 8);
+        if (!kage_apply(s, op, ctr)) return 0;
+        memcpy(&host, isaac_g(ctr), 8);
+    }
+    if (!equal || kage_replay.cpu || host != guest || memcmp(&ref, s, sizeof ref))
+        isaac_fastpath_mismatch("a648b0", op, s->EAX);
+    kage_replay.cpu = NULL;
+    isaac_fastpath_count(0x00a648b0u, 2);
+    return 1;
+}
+
+int isaac_fast_a648b0(CpuState *s, int mode, void (*lifted)(CpuState *)) {
+    uint32_t op = s->ECX & 0xffu, owner = isaac_r32(0x00c7de78u);
+    uint32_t ctr = owner ? owner + 0x30u : 0x00c7f618u;
+    uint32_t sp = s->ESP, frame = op ? 24u : 32u;
+    if (sp < 20u || !fast_guest_ok(sp - 20u, frame) || ctr < owner || !fast_guest_ok(ctr, 8u)
+        || isaac_fast_pack_overlap(ctr, 8u, sp - 20u, frame)) return 0;
+    /* High-word normalization, wrapped sizes and null-owner transfer have
+     * distinct guest stores. Retain their full original paths. */
+    if ((!op && (uniform_r32(sp + 8u) || uniform_r32(sp + 4u) > UINT32_MAX - 4u))
+        || (op == 2u && (!owner || isaac_fast_pack_overlap(ctr, 8u, 0x00c7f618u, 8u))))
+        return 0;
+    if (mode == 2) {
+        if (op == 1u && s->EDX && (!fast_guest_ok(s->EDX - 4u, 4u)
+            || isaac_fast_pack_overlap(s->EDX - 4u, 4u, sp - 20u, frame))) return 0;
+        return kage_verify(s, op, ctr, lifted);
+    }
+    return kage_apply(s, op, ctr);
+}
+
 /* ---- std::map<uint32_t, ...>::find (0x00a12280) --------------------------
  * 27-instruction MSVC red-black tree lower_bound + key check.
  * Calling convention: ECX = map* (holds sentinel* at [ecx]), [esp+4] = out_ptr,
@@ -2275,11 +2769,6 @@ uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source
  * sentinel), +0x08 right, +0x0d isnil byte, +0x10 uint32_t key (unsigned).
  * Returns the matched node VA (or sentinel VA if absent), or 0 on bad/cyclic
  * input so the lifted body handles any fault. */
-static inline int fast_guest_ok(uint32_t va, uint32_t n) {
-    if (va >= 0x1000u && n <= ISAAC_GUEST_LIMIT_VA && va <= ISAAC_GUEST_LIMIT_VA - n) return 1;
-    return va >= 0x1000u && isaac_is_guest_range(va, n);
-}
-
 uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va) {
     if (!fast_guest_ok(self_va, 4u) || !fast_guest_ok(key_ptr_va, 4u))
         return 0u;
@@ -2875,13 +3364,19 @@ static int sp_assign_in_range(uint32_t dst, uint32_t src) {
             || isaac_r32(vt + 8u) != 0x0040c690u
             || isaac_r32(vt + 0xcu) != 0x0040c630u)
             return 0;
-        if (!isaac_fast_mutex_std(old_h + 8u)) return 0;
+        const uint32_t cs = mutex_standard_cs(old_h + 8u);
+        if (!cs) return 0;
         const uint16_t cnt = isaac_r16(old_h + 4u);
         if (cnt < 2u || cnt == 0xffffu) return 0;
         const uint32_t cb = isaac_r32(0x00c7163cu);
         if (cb != 0u && cb != 0x00a12240u) return 0;
-        isaac_fast_mutex_take(old_h + 8u);
-        isaac_fast_mutex_drop(old_h + 8u);
+        /* No observer between take and drop on this branch. Keep the
+         * scheduler notification and reload the CS because it can yield.
+         * Only a changed CS makes the intermediate locked byte visible. */
+        isaac_threads_note_cs(cs);
+        uint32_t drop_cs = isaac_r32(old_h + 16u);
+        if (drop_cs != cs) *(uint8_t *)isaac_g(cs + 0x18u) = 1u;
+        *(uint8_t *)isaac_g(drop_cs + 0x18u) = 0u;
         isaac_w32(dst, new_ptr);
         isaac_w32(dst + 4u, new_h);
         return 1;
@@ -3005,6 +3500,29 @@ static uint32_t texmap_rbtree_next(uint32_t node) {
     return 0u;
 }
 
+/* 0xa67065 copies a vector of dwords. Stage both ends before either
+ * store, including when source and destination overlap in either direction. */
+static inline void batch_copy_ids(uint32_t dst, uint32_t src, uint32_t n) {
+    if (n >= 16u && n <= 32u) {
+        uint8_t first[16], last[16];
+        memcpy(first, isaac_g(src), 16u);
+        memcpy(last, isaac_g(src + n - 16u), 16u);
+        memcpy(isaac_g(dst), first, 16u);
+        memcpy(isaac_g(dst + n - 16u), last, 16u);
+    } else if (n == 8u || n == 12u) {
+        uint64_t first, last;
+        memcpy(&first, isaac_g(src), 8u);
+        memcpy(&last, isaac_g(src + n - 8u), 8u);
+        memcpy(isaac_g(dst), &first, 8u);
+        memcpy(isaac_g(dst + n - 8u), &last, 8u);
+    } else if (n == 4u) {
+        uint32_t value = uniform_r32(src);
+        memcpy(isaac_g(dst), &value, 4u);
+    } else if (n) {
+        memmove(isaac_g(dst), isaac_g(src), n);
+    }
+}
+
 /* QuadBatch::SetTexture/State (0x00a66e30): ECX = self, [esp+4] = tex_ptr, ret 4. */
 int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
     if (!fast_guest_ok(self, 0x38u) || !fast_guest_ok(tex_ptr, 0x4cu))
@@ -3051,7 +3569,7 @@ int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
         const uint32_t dst_cap = isaac_r32(dst_vec + 8u);
         if (src_end < src_beg || dst_cap < dst_beg) return 0;
         src_bytes = src_end - src_beg;
-        if (src_bytes > dst_cap - dst_beg) return 0; /* needs vector growth */
+        if ((src_bytes & 3u) || src_bytes > dst_cap - dst_beg) return 0;
         if (src_bytes != 0u) {
             if (!fast_guest_ok(src_beg, src_bytes) || !fast_guest_ok(dst_beg, src_bytes))
                 return 0;
@@ -3075,7 +3593,7 @@ int isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr) {
     isaac_w32(self + 0x20u, b4);
     isaac_w32(self + 0x24u, shader);
     if (dst_vec != src_vec) {
-        if (src_bytes != 0u) memmove(isaac_g(dst_beg), isaac_g(src_beg), src_bytes);
+        batch_copy_ids(dst_beg, src_beg, src_bytes);
         isaac_w32(dst_vec + 4u, dst_beg + src_bytes);
     }
     uint8_t flags = isaac_r8(self + 4u);
@@ -3778,22 +4296,15 @@ static inline int32_t vorbis_decode_scalar(vorbis_br *br, uint32_t c_va) {
  * Assumes out0/out1 were freshly zeroed (+0.0f), buffers & codebook tables
  * were validated, and total_decode > 0. Returns 1 on complete, 0 on clean
  * EOF/error (sets f->error=0x15 if not end-of-packet), -1 on bail/slow_io. */
-static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
-                                    float *out0, float *out1,
-                                    int32_t *c_inter_p, int32_t *p_inter_p,
-                                    int32_t len, int32_t total_decode) {
-    if (isaac_r8(c_va + 0x15u) == 0u) {
-        isaac_w32(br->f_va + 0x74u, 0x15u);
-        return 0;
-    }
-    const int32_t dims = (int32_t)isaac_r32(c_va);
+static inline __attribute__((always_inline)) int vorbis_symbol_loop(
+        vorbis_br *br, uint32_t c_va, float *out0, float *out1,
+        int32_t *c_inter_p, int32_t *p_inter_p, int32_t len, int32_t total_decode,
+        int32_t dims, int seq_p, int32_t c_inter) {
     const uint32_t entries = isaac_r32(c_va + 4u);
     const uint32_t table_n = isaac_r8(c_va + 0x17u) ? isaac_r32(c_va + 0x82cu) : entries;
-    const uint8_t seq_p = isaac_r8(c_va + 0x16u);
     const int16_t *fast_huff = (const int16_t *)isaac_g(c_va + 0x24u);
     const uint8_t *cwlen = (const uint8_t *)isaac_g(isaac_r32(c_va + 8u));
     const float *mult = (const float *)isaac_g(isaac_r32(c_va + 0x1cu));
-    int32_t c_inter = *c_inter_p;
     int32_t p_inter = *p_inter_p;
 
     while (total_decode > 0) {
@@ -3802,8 +4313,9 @@ static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
         if (__builtin_expect(br->hit_slow_io, 0)) return -1;
         int32_t z = fast_huff[br->acc & 0x3ffu];
         if (__builtin_expect(z >= 0, 1)) {
+            if ((uint32_t)z >= table_n) return -1;
             const int32_t clen = (int32_t)cwlen[z];
-            br->acc >>= (unsigned)clen;
+            br->acc >>= (unsigned)clen & 31u;
             br->valid_bits -= clen;
             if (__builtin_expect(br->valid_bits < 0, 0)) {
                 br->valid_bits = 0;
@@ -3821,8 +4333,8 @@ static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
                 *c_inter_p = c_inter; *p_inter_p = p_inter;
                 return 0;
             }
+            if ((uint32_t)z >= table_n) return -1;
         }
-        if ((uint32_t)z >= table_n) return -1;
         const float *v = mult + (uint32_t)z * (uint32_t)dims;
         if (!seq_p) {
             if (c_inter == 0) {
@@ -3895,6 +4407,30 @@ static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
     *c_inter_p = c_inter;
     *p_inter_p = p_inter;
     return 1;
+}
+
+/* An even-sized book starting on the left stays on the left. Specialize
+ * once per partition so the inlined loops have a constant channel, stride
+ * and accumulation path. All four variants share the exact reader exits. */
+static int vorbis_aa2580_fast_inner(vorbis_br *br, uint32_t c_va,
+                                    float *out0, float *out1,
+                                    int32_t *c_inter_p, int32_t *p_inter_p,
+                                    int32_t len, int32_t total_decode) {
+    if (isaac_r8(c_va + 0x15u) == 0u) {
+        isaac_w32(br->f_va + 0x74u, 0x15u);
+        return 0;
+    }
+    int32_t dims = (int32_t)isaac_r32(c_va);
+    int seq = isaac_r8(c_va + 0x16u);
+    int32_t ch = *c_inter_p;
+    if (!seq && !ch) {
+        switch (dims) {
+        case 2: return vorbis_symbol_loop(br, c_va, out0, out1, c_inter_p, p_inter_p, len, total_decode, 2, 0, 0);
+        case 4: return vorbis_symbol_loop(br, c_va, out0, out1, c_inter_p, p_inter_p, len, total_decode, 4, 0, 0);
+        case 8: return vorbis_symbol_loop(br, c_va, out0, out1, c_inter_p, p_inter_p, len, total_decode, 8, 0, 0);
+        }
+    }
+    return vorbis_symbol_loop(br, c_va, out0, out1, c_inter_p, p_inter_p, len, total_decode, dims, seq, ch);
 }
 
 static int vorbis_check_codebook(uint32_t c_va, int need_mult) {

@@ -156,6 +156,75 @@ L_0093134d: ;
     goto L_00a14ef9;
   }
 """),
+    # Initialize before the re-entry switch. Re-entry at any setter or
+    # the release sequence has no prediction to check at 0x683175.
+    ("0x00683060", "void sub_00683060(CpuState *restrict s) {\n",
+     """void sub_00683060(CpuState *restrict s) {
+  void *uniform_prediction = NULL; /* LIFT-PATCH 0x00683060 */
+"""),
+    # The original has built all six stack words at this branch.
+    ("0x00683114",
+     "  RECOMP_VA(0x683114u);\n  if (ZF) {\n    goto L_0068313c;\n  }\n",
+     """  RECOMP_VA(0x683114u);
+  /* LIFT-PATCH 0x00683114: fuse three or five unchanged uniform calls. */
+  {
+    extern int isaac_fast_683060_uniforms(CpuState *, uint32_t, uint32_t, uint32_t, uint32_t);
+    int mode = isaac_fastpath_mode();
+    if (mode == 1 && isaac_fast_683060_uniforms(s, ESP, ESI, EDI, !ZF)) {
+      EAX = s->EAX;
+      ECX = s->ECX;
+      EDX = s->EDX;
+      EIP = s->EIP;
+      goto L_00683175;
+    }
+    if (mode == 2) {
+      extern void *isaac_fast_683060_predict(const CpuState *, uint32_t, uint32_t, uint32_t, uint32_t);
+      uniform_prediction = isaac_fast_683060_predict(s, ESP, ESI, EDI, !ZF);
+    }
+  }
+  if (ZF) {
+    goto L_0068313c;
+  }
+"""),
+    ("0x00683175", "  RECOMP_VA(0x683175u);\n",
+     """  RECOMP_VA(0x683175u);
+  /* LIFT-PATCH 0x00683175: compare before release or callback. */
+  if (uniform_prediction) {
+    extern void isaac_fast_683060_verify(void *, const CpuState *);
+    isaac_fast_683060_verify(uniform_prediction, s);
+  }
+"""),
+    # The lifter keeps arithmetic flags in locals. Expose the PE's final
+    # CMP/TEST and ADD/XOR flags for the full-CPU comparisons below.
+    # Logical instructions leave AF undefined; use zero as for 0xa14de7.
+    ("0x009431d8",
+     "  RECOMP_VA(0x9431d8u);\n  EBX = (uint32_t)recomp_trunc_f32_32(recomp_rd32(&s->ZMM0[0]));\n",
+     """  RECOMP_VA(0x9431d8u);
+  /* LIFT-PATCH 0x009431d8: CVTTSS2SI invalid returns integer indefinite.
+     Do not cast a NaN or out-of-range float to int in the reference. */
+  {
+    uint32_t bits = recomp_rd32(&s->ZMM0[0]);
+    EBX = (bits & 0x7fffffffu) >= 0x4f000000u ? 0x80000000u : recomp_trunc_f32_32(bits);
+  }
+"""),
+    *[(f"0x{va:08x}", f"  RECOMP_VA(0x{va:x}u);\n",
+       f"""  RECOMP_VA(0x{va:x}u);
+  /* LIFT-PATCH 0x{va:08x}: publish the leaf's exit flags. */
+  s->CF = CF; s->OF = OF; s->SF = SF; s->PF = PF; s->ZF = ZF; s->AF = {af};
+""") for va, af in (
+        (0x009432e9, "0u"),
+        (0x00a648ee, "0u"), (0x00a6490e, "0u"), (0x00a64951, "0u"),
+        (0x00a64960, "(uint8_t)((EAX & 15u) < 4u)"))],
+    # The import argument is on top of the stack. Consume only the matching
+    # one-shot verification replay and resume at the existing cdecl cleanup.
+    *[(f"0x{va:08x}", f"  RECOMP_VA(0x{va:x}u);\n",
+       f"""  RECOMP_VA(0x{va:x}u);
+  /* LIFT-PATCH 0x{va:08x}: replay one KAGE heap import. */
+  {{
+    extern int isaac_fast_kage_replay(const CpuState *, uint32_t, uint32_t, uint32_t *);
+    if (isaac_fast_kage_replay(s, {op}u, MEMR32(ESP), &EAX)) goto L_{va+6:08x};
+  }}
+""") for va, op in ((0x00a64900, 1), (0x00a64934, 0))],
     # Pure non-sequential pair accumulation; packet reads and scalar edges
     # stay lifted. Put the guard before the backedge label, as for packing.
     ("0x00aa27b0",
@@ -1828,12 +1897,44 @@ WRAP_PATCHES: dict[int, str] = {
   s->ESP += 12u;
 }
 """,
+    # Pure leaf predictions give mode 2 the full post-return CPU and live
+    # outputs without writing the guest before the lifted comparison.
+    0x00943190: """void sub_00943190(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00943190: weighted ring (host_fastpath.c) */
+  extern int isaac_fast_943190(CpuState *, uint32_t *);
+  RECOMP_VA(0x943190u);
+  int mode = isaac_fastpath_mode();
+  if (!g_reentry_eip && mode == 1 && isaac_fast_943190(s, NULL)) return;
+  if (!g_reentry_eip && mode == 2) {
+    CpuState host = *s;
+    uint32_t expected[4], weight = s->ESP + 4u;
+    if (isaac_fast_943190(&host, expected)) {
+      sub_00943190__lifted(s);
+      if (recomp_jmp_pending) recomp_run_pending(s);
+      isaac_fastpath_count(0x943190u, 2);
+      if (memcmp(s, &host, sizeof host) || MEMR32(weight) != expected[3]
+          || memcmp(RECOMP_PTR(expected[0]), expected + 1, 8u))
+        isaac_fastpath_mismatch("943190", expected[0], s->EAX);
+      return;
+    }
+  }
+  isaac_fastpath_count(0x943190u, 1);
+  sub_00943190__lifted(s);
+}
+""",
     # KAGE allocator helper (0x00a648b0): CL=0 alloc, CL=1 free, CL=2 transfer; plain ret.
     0x00a648b0: """void sub_00a648b0(CpuState *restrict s) {
-  /* LIFT-PATCH wrap 0x00a648b0: host KAGE_alloc (host_shims_heap.c) */
+  /* LIFT-PATCH wrap 0x00a648b0: direct heap path, differential replay only in mode 2. */
   extern int isaac_fast_kage_alloc(CpuState *);
+  extern int isaac_fast_a648b0(CpuState *, int, void (*)(CpuState *));
   RECOMP_VA(0xa648b0u);
-  if (isaac_fastpath_mode() == 1 && isaac_fast_kage_alloc(s)) return;
+  int mode = isaac_fastpath_mode();
+  if (mode == 1 && !g_reentry_eip && isaac_fast_kage_alloc(s)) return;
+  if (mode == 2 && !g_reentry_eip && isaac_fast_a648b0(s, mode, sub_00a648b0__lifted)) return;
+  if (mode == 1 && !g_reentry_eip && !(s->ECX & 0xffu)) {
+    extern void isaac_fast_kage_alloc_failed(const CpuState *);
+    isaac_fast_kage_alloc_failed(s);
+  }
   isaac_fastpath_count(0xa648b0u, 1);
   sub_00a648b0__lifted(s);
 }
@@ -2384,9 +2485,10 @@ WRAP_PATCHES: dict[int, str] = {
         uint32_t sb = MEMR32(shader + 0x40u), se = MEMR32(shader + 0x44u);
         dbeg = MEMR32(self + 0x28u);
         uint32_t dcap = MEMR32(self + 0x30u);
-        if (se >= sb && dcap >= dbeg && se - sb <= dcap - dbeg && se - sb <= 0x10000u) {
+        if (se >= sb && dcap >= dbeg && se - sb <= dcap - dbeg) {
+          /* An oversized vector must not be mistaken for an empty snapshot. */
           dbytes = se - sb;
-          if (dbytes && isaac_fast_guest_range(dbeg, dbytes)) {
+          if (dbytes && dbytes <= 0x10000u && isaac_fast_guest_range(dbeg, dbytes)) {
             snap_v = (uint8_t *)malloc(dbytes); host_v = (uint8_t *)malloc(dbytes);
             if (snap_v && host_v) memcpy(snap_v, RECOMP_PTR(dbeg), dbytes);
           }
@@ -3187,6 +3289,15 @@ def apply_wrap_patches(lift_dir: Path, check_only: bool = False) -> list[Path]:
                 present_plain.add(va)
         tu_vas = present_lifted | present_plain
         changed = False
+        # R45 Wave 1 installed three flag spills inside the layer body.
+        # Retiring the wrapper alone would leave those on incremental builds.
+        if 0x00408b90 in tu_vas:
+            text, removed = re.subn(
+                r"^  AF = 0u; /\* LIFT-PATCH 0x00408bdb \*/\n"
+                r"|^  /\* LIFT-PATCH 0x00408be4:[^\n]*\*/\n  AF = [^\n]*;\n"
+                r"|^  /\* LIFT-PATCH 0x00408c05:[^\n]*\*/\n  s->CF = [^\n]*;\n",
+                "", text, flags=re.M)
+            changed = removed != 0
         for va in sorted(tu_vas & live):
             found_vas.add(va)
             name = "sub_%08x" % va

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
@@ -10,16 +10,22 @@ const build = String.raw`
 import sys, subprocess
 from pathlib import Path
 sys.path.insert(0, 'scripts/recomp/host')
+sys.path.insert(0, 'scripts/recomp/lift')
 import build_selftest as b
 import lua_build as lb
+import build_boot as boot
 out, sjlj = Path(sys.argv[1]), sys.argv[2]
-# The module shim also uses longjmp and must use the selected ABI.
-objs = [str(p if p.stem == 'host_shims_module' else b.BUILD / (p.stem + '.o')) for p in b.SOURCES
+lib = out.parent / sjlj / 'liblua.a'
+assert boot.ensure_lua_archive(lib, b.EMCC, sjlj)
+assert lb.lua_is_fresh(lib, lb.lua_inputs(b.EMCC, sjlj, b.LUA_SRC))
+# Match the module shim's longjmp ABI and the current Lua allocator.
+objs = [str(p if p.stem in ('host_shims_module', 'host_shims_heap') else b.BUILD / (p.stem + '.o'))
+        for p in b.SOURCES
         if p.stem not in ('host_lua', 'host_lua_gcstate', 'host_rgon', 'selftest')]
 subprocess.run([b.EMCC, *b.CFLAGS, '-Werror', '-I', str(b.HOST/'src'),
                 *lb.sjlj_cflags(sjlj), str(out/'fixture.c'),
                 str(b.HOST/'src/host_lua_gcstate.c'), str(b.HOST/'src/host_rgon.c'),
-                *objs, str(lb.build_dir(sjlj)/'liblua.a'), *b.LDFLAGS,
+                *objs, str(lib), '-sNODE_HOST_ENV=1', *b.LDFLAGS,
                 str(out/'vm44.cjs')], check=True)
 `;
 
@@ -41,6 +47,7 @@ double fixture_now(void) { return 0.4 * ticks++; }
 #include <assert.h>
 #include <malloc.h>
 #include "lstate.h"
+#include "lstring.h"
 
 void isaac_rgon_push_bridge(lua_State *);
 int isaac_rgon_hook_pre(int, CpuState *, void *);
@@ -56,8 +63,18 @@ void isaac_guest_longjmp(CpuState *cpu) { abort(); }
 
 static int fail_alloc;
 static unsigned misses[25], requests[25];
+static struct { void *ptr; size_t bytes; } tracked[64];
+static unsigned pending, finalized;
 static void *meter(void *ud, void *p, size_t old, size_t n) {
     if (fail_alloc && n && (!p || n > old)) return NULL;
+    if (pending && p && !n) {
+        for (unsigned i=0; i<64; ++i) if (tracked[i].ptr==p) {
+            assert(old==tracked[i].bytes);
+            tracked[i].ptr=NULL;
+            --pending;
+            break;
+        }
+    }
     uint32_t hits = g_lua_slab_hits;
     void *q = isaac_lua_alloc(ud, p, old, n);
     if (n && (!p || (old-1)/16 != (n-1)/16)) {
@@ -66,6 +83,64 @@ static void *meter(void *ud, void *p, size_t old, size_t n) {
         misses[i] += hits == g_lua_slab_hits;
     }
     return q;
+}
+static int count_gc(lua_State *L) {
+    assert(lua_isuserdata(L,1));
+    ++finalized;
+    return 0;
+}
+static void check_sweep(lua_State *L) {
+    lua_gc(L,LUA_GCSTOP,0);
+    for (unsigned i=0; i<64; ++i) {
+        size_t size=i*i;
+        lua_newuserdata(L,size);
+        Udata *u=uvalue(L->top-1);
+        tracked[i].ptr=u;
+        tracked[i].bytes=sizeudata(u);
+        ++pending;
+        if (i%4==0) {
+            lua_newtable(L);
+            lua_pushcfunction(L,count_gc);
+            lua_setfield(L,-2,"__gc");
+            lua_setmetatable(L,-2);
+        }
+        lua_pop(L,1);
+    }
+    lua_gc(L,LUA_GCCOLLECT,0);
+    assert(pending==16 && finalized==16);
+    lua_gc(L,LUA_GCCOLLECT,0);
+    assert(!pending && finalized==16);
+    lua_gc(L,LUA_GCRESTART,0);
+    puts("userdata sweep sizes and finalization PASS");
+}
+
+static void check_protected(lua_State *L) {
+    CallInfo *ci=L->ci;
+    unsigned short calls=L->nCcalls, depth=L->nny;
+    ptrdiff_t ef=L->errfunc;
+    struct lua_longjmp *jump=L->errorJmp;
+    for (int pass=0;pass<16;++pass) {
+        assert(luaL_loadstring(L,"local msg=... return 'handled:'..msg")==LUA_OK);
+        assert(luaL_loadstring(L,"local x=17; saved=function() return x end; "
+                                  "error('inner',0)")==LUA_OK);
+        assert(lua_pcall(L,0,1,1)==LUA_ERRRUN);
+        assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,-1),"handled:inner"));
+        assert(L->ci==ci && L->nCcalls==calls && L->nny==depth && L->allowhook);
+        assert(L->errfunc==ef && L->errorJmp==jump);
+        lua_settop(L,0);
+        assert(luaL_loadstring(L,"return saved()")==LUA_OK);
+        assert(lua_pcall(L,0,LUA_MULTRET,0)==LUA_OK);
+        assert(lua_gettop(L)==1 && lua_tointeger(L,1)==17);
+        lua_pop(L,1);
+    }
+    lua_pushnil(L); lua_setglobal(L,"saved");
+    assert(luaL_loadstring(L,"error('handler failed')")==LUA_OK);
+    assert(luaL_loadstring(L,"error('original')")==LUA_OK);
+    assert(lua_pcall(L,0,0,1)==LUA_ERRERR);
+    assert(!strcmp(lua_tostring(L,-1),"error in error handling"));
+    assert(L->ci==ci && L->nCcalls==calls && L->nny==depth && L->errfunc==ef);
+    lua_settop(L,0);
+    puts("protected recovery PASS");
 }
 static void hist(void) {
     printf("size/request/miss");
@@ -379,6 +454,31 @@ static void check_registry(lua_State *L) {
     lua_pop(L,1);
     unsigned calls = g_ix_n[IX_GETTER];
     assert(luaL_dostring(L,"assert(obj.value==42)")==LUA_OK && g_ix_n[IX_GETTER]==calls);
+
+    /* Mutate the getter itself, without a class-table write. A failed
+     * index and an ordinary Lua closure must leave the epoch alone. */
+    lua_getglobal(L,"mt"); lua_getfield(L,-1,"__propget"); lua_getfield(L,-1,"value");
+    assert(lua_iscfunction(L,-1));
+    epoch=isaac_lua_cache_epoch();
+    lua_pushnil(L);
+    assert(!lua_setupvalue(L,-2,2));
+    lua_pop(L,1);
+    assert(luaL_dostring(L,"local x=1 local f=function() return x end "
+                           "debug.setupvalue(f,1,2) assert(f()==2)")==LUA_OK);
+    assert(isaac_lua_cache_epoch()==epoch);
+    isaac_w32(objects,87);
+    for (int j=0;j<2;j++) {
+        *(uint32_t*)lua_newuserdata(L,4)=j ? 0x4073c0 : 0x40c3a0;
+        assert(lua_setupvalue(L,-2,1));
+        assert(isaac_lua_cache_epoch()==++epoch);
+        assert(!isaac_lua_vm_ud_index(L,u,ks,&result));
+        assert(luaL_dostring(L,"return obj.value")==LUA_OK);
+        assert(lua_tointeger(L,-1)==(j ? 42 : 87));
+        lua_pop(L,1);
+        assert(isaac_lua_vm_ud_index(L,u,ks,&result) && ivalue(&result)==(j ? 42 : 87));
+    }
+    lua_pop(L,3);
+    puts("getter upvalue replacement PASS");
 
     /* Re-arm both caches between writes. Exercise an existing key, a new
      * key, a nil slot and a non-nil overwrite through the VM. */
@@ -1063,6 +1163,8 @@ int main(int argc, char **argv) {
     assert(lua_toboolean(L,-1) && g_main_checked && g_main_fallback && g_main_native);
     lua_settop(L,0);
     hist();
+    check_protected(L);
+    check_sweep(L);
     active = L;
     set_layout(L);
     check_calls(L);
@@ -1088,39 +1190,111 @@ int main(int argc, char **argv) {
 `;
 
 const root = resolve('output/recomp/host');
-const scratch = resolve('output/decomp/_scratch');
+const scratch = resolve('.scratch/perf-r45/pkt-p1-w2');
 function run(command, args, env = {}) {
   const result = spawnSync(command, args, {
-    encoding: 'utf8', timeout: 120000, env: { ...process.env, ...env },
+    encoding: 'utf8', timeout: 180000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', ...env },
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return result.stdout;
 }
 
-for (const [sjlj, dir] of [['emscripten', 'lua'], ['wasm', 'lua-wasmsjlj']]) {
+test('boot verifies Lua input and output receipts before linking', t => {
+  mkdirSync(scratch, { recursive: true });
+  const out = mkdtempSync(join(scratch, 'receipt-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  // Drive the real boot decision on a small tree. Stub only the compiler
+  // and archive command. The binding tests below also build real archives.
+  run('python', ['-c', String.raw`
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path[:0] = ['scripts/recomp/host', 'scripts/recomp/lift']
+import lua_build as lb
+import build_boot as boot
+out = Path(sys.argv[1])
+lib = out / 'liblua.a'
+receipt = out / 'liblua.receipt.json'
+leaves = out / 'lb_leaves.c'
+src = boot.LUA_SRC = out / 'src'
+src.mkdir()
+source, header = src/'lvm.c', src/'lua.h'
+builder = out / 'lua_build.py'
+lb.__file__ = str(builder)
+lb.TARGET = out / 'private-input'
+lb._leaf_index = lambda sha: out / 'index'
+for f in (source, header, builder):
+    f.write_bytes(b'first')
+compiler = 'test compiler'
+lb.subprocess.check_output = lambda *args, **kwargs: compiler
+calls = []
+def compile_lua(argv):
+    calls.append(argv)
+    assert argv[argv.index('--out-dir')+1] == str(out)
+    assert argv[argv.index('--sjlj')+1] == mode
+    lib.write_bytes(b'archive')
+    leaves.write_bytes(b'metadata')
+    inputs = lb.lua_inputs('emcc', mode, src)
+    receipt.write_text(lb.json.dumps(lb.lua_receipt(lib, inputs)))
+    return SimpleNamespace(returncode=0)
+boot.run = compile_lua
+def check(rebuild):
+    n = len(calls)
+    assert boot.ensure_lua_archive(lib, 'emcc', mode)
+    assert len(calls) == n + int(rebuild)
+    assert boot.ensure_lua_archive(lib, 'emcc', mode)
+    assert len(calls) == n + int(rebuild)
+mode = 'emscripten'
+check(True)
+source.touch()
+check(False)
+for f in (source, header, builder, leaves, lib, receipt, lb.TARGET, out/'index'):
+    f.write_bytes(b'other')
+    check(True)
+for f in (leaves, lib, receipt):
+    f.unlink()
+    check(True)
+compiler += ' new'
+check(True)
+lb.CFLAGS.append('-g')
+check(True)
+os.environ['EMCC_CFLAGS'] = '-DNEW'
+check(True)
+mode = 'wasm'
+check(True)
+receipt.write_text('{}')
+boot.run = lambda argv: SimpleNamespace(returncode=1, stdout='', stderr='')
+assert not boot.ensure_lua_archive(lib, 'emcc', mode)
+boot.run = lambda argv: SimpleNamespace(returncode=0)
+assert not boot.ensure_lua_archive(lib, 'emcc', mode)
+`, out]);
+});
+
+for (const sjlj of ['emscripten', 'wasm']) {
   test('Lua 5.3.3 VM and compiled host bindings, ' + sjlj, t => {
-    if (!existsSync(join(root, dir, 'liblua.a')) || !existsSync(join(root, 'selftest/selftest.o')) ||
+    if (!existsSync('tools/lua-5.3.3/src/lua.h') || !existsSync(join(root, 'selftest/selftest.o')) ||
         !existsSync(join(root, 'isaac.mem'))) {
-      return t.skip('run memimage.py, lua_build.py for both SJLJ modes and build_selftest.py');
+      return t.skip('requires Lua sources, memimage.py and build_selftest.py');
     }
     mkdirSync(scratch, { recursive: true });
     const out = mkdtempSync(join(scratch, 'vm44-'));
-    t.after(() => {
-      for (const name of ['fixture.c', 'vm44.wasm', 'vm44.cjs']) {
-        const file = join(out, name);
-        if (existsSync(file)) unlinkSync(file);
-      }
-      rmdirSync(out);
-    });
+    t.after(() => rmSync(out, { recursive: true, force: true }));
     writeFileSync(join(out, 'fixture.c'), fixture);
-    run('python', ['-c', build, out, sjlj]);
+    run('python', ['-c', build, out, sjlj], { EMCC_CFLAGS: '-Werror' });
     for (const level of ['0', '1', '2']) {
       const result = run(process.execPath, [join(out, 'vm44.cjs'), join(root, 'isaac.mem'),
         resolve('scripts/recomp/rgon/test_vm44.lua')], {
         ISAAC_LUA_NATIVE: '1', ISAAC_LUA_SLAB: '1', ISAAC_LOW_RAM: level,
       });
-      if (level === '0') t.diagnostic(result.split('\n').find(l => l.startsWith('size/request/miss')));
+      if (level === '0')
+        t.diagnostic(result.split('\n').find(l => l.startsWith('size/request/miss')));
+      assert.match(result, /protected recovery PASS/);
+      assert.match(result, /userdata sweep sizes and finalization PASS/);
+      assert.match(result, /getter upvalue replacement PASS/);
+      const current = result.split('\n').find(l => l.startsWith('vm45 trace '));
+      // Lua 5.3.3 compiled directly from the unpatched sources.
+      assert.equal(current?.trim(), 'vm45 trace 11,0,0,25,25,25');
       assert.match(result, /MULTRET PASS/);
       assert.match(result, /registry and self-metatable caches PASS/);
       assert.match(result, /decoded getters and verification PASS/);

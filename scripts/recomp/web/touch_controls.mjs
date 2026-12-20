@@ -304,11 +304,14 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   let state = readState();
   let enabled = preference === '1' || coarse.matches;
   let available = false, blurred = false, destroyed = false, raf = null, timer = null, lastTick = 0;
-  let lastFrame = -1, touchDirty = true, lastHidden = false, lastBlurred = false;
+  let lastFrame = -1, touchDirty = true, lastHidden = false, lastBlurred = false, lastUnavailPoll = -Infinity;
   let lastRootHidden = true, lastCinematic = false, lastDocTouch = null, lastDocReady = null;
   let cachedBox = null, cachedInsets = null, stageObserver = null;
+  let hudBoxOffset = NaN;
+  let lastKbdVisible = null, lastKbdInRun = null, lastKbdBox = null, lastKbdPauseX = NaN, lastKbdPauseY = NaN, lastKbdTwinX = NaN, lastKbdTwinY = NaN;
+  let lastPageMode = '', lastPageScreen = -999, lastPagePause = '', lastPageDead = false;
   const markDirty = () => { touchDirty = true; };
-  const invalidateLayout = () => { cachedBox = null; cachedInsets = null; touchDirty = true; };
+  const invalidateLayout = () => { cachedBox = null; cachedInsets = null; lastKbdVisible = null; touchDirty = true; };
   let mode = 'off';                 // off | game | menu
   let run = null, menu = { screen: -1 }, options = null, hudBox = hudLayout(0);
   let mapLatched = false, lastViewY = NaN, viewSettled = false;
@@ -619,13 +622,17 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   // ---- the HUD marks the game does not draw: pause, and the twins' freeze ----
   // Cut from the pause screen's own paper buttons (hud-marks.png) and drawn at
   // half their size, one canvas pixel to a sprite pixel: the overlay is 2x.
-  let hudKey = '';
+  let hudMode = '', hudShown = false, hudArtReady = false, hudTwin = null, hudPauseDown = false, hudTwinDown = false, hudPauseX = NaN, hudPauseY = NaN;
   function drawHud() {
     const twin = mode === 'game' ? twinRole() : null;
     const shown = overlayShown(mode, state.cinematic);
-    const key = `${mode}:${shown}:${art.ready}:${twin}:${pointersHold('pause')}:${pointersHold('twin')}:${hudBox.pause.x}:${hudBox.pause.y}`;
-    if (key === hudKey) return;
-    hudKey = key;
+    const pauseDown = pointersHold('pause');
+    const twinDown = pointersHold('twin');
+    const px = hudBox.pause.x, py = hudBox.pause.y;
+    if (mode === hudMode && shown === hudShown && art.ready === hudArtReady && twin === hudTwin
+      && pauseDown === hudPauseDown && twinDown === hudTwinDown && px === hudPauseX && py === hudPauseY) return;
+    hudMode = mode; hudShown = shown; hudArtReady = art.ready; hudTwin = twin;
+    hudPauseDown = pauseDown; hudTwinDown = twinDown; hudPauseX = px; hudPauseY = py;
     hudCtx.clearRect(0, 0, hud.width, hud.height);
     if (!shown || !art.ready) return;
     const draw = (name, at) => {
@@ -640,10 +647,19 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   function drawKeyboard() {
     const inRun = mode === 'game' || (mode === 'menu' && !!state.running && !!state.paused);
     const visible = available && !state.cinematic && !state.cutscene && typeof state.menu !== 'string';
+    const box = visible ? stageBox() : null;
     const twin = inRun && twinRole() ? hudBox.twin : null;
+    const px = hudBox.pause.x, py = hudBox.pause.y;
+    const tx = twin ? twin.x : NaN, ty = twin ? twin.y : NaN;
+    if (visible === lastKbdVisible && inRun === lastKbdInRun && box === lastKbdBox
+      && px === lastKbdPauseX && py === lastKbdPauseY
+      && (tx === lastKbdTwinX || (tx !== tx && lastKbdTwinX !== lastKbdTwinX))
+      && (ty === lastKbdTwinY || (ty !== ty && lastKbdTwinY !== lastKbdTwinY))) return;
+    lastKbdVisible = visible; lastKbdInRun = inRun; lastKbdBox = box;
+    lastKbdPauseX = px; lastKbdPauseY = py; lastKbdTwinX = tx; lastKbdTwinY = ty;
     keyboard.syncLayout({
       visible,
-      box: visible ? stageBox() : null,
+      box,
       pauseBox: hudBox.pause,
       twinBox: twin,
       inRun,
@@ -974,7 +990,9 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     input.tap('touch:menu', 'escape');
   }
   function drawBack() {
-    const on = backOn(), rect = on ? backPlace() : null, down = on && pointersHold('back');
+    const on = backOn();
+    if (!on && backKey === 'off') return;
+    const rect = on ? backPlace() : null, down = on && pointersHold('back');
     const key = on ? `${rect.x}:${rect.y}:${rect.w}:${down}` : 'off';
     if (key === backKey) return;
     backKey = key;
@@ -1048,7 +1066,9 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   }
   let padKey = '';
   function placePad() {
-    const on = padOn(), home = on ? padHome() : null;
+    const on = padOn();
+    if (!on && padKey === 'off') return;
+    const home = on ? padHome() : null;
     const key = on ? `${Math.round(home.x)}:${Math.round(home.y)}` : 'off';
     if (key === padKey) return;
     padKey = key;
@@ -1111,11 +1131,19 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     const nextDocReady = enabled && !!state.ready;
     if (nextDocReady !== lastDocReady) { lastDocReady = nextDocReady; document.documentElement.classList.toggle('isaac-touch-ready', nextDocReady); }
     const pause = state.paused && state.running ? readPause(g) : null;
-    const nextPage = `${mode}:${menu.screen}:${pause ? pause.state : ''}:${dead}`;
-    if (nextPage !== page) { page = nextPage; shownAt = state.frame; }
+    const pauseState = pause ? pause.state : '';
+    if (mode !== lastPageMode || menu.screen !== lastPageScreen || pauseState !== lastPagePause || dead !== lastPageDead) {
+      lastPageMode = mode; lastPageScreen = menu.screen; lastPagePause = pauseState; lastPageDead = dead;
+      page = `${mode}:${menu.screen}:${pauseState}:${dead}`;
+      shownAt = state.frame;
+    }
     viewSettled = menu.viewY === lastViewY;
     lastViewY = menu.viewY;
-    hudBox = hudLayout(options ? options.hudOffset : 0);
+    const nextHudOffset = options ? options.hudOffset : 0;
+    if (nextHudOffset !== hudBoxOffset) {
+      hudBoxOffset = nextHudOffset;
+      hudBox = hudLayout(nextHudOffset);
+    }
   }
 
   function tick() {
@@ -1124,11 +1152,14 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     const liveFrame = typeof readFrame === 'function' ? readFrame()
       : (typeof window !== 'undefined' && typeof window.isaacFrame === 'number' ? window.isaacFrame : -1);
     const hidden = typeof document !== 'undefined' && !!document.hidden;
-    const sameFrame = !touchDirty && liveFrame >= 0 && liveFrame === lastFrame
-      && available && !nav && pad.pointer === null && pointers.size === 0
-      && hidden === lastHidden && blurred === lastBlurred
-      && (typeof document === 'undefined' || document.activeElement !== keysInput);
-    if (sameFrame) {
+    const idleLocked = !touchDirty && liveFrame >= 0 && liveFrame === lastFrame
+      && hidden === lastHidden && blurred === lastBlurred;
+    if (idleLocked && available && !nav && pad.pointer === null && pointers.size === 0
+      && (typeof document === 'undefined' || document.activeElement !== keysInput)) {
+      input.update();
+      return;
+    }
+    if (idleLocked && !available && (hidden || blurred || lastTick - lastUnavailPoll < 200)) {
       input.update();
       return;
     }
@@ -1136,6 +1167,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     lastHidden = hidden;
     lastBlurred = blurred;
     refresh();
+    if (!available) lastUnavailPoll = lastTick;
     lastFrame = liveFrame >= 0 ? liveFrame : state.frame;
     if (available) {
       if (mode === 'menu') { stepWalk(); stepPad(); }

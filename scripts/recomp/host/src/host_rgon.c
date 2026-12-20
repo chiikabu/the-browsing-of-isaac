@@ -565,6 +565,51 @@ static int l_col_c_set(lua_State *L) {
     return 0;
 }
 
+/* Cache only the parsed folder, including negative parses. Lua can reuse
+ * TString addresses after GC, so we own the complete key and compare bytes
+ * even on a length/hash hit. Long dynamic sources stay uncached. */
+extern const char *isaac_lua_caller_source(lua_State *L, size_t *len, unsigned *hash);
+typedef struct {
+    size_t len;
+    unsigned hash;
+    int dir_len;
+    char source[256], dir[120];
+} gate_entry;
+static gate_entry g_gate_cache[64];
+
+static int gate_folder(lua_State *L, char dir[120]) {
+    size_t len;
+    unsigned hash;
+    const char *source = isaac_lua_caller_source(L, &len, &hash);
+    if (!source || !len) return 0;
+    gate_entry *entry = &g_gate_cache[hash & 63u];
+    if (len <= sizeof entry->source && entry->len == len && entry->hash == hash &&
+        !memcmp(entry->source, source, len)) {
+        if (entry->dir_len < 0) return 0;
+        memcpy(dir, entry->dir, (size_t)entry->dir_len + 1u);
+        return 1;
+    }
+    const char *m = strstr(source, "mods/");
+    const char *end = m ? strchr(m + 5, '/') : NULL;
+    int n = -1;
+    if (end && end - (m + 5) < 120) {
+        n = (int)(end - (m + 5));
+        for (int i = 0; i < n; ++i) {
+            char c = m[5 + i];
+            dir[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        }
+        dir[n] = 0;
+    }
+    if (len <= sizeof entry->source) {
+        entry->len = len;
+        entry->hash = hash;
+        entry->dir_len = n;
+        memcpy(entry->source, source, len);
+        if (n >= 0) memcpy(entry->dir, dir, (size_t)n + 1u);
+    }
+    return n >= 0;
+}
+
 /* gate(value, who): `REPENTOGON` reads as `value` in the mods named in `who`
  * (a table of mod folder names, or true for every mod) and as nil elsewhere.
  * The reader is the Lua function doing the lookup; its chunk name carries the
@@ -578,28 +623,18 @@ static int gate_index(lua_State *L) {
                 if (lua_toboolean(L, lua_upvalueindex(2))) lua_pushvalue(L, lua_upvalueindex(1)); else lua_pushnil(L);
                 return 1;
             }
-            lua_Debug ar;
-            if (lua_getstack(L, 1, &ar) && lua_getinfo(L, "S", &ar) && ar.source) {
-                const char *m = strstr(ar.source, "mods/");
-                const char *e = m ? strchr(m + 5, '/') : NULL;
-                if (e && e - (m + 5) < 120) {
-                    char dir[128];
-                    size_t dn = (size_t)(e - (m + 5));
-                    for (size_t i = 0; i < dn; ++i) { char c = m[5 + i]; dir[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
-                    dir[dn] = 0;
-                    lua_getfield(L, lua_upvalueindex(2), dir);
-                    if (lua_toboolean(L, -1)) {
-                        /* said once per mod: which mods run on the layer is the
-                         * first thing anybody reading a log wants to know */
-                        lua_getfield(L, lua_upvalueindex(4), dir);
-                        if (lua_isnil(L, -1)) {
-                            lua_pushboolean(L, 1);
-                            lua_setfield(L, lua_upvalueindex(4), dir);
-                            isaac_log("[isaac][rgon] REPENTOGON is visible to the mod '%s'", dir);
-                        }
-                        lua_pushvalue(L, lua_upvalueindex(1));
-                        return 1;
+            char dir[120]; /* a nested __index can evict the cache slot */
+            if (gate_folder(L, dir)) {
+                lua_getfield(L, lua_upvalueindex(2), dir);
+                if (lua_toboolean(L, -1)) {
+                    lua_getfield(L, lua_upvalueindex(4), dir);
+                    if (lua_isnil(L, -1)) {
+                        lua_pushboolean(L, 1);
+                        lua_setfield(L, lua_upvalueindex(4), dir);
+                        isaac_log("[isaac][rgon] REPENTOGON is visible to the mod '%s'", dir);
                     }
+                    lua_pushvalue(L, lua_upvalueindex(1));
+                    return 1;
                 }
             }
             lua_pushnil(L);
@@ -699,6 +734,7 @@ void isaac_rgon_push_bridge(lua_State *L) {
 /* ---- boot ---------------------------------------------------------------- */
 
 static void hooks_reset(lua_State *L) {
+    memset(g_gate_cache, 0, sizeof g_gate_cache);
     g_col_c_depth = 0;
     memset(g_col_pre, 0, sizeof g_col_pre);
     for (int i = 0; i < RGON_HOOKS; ++i) {

@@ -66,8 +66,25 @@ const MENU_CHARACTER = 0x1530;
 const MENU_EASTER_EGGS = 0x251c;
 const EE_CURSOR = 0x0c, EE_POS_Y = 0x18, EE_ITEMS = 0x160, EE_STRIDE = 0x28, EE_ROW_BASE_Y = 75;
 
-const f32 = (u) => { const v = new DataView(new ArrayBuffer(4)); v.setUint32(0, u >>> 0, true); return v.getFloat32(0, true); };
+const _f32U32 = new Uint32Array(1);
+const _f32F32 = new Float32Array(_f32U32.buffer);
+export function f32(u) { _f32U32[0] = u >>> 0; return _f32F32[0]; }
 const s32 = (u) => u | 0;
+
+// Cached Int32Array view over the guest Wasm heap (invalidated on memory growth).
+let _cachedBuf = null, _cachedByteOffset = -1, _cachedByteLength = -1, _cachedI32 = null;
+function getHeapI32(G) {
+  const H = typeof G.heapU8 === 'function' ? G.heapU8() : (G.HEAPU8 || null);
+  if (!H || !H.buffer) return null;
+  if (H.buffer !== _cachedBuf || H.byteOffset !== _cachedByteOffset || H.byteLength !== _cachedByteLength) {
+    if ((H.byteOffset & 3) !== 0) return null;
+    _cachedBuf = H.buffer;
+    _cachedByteOffset = H.byteOffset;
+    _cachedByteLength = H.byteLength;
+    _cachedI32 = new Int32Array(H.buffer, H.byteOffset, H.byteLength >>> 2);
+  }
+  return _cachedI32;
+}
 
 function guard(G, fn, fallback) {
   if (!G) return fallback;
@@ -105,10 +122,18 @@ function readActive(G, mgr, player, slot) {
     subcharge: s32(G.u32(desc + A_SUBCHARGE)), ...info };
 }
 
-function collectibleTotal(G, player) {
+export function collectibleTotal(G, player) {
   const begin = G.u32(player + P_COLLECTIBLES), end = G.u32(player + P_COLLECTIBLES + 4);
   if (!begin || end <= begin || end - begin > 0x4000) return 0;
   let total = 0;
+  if (((begin | end) & 3) === 0) {
+    const i32 = getHeapI32(G);
+    const stop = end >>> 2;
+    if (i32 && stop <= i32.length) {
+      for (let i = begin >>> 2; i < stop; i++) total += i32[i];
+      return total;
+    }
+  }
   for (let at = begin; at < end; at += 4) total += s32(G.u32(at));
   return total;
 }

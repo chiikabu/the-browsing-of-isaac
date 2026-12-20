@@ -42,6 +42,7 @@ executes the 15 Lua runtime checks (ABI round-trips, VM execution, trampolines).
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -108,6 +109,54 @@ CFLAGS = ["-O3", "-std=gnu99", "-fno-strict-aliasing",
           "-Wno-string-plus-int", "-Wno-empty-body"]
 
 
+def _sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _leaf_index(sha):
+    return REPO_ROOT / "output" / "decomp" / sha[:12] / "index" / "pe-index.sqlite"
+
+
+def lua_inputs(emcc, sjlj, csrc):
+    """Fingerprint the inputs to this build, independent of output path and mtimes."""
+    pe_hash = _sha(TARGET) if TARGET.is_file() else None
+    index = _leaf_index(pe_hash) if pe_hash else None
+    return {
+        "builder": _sha(Path(__file__)),
+        "sources": {p.relative_to(csrc).as_posix(): _sha(p)
+                    for p in sorted(csrc.rglob("*")) if p.is_file()},
+        "compiler": subprocess.check_output([emcc, "--version"], text=True).strip(),
+        "flags": CFLAGS + sjlj_cflags(sjlj) + ["-D" + d for d, _ in DEFINES],
+        "emcc_cflags": os.environ.get("EMCC_CFLAGS", ""),
+        "sjlj": sjlj,
+        "pe": pe_hash,
+        "reader": _sha(REPO_ROOT / "scripts/recomp/host/pe.py") if pe_hash else None,
+        "index": _sha(index) if index and index.is_file() else None,
+        "query": _sha(REPO_ROOT / "scripts/decomp/tools/pequery.py") if index and index.is_file() else None,
+    }
+
+
+def lua_receipt(lib, inputs):
+    # Bind both the generated getter metadata and the finished archive to the
+    # same inputs. Never accept a partial archive from an interrupted build.
+    leaves = lib.with_name("lb_leaves.c")
+    data = dict(inputs, leaves=_sha(leaves), archive=_sha(lib))
+    encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(encoded).hexdigest(), "data": data}
+
+
+def lua_is_fresh(lib, inputs):
+    try:
+        saved = json.loads(lib.with_suffix(".receipt.json").read_text(encoding="utf-8"))
+        return saved == lua_receipt(lib, inputs)
+    except (OSError, ValueError):
+        return False
+
+
 def expected_abi():
     """The measurements the built library has to reproduce."""
     return {
@@ -140,8 +189,8 @@ def _write_leaf_bytes(dst: Path) -> None:
     bodies = {}
     if TARGET.is_file():
         pe = PE()
-        sha = hashlib.sha256(pe.data).hexdigest()[:12]
-        index = REPO_ROOT / "output" / "decomp" / sha / "index" / "pe-index.sqlite"
+        sha = hashlib.sha256(pe.data).hexdigest()
+        index = _leaf_index(sha)
         if index.is_file():
             patterns = [op + operand + "c3" for op in ("8b", "8a", "0fb6", "d9")
                         for operand in ("01", "41??", "81????????")]
@@ -348,9 +397,20 @@ static inline void isaac_lua_check_lb_free(Table *t) {
   TValue *arr = h->array;
   unsigned int i, asize = h->sizearray;
   lu_mem str_trav = 0;
-  for (i = 0; i < asize; i++) {  /* traverse array part */
+  for (i = 0; i < asize; ) {
     TValue *v = &arr[i];
-    if (valiswhite(v)) {
+    /* Test four tags together. Mixed runs still visit every collectable
+       object in the original order, including the last partial group. */
+    if (!iscollectable(v)) {
+      if (asize - i >= 4 &&
+          !((rttype(v+1) | rttype(v+2) | rttype(v+3)) & BIT_ISCOLLECTABLE))
+        i += 4;
+      else
+        i++;
+      continue;
+    }
+    i++;
+    if (iswhite(gcvalue(v))) {
       GCObject *o = gcvalue(v);
       if (o->tt == LUA_TSHRSTR) {
         o->marked = cast_byte((o->marked & ~WHITEBITS) | bitmask(BLACKBIT));
@@ -421,7 +481,12 @@ static inline void isaac_lua_check_lb_free(Table *t) {
     int marked = curr->marked;
     if (__builtin_expect(isdeadm(ow, marked), 0)) {  /* is 'curr' dead? */
       *p = curr->next;  /* remove 'curr' from list */
-      freeobj(L, curr);  /* erase 'curr' */
+      if (curr->tt == LUA_TUSERDATA && !tofinalize(curr)) {
+        Udata *u = gco2u(curr);
+        luaM_freemem(L, u, sizeudata(u));
+      }
+      else
+        freeobj(L, curr);
     }
     else {  /* change mark to 'white' */
       curr->marked = cast_byte((marked & maskcolors) | white);
@@ -488,6 +553,98 @@ static inline void isaac_lua_check_lb_free(Table *t) {
                      "    lu_mem work = g->gcstate == GCSpropagate ? propagatestep(g) : singlestep(L);",
                      "lgc.c:step")
     (psrc / "lgc.c").write_text(t, encoding="utf-8")
+
+    # luaV_concat and lua_pushfstring("%I") both use luaO_tostring.
+    # Fill backwards and intern the slice directly. Unsigned subtraction
+    # also represents abs(LUA_MININTEGER) without signed overflow.
+    t = (csrc / "lobject.c").read_text(encoding="utf-8")
+    t = _patch_exact(t, """  if (ttisinteger(obj))
+    len = lua_integer2str(buff, sizeof(buff), ivalue(obj));""", """  if (ttisinteger(obj)) {
+    lua_Integer n = ivalue(obj);
+    lua_Unsigned u = l_castS2U(n);
+    char *end = buff + sizeof(buff), *digits = end;
+    if (n < 0) u = 0u - u;
+    do {
+      lua_Unsigned q = u / 10u;
+      *--digits = cast(char, '0' + (u - q * 10u));
+      u = q;
+    } while (u);
+    if (n < 0) *--digits = '-';
+    setsvalue2s(L, obj, luaS_newlstr(L, digits, cast(size_t, end - digits)));
+    return;
+  }""", "lobject.c:integer_digits")
+    (psrc / "lobject.c").write_text(t, encoding="utf-8")
+
+    # The unity build puts ldo.c before lvm.c and lapi.c. Reuse the actual
+    # 5.3.3 vararg shuffle and leave CI allocation, stack growth and hooks
+    # to luaD_precall. The capacity test mirrors luaD_checkstackaux (<=).
+    t = (csrc / "ldo.c").read_text(encoding="utf-8")
+    # Keep the argument shuffle out of each inlined frame setup. In 5.3.3
+    # is_vararg == 2 means declared but unused, which takes the fixed path.
+    t = _patch_exact(t, "static StkId adjust_varargs (",
+                     "static __attribute__((noinline)) StkId adjust_varargs (",
+                     "ldo.c:out_of_line_varargs")
+    head = "/*\n** Prepares a function call:"
+    t = _patch_exact(t, head, """static __attribute__((always_inline)) inline int
+vm_try_lua_frame(lua_State *L, StkId func, int wanted) {
+  CallInfo *next = L->ci->next;
+  if (next && !L->hookmask && ttisLclosure(func)) {
+    Proto *p = clLvalue(func)->p;
+    if (L->stack_last - L->top > p->maxstacksize) {
+      int n = cast_int(L->top - func) - 1;
+      StkId base = func + 1;
+      if (__builtin_expect(p->is_vararg == 1, 0))
+        base = adjust_varargs(L, p, n);
+      else
+        for (; n < p->numparams; n++)
+          setnilvalue(L->top++);
+      next->nresults = wanted;
+      next->func = func;
+      next->u.l.base = base;
+      L->top = next->top = base + p->maxstacksize;
+      next->u.l.savedpc = p->code;
+      next->callstatus = CIST_LUA;
+      L->ci = next;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+""" + head, "ldo.c:lua_frame")
+    t = _patch_exact(t, "  if (!luaD_precall(L, func, nResults))",
+                     "  if (vm_try_lua_frame(L, func, nResults) || !luaD_precall(L, func, nResults))",
+                     "ldo.c:direct_lua_call")
+
+    # Specialize the conventional pcall at generation time. Fuse the real
+    # recovery and setjmp bodies, replacing the indirect Pfunc/CallS thunk
+    # with a direct luaD_callnoyield. It still owns nny and nCcalls, and
+    # luaV_execute still marks this external invocation CIST_FRESH.
+    raw_head = "int luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {"
+    start = t.index(raw_head) + len(raw_head)
+    raw = t[start:t.index("\n}", start)]
+    raw = _patch_exact(raw, "(*f)(L, ud);", "luaD_callnoyield(L, func, nresults);",
+                       "ldo.c:direct_protected")
+    raw = _patch_exact(raw, "return lj.status;", "status = lj.status;", "ldo.c:protected_status")
+    start = t.index("int luaD_pcall (")
+    end = t.index("\n}", start) + 2
+    protected = t[start:end]
+    direct = _patch_exact(protected, "int luaD_pcall (lua_State *L, Pfunc func, void *u,",
+                          "static int vm_pcall (lua_State *L, StkId func, int nresults,",
+                          "ldo.c:pcall_signature")
+    direct = _patch_exact(direct, "  status = luaD_rawrunprotected(L, func, u);", raw.lstrip("\n"),
+                          "ldo.c:pcall_body")
+    t = t[:end] + "\n\n" + direct + t[end:]
+    (psrc / "ldo.c").write_text(t, encoding="utf-8")
+
+    # In the unity build, inlining the arithmetic metamethod fallback
+    # duplicates luaD_call's frame setup across the numeric opcodes. Share
+    # that slow path, keeping the OP_CALL and OP_TAILCALL setups inline.
+    t = (csrc / "ltm.c").read_text(encoding="utf-8")
+    t = _patch_exact(t, "void luaT_trybinTM (",
+                     "__attribute__((noinline)) void luaT_trybinTM (",
+                     "ltm.c:shared_arithmetic_fallback")
+    (psrc / "ltm.c").write_text(t, encoding="utf-8")
 
     # 6. lvm.c: local pc register, inline short-string/array-int table get/set,
     #    VM-level monitored userdata __index fastpath, inline OP_EQ/OP_LT/OP_LE,
@@ -613,16 +770,13 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_getrk(Table *
     lua_Integer ik = ivalue(key);
     if (__builtin_expect(l_castS2U(ik) - 1u < t->sizearray, 1))
       return &t->array[ik - 1];
+    Node *n = hashint(t, ik);
+    if (ttisinteger(gkey(n)) && ivalue(gkey(n)) == ik)
+      return gval(n);
+    if (!gnext(n)) return luaO_nilobject;
     return luaH_getint(t, ik);
   }
   return luaH_get(t, key);
-}
-
-static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table *t, const TValue *rc) {
-  TString *key = tsvalue(rc);
-  if (__builtin_expect(key->tt == LUA_TSHRSTR, 1))
-    return vm_fast_getshortstr(t, key);
-  return luaH_getstr(t, key);
 }
 
 /* sync local pc register back to ci->u.l.savedpc before any call/error/GC/hook */
@@ -674,7 +828,7 @@ static __attribute__((always_inline)) inline const TValue *vm_fast_getstr(Table 
     else Protect(luaV_finishget(L,t,k,v,slot)); \\
   } else if (ttisfulluserdata(t) && ttisshrstring(k) && L->hookmask == 0 && \\
              uvalue(t)->metatable && (uvalue(t)->metatable->flags & LUA_TABLE_LB_MONITORED) && \\
-             isaac_lua_vm_ud_index(L, uvalue(t), tsvalue(k), v)) { \\
+             (savepc(), isaac_lua_vm_ud_index(L, uvalue(t), tsvalue(k), v))) { \\
     /* served directly from monitored luabridge cache */ \\
   } else { \\
     Protect(luaV_finishget(L,t,k,v,NULL)); \\
@@ -769,22 +923,10 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_SELF) {
-        const TValue *aux;
         StkId rb = RB(i);
         TValue *rc = RKC(i);
-        TString *key = tsvalue(rc);  /* key must be a string */
         setobjs2s(L, ra + 1, rb);
-        if (ttistable(rb)) {
-          aux = vm_fast_getstr(hvalue(rb), rc);
-          if (__builtin_expect(!ttisnil(aux), 1)) { setobj2s(L, ra, aux); }
-          else Protect(luaV_finishget(L, rb, rc, ra, aux));
-        } else if (ttisfulluserdata(rb) && key->tt == LUA_TSHRSTR && L->hookmask == 0 &&
-                   uvalue(rb)->metatable && (uvalue(rb)->metatable->flags & LUA_TABLE_LB_MONITORED) &&
-                   isaac_lua_vm_ud_index(L, uvalue(rb), key, ra)) {
-          /* served directly from monitored luabridge cache */
-        } else {
-          Protect(luaV_finishget(L, rb, rc, ra, NULL));
-        }
+        gettableProtected(L, rb, rc, ra);
         vmbreak;
       }""",
         "lvm.c:newtable_self",
@@ -982,32 +1124,14 @@ void luaV_execute (lua_State *L) {
         int nresults = GETARG_C(i) - 1;
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
         savepc();
+        if (vm_try_lua_frame(L, ra, nresults)) {
+          ci = L->ci;
+          goto newframe;
+        }
         if (__builtin_expect(L->hookmask == 0 && ci->next != NULL, 1)) {
           int tt = ttype(ra);
-          if (tt == LUA_TLCL) {
-            LClosure *lcl = clLvalue(ra);
-            Proto *p = lcl->p;
-            int fsize = p->maxstacksize;
-            if (__builtin_expect(p->is_vararg == 0 && (L->stack_last - L->top) >= fsize, 1)) {
-              int n = cast_int(L->top - ra) - 1;
-              for (; n < p->numparams; n++)
-                setnilvalue(L->top++);
-              CallInfo *nci = ci->next;
-              nci->nresults = nresults;
-              nci->func = ra;
-              nci->u.l.base = ra + 1;
-              L->top = nci->top = ra + 1 + fsize;
-              nci->u.l.savedpc = p->code;
-              nci->callstatus = CIST_LUA;
-              ci = L->ci = nci;
-              cl = lcl;
-              k = p->k;
-              base = ra + 1;
-              pc = p->code;
-              vmbreak;
-            }
-          } else if (tt == LUA_TLCF || tt == LUA_TCCL) {
-            if (__builtin_expect((L->stack_last - L->top) >= LUA_MINSTACK, 1)) {
+          if (tt == LUA_TLCF || tt == LUA_TCCL) {
+            if (__builtin_expect((L->stack_last - L->top) > LUA_MINSTACK, 1)) {
               lua_CFunction f = (tt == LUA_TLCF) ? fvalue(ra) : clCvalue(ra)->f;
               CallInfo *nci = ci->next;
               nci->nresults = nresults;
@@ -1046,7 +1170,9 @@ void luaV_execute (lua_State *L) {
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
         lua_assert(GETARG_C(i) - 1 == LUA_MULTRET);
         savepc();
-        if (luaD_precall(L, ra, LUA_MULTRET)) {  /* C function? */
+        /* Both Lua paths enter the original close/copy/CI reuse block. */
+        if (!vm_try_lua_frame(L, ra, LUA_MULTRET) &&
+            luaD_precall(L, ra, LUA_MULTRET)) {  /* C function? */
           base = ci->u.l.base;
         }""",
         "lvm.c:eq_lt_le_call",
@@ -1637,6 +1763,24 @@ static int luaB_ipairs (lua_State *L) {""",
     # 8. lapi.c: invalidate monitored-table cache if lua_setmetatable attaches
     #    a metatable to a monitored table (e.g. making it weak via __mode).
     t = (csrc / "lapi.c").read_text(encoding="utf-8")
+    t = _patch_exact(t, "    if (owner) { luaC_barrier(L, owner, L->top); }",
+                     """    if (owner) {  /* aux_upvalue returns owner only for LUA_TCCL */
+      isaac_lua_cache_invalidate();
+      luaC_barrier(L, owner, L->top);
+    }""", "lapi.c:setupvalue")
+    # Only the non-yieldable arm used the f_call thunk. Keep the continuation
+    # arm, saved error handler and post-call adjustment in lua_pcallk intact.
+    start = t.index("struct CallS {")
+    end = t.index("LUA_API int lua_pcallk", start)
+    t = t[:start] + t[end:]
+    t = _patch_exact(t, "  struct CallS c;", "  StkId callee;", "lapi.c:callee")
+    t = _patch_exact(t, """    c.nresults = nresults;  /* do a 'conventional' protected call */
+    status = luaD_pcall(L, f_call, &c, savestack(L, c.func), func);""",
+                     "    status = vm_pcall(L, callee, nresults, savestack(L, callee), func);",
+                     "lapi.c:pcall")
+    for old in ("c.func = L->top - (nargs+1);", "ci->extra = savestack(L, c.func);",
+                "luaD_call(L, c.func, nresults);"):
+        t = _patch_exact(t, old, old.replace("c.func", "callee"), "lapi.c:callee_reference")
     # auxsetstr and lua_seti pass a TString* and lua_Integer respectively,
     # so neither can be tested as a TValue* or change a registry pointer key.
     for key in ("str", "n"):
@@ -1656,6 +1800,7 @@ static int luaB_ipairs (lua_State *L) {""",
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, help="override archive and generated source directory")
     ap.add_argument("--build", action="store_true",
                     help="compile (requires the source to be present already)")
     ap.add_argument("--sjlj", choices=("emscripten", "wasm"), default="emscripten",
@@ -1716,7 +1861,7 @@ def main():
         return 2
 
     csrc = SRC_DIR / "src"
-    build = build_dir(args.sjlj)
+    build = args.out_dir or build_dir(args.sjlj)
     build.mkdir(parents=True, exist_ok=True)
     objs, errors = [], 0
     for name in CORE:
@@ -1728,6 +1873,7 @@ def main():
         print("\n%d source files missing" % errors)
         return 1
 
+    inputs = lua_inputs(emcc, args.sjlj, csrc)
     # Generate patched hot-path Lua sources into build/src/ (leaves tools/ untouched).
     psrc = build / "src"
     _generate_patched_src(csrc, psrc)
@@ -1794,6 +1940,9 @@ __attribute__((weak)) lua_CFunction isaac_lua_next_fn = NULL;
     if r.returncode != 0:
         print("archive failed:", (r.stderr or "")[:400])
         return 1
+    receipt = lib.with_suffix(".receipt.json")
+    receipt.write_text(json.dumps(lua_receipt(lib, inputs), indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
     print("built %s (%d objects, %d bytes)" % (lib, len(objs), lib.stat().st_size))
     print()
     print("Now rebuild the host layer; host_lua.c picks up lua.h automatically:")

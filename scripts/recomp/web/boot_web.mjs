@@ -51,6 +51,22 @@ function log(line) {
 // name a stop are taken (the routine ones would bury the game's own log), and
 // the out-of-memory line only its first few times.
 const STOP_LINE = /\[isaac\](?:\[(?:TRAP\]|c\+\+\] (?:throw of \S+ from \S+: no catch|_CxxThrowException|the catch at|__RTDynamicCast)|crt\] (?:_?exit\(|abort\(|std::terminate|ASSERTION|_invalid_parameter)|k32\] (?:UnhandledExceptionFilter|TerminateProcess|WaitForSingleObject| +code 0x| +EXCEPTION_POINTERS)|heap\] (?:OUT OF MEMORY|double free)|lua\] .*(?:exhausted|deeper))| =+ STOPPING| reason:)/;
+const fastStopCandidate = (s) => {
+  if (s.length < 13) return false;
+  let idx = s.indexOf('[isaac]');
+  while (idx >= 0) {
+    const c1 = s.charCodeAt(idx + 7);
+    if (c1 === 91) {
+      const c2 = s.charCodeAt(idx + 8);
+      if (c2 === 84 || c2 === 99 || c2 === 107 || c2 === 104 || c2 === 108) return true;
+    } else if (c1 === 32) {
+      const c2 = s.charCodeAt(idx + 8);
+      if (c2 === 61 || c2 === 114) return true;
+    }
+    idx = s.indexOf('[isaac]', idx + 7);
+  }
+  return false;
+};
 let oomLines = 0;
 if (typeof console !== 'undefined' && !console.__isaacWarn) {
   const warn0 = console.warn.bind(console);
@@ -58,7 +74,7 @@ if (typeof console !== 'undefined' && !console.__isaacWarn) {
     warn0(...args);
     try {
       const s = typeof args[0] === 'string' ? args[0] : '';
-      if (!s || s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)) return;
+      if (!s || !fastStopCandidate(s) || s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)) return;
       if (s.indexOf('OUT OF MEMORY') >= 0 && ++oomLines > 4) return;
       for (const l of s.split('\n')) log(l);
     } catch (e) { /* the log never stops the game */ }
@@ -106,12 +122,14 @@ for (const [k, v] of Object.entries((hooks && hooks.params) || {})) {
 }
 const rawInstantiateWasm = hooks.instantiateWasm;
 let guestResumeWaiters = [];
+let stopYieldWatchdog = null;
 window.isaacGuestPaused = false;
 window.isaacSetGuestPaused = (paused) => {
   const next = !!paused;
   if (window.isaacGuestPaused === next) return;
   window.isaacGuestPaused = next;
   if (next) {
+    if (stopYieldWatchdog) stopYieldWatchdog();
     if (typeof releasePhysicalKeys === 'function') releasePhysicalKeys();
   } else if (guestResumeWaiters.length) {
     const waiters = guestResumeWaiters;
@@ -122,10 +140,71 @@ window.isaacSetGuestPaused = (paused) => {
 function wrapYieldImport(info) {
   const env = info && info.env;
   if (!env || !env.__asyncjs__isaac_yield_js || typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function') return;
-  // The timeout owns the outstanding callback, even on a high-refresh display.
+  // R45: Keep a single shared watchdog timer in steady-state visible play
+  // (zero setTimeout/clearTimeout churn per frame once rAF proves healthy).
+  // Early/recovery waits use a per-wait cancellable timer so stall detection
+  // stays exact and bounded even without performance.now().
+  const hasPerfNow = typeof performance !== 'undefined' && typeof performance.now === 'function';
+  let watchdogId = 0, watchdogDueAt = 0, pendingResolve = null, pendingRafId = 0, pendingDeadline = 0;
+  let rafStreak = 0, perWaitTimer = 0;
+  const clearWatchdog = () => {
+    if (watchdogId) { clearTimeout(watchdogId); watchdogId = 0; watchdogDueAt = 0; }
+  };
+  stopYieldWatchdog = () => {
+    if (!pendingResolve) clearWatchdog();
+    rafStreak = 0;
+  };
+  const finishWait = (ts) => {
+    const resolve = pendingResolve;
+    if (!resolve) return;
+    pendingResolve = null;
+    pendingRafId = 0;
+    pendingDeadline = 0;
+    if (perWaitTimer) { clearTimeout(perWaitTimer); perWaitTimer = 0; }
+    if (ts !== null) {
+      if (rafStreak < 3) rafStreak += 1;
+    } else {
+      rafStreak = 0;
+      clearWatchdog();
+    }
+    resolve(ts);
+  };
+  const onRaf = (ts) => { finishWait(ts); };
+  const onPerWaitTimeout = () => {
+    perWaitTimer = 0;
+    if (pendingRafId) cancelAnimationFrame(pendingRafId);
+    finishWait(null);
+  };
+  const onWatchdog = () => {
+    watchdogId = 0;
+    watchdogDueAt = 0;
+    if (!pendingResolve) return;
+    const now = hasPerfNow ? performance.now() : 0;
+    const remaining = pendingDeadline - now;
+    if (remaining > 4) {
+      watchdogDueAt = now + remaining;
+      watchdogId = setTimeout(onWatchdog, remaining);
+      return;
+    }
+    if (pendingRafId) cancelAnimationFrame(pendingRafId);
+    finishWait(null);
+  };
   const animationTick = (ms) => new Promise((resolve) => {
-    const rafId = requestAnimationFrame((ts) => { clearTimeout(timer); resolve(ts); });
-    const timer = setTimeout(() => { cancelAnimationFrame(rafId); resolve(null); }, ms);
+    pendingResolve = resolve;
+    if (hasPerfNow && rafStreak >= 3) {
+      const now = performance.now();
+      pendingDeadline = now + ms;
+      if (!watchdogId || pendingDeadline + 4 < watchdogDueAt) {
+        clearWatchdog();
+        watchdogDueAt = pendingDeadline;
+        watchdogId = setTimeout(onWatchdog, ms);
+      }
+      pendingRafId = requestAnimationFrame(onRaf);
+      return;
+    }
+    clearWatchdog();
+    perWaitTimer = setTimeout(onPerWaitTimeout, ms);
+    pendingRafId = requestAnimationFrame(onRaf);
   });
   env.__asyncjs__isaac_yield_js = new WebAssembly.Suspending(async (work) => {
     if (window.isaacGuestPaused) {
@@ -140,6 +219,7 @@ function wrapYieldImport(info) {
     const lowRamYield = Number(cfg.ENV && cfg.ENV.ISAAC_LOW_RAM) >= 1;
     const mcRun = M.isaacYieldMcRun | 0;
     if (typeof document !== 'undefined' && document.hidden) {
+      stopYieldWatchdog();
       M.isaacYieldMcRun = 0;
       await new Promise((resolve) => { setTimeout(resolve, 250); });
     } else if (typeof requestAnimationFrame === 'function' && (work < 15 || lowRamYield || mcRun >= 1)) {
@@ -1494,6 +1574,42 @@ cfg.isaacLazyPread = (src, dst, off, len) => {
 };
 let presented = 0;
 const keepEvery = Number(params.get('keep') || '0');      // also keep every Nth frame
+const DEFAULT_KEEP_MAX = 64;
+const rawKeepMax = Number(params.get('keepMax'));
+const keepMax = Number.isFinite(rawKeepMax) && rawKeepMax > 0
+  ? Math.max(KEEP_FRAMES, Math.floor(rawKeepMax))
+  : DEFAULT_KEEP_MAX;
+const pinnedFrames = [];
+const tailFrames = [];
+const rebuildFrames = () => {
+  const maxPinned = Math.max(0, keepMax - tailFrames.length);
+  if (pinnedFrames.length > maxPinned) {
+    pinnedFrames.splice(0, pinnedFrames.length - maxPinned);
+  }
+  const out = new Array(pinnedFrames.length + tailFrames.length);
+  let i = 0, j = 0, k = 0;
+  let unsorted = false, prevN = -Infinity;
+  while (i < pinnedFrames.length && j < tailFrames.length) {
+    const pick = pinnedFrames[i].n <= tailFrames[j].n ? pinnedFrames[i++] : tailFrames[j++];
+    if (pick.n < prevN) unsorted = true;
+    prevN = pick.n;
+    out[k++] = pick;
+  }
+  while (i < pinnedFrames.length) {
+    const pick = pinnedFrames[i++];
+    if (pick.n < prevN) unsorted = true;
+    prevN = pick.n;
+    out[k++] = pick;
+  }
+  while (j < tailFrames.length) {
+    const pick = tailFrames[j++];
+    if (pick.n < prevN) unsorted = true;
+    prevN = pick.n;
+    out[k++] = pick;
+  }
+  if (unsorted) out.sort((a, b) => a.n - b.n);
+  window.isaacFrames = out;
+};
 const frameBudget = Number(params.get('frames') || (params.get('ISAAC_YIELD') === '1' ? '100000000' : '5'));
 // Which frames are worth reading back off the GPU. The host asks before it
 // spends a 2 MB glReadPixels on a frame nobody keeps (round 17): the sampled
@@ -1543,11 +1659,14 @@ cfg.isaacPresent = (ptr, w, h) => {
   // the readback is skipped for frames nobody keeps (round 17), so the two
   // no longer march together and the sampling below depends on the real one.
   const frame = { n: wantedFrame || presented, w, h, rgba: m.HEAPU8.slice(ptr, ptr + w * h * 4) };
-  window.isaacFrames.push(frame);
-  // the last KEEP_FRAMES always survive; sampled frames are pinned
-  const pinned = window.isaacFrames.filter((f) => keepEvery && f.n % keepEvery === 0);
-  const tail = window.isaacFrames.filter((f) => !(keepEvery && f.n % keepEvery === 0)).slice(-KEEP_FRAMES);
-  window.isaacFrames = [...pinned, ...tail].sort((a, b) => a.n - b.n);
+  // the last KEEP_FRAMES always survive in tailFrames; evicted sampled frames
+  // are pinned up to keepMax so small keepMax never discards the final frame.
+  tailFrames.push(frame);
+  if (tailFrames.length > KEEP_FRAMES) {
+    const evicted = tailFrames.shift();
+    if (keepEvery && evicted.n % keepEvery === 0) pinnedFrames.push(evicted);
+  }
+  rebuildFrames();
 };
 
 // ---- scripted input ---------------------------------------------------------
@@ -1864,6 +1983,7 @@ startReader();
 // HEAPU8 is the only view this build exports (touching m.HEAPU32 aborts the
 // runtime with "'HEAPU32' was not exported"), so the word is assembled here.
 window.isaacGuest = {
+  heapU8: () => (m && m.HEAPU8) || null,
   u8: (va) => { const H = m && m.HEAPU8; return H ? H[va >>> 0] : 0; },
   u32: (va) => {
     const H = m && m.HEAPU8;

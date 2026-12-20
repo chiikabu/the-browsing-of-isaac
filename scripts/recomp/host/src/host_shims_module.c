@@ -512,6 +512,7 @@ static struct {
 static unsigned g_thr_n;
 static int g_thr_running;                 /* the round-12 inline runner */
 static jmp_buf g_slice_jmp;
+static int g_tail_sleep;                   /* only the watcher's final Sleep can return */
 int g_isaac_threads_slicing = 0;
 #define g_slicing g_isaac_threads_slicing
 static unsigned g_slice_cur;
@@ -556,6 +557,7 @@ void isaac_threads_sleep(uint32_t ms) {
 void isaac_threads_yield(void) {
     if (g_slicing) {
         ++g_thr[g_slice_cur].yields;
+        if (g_tail_sleep) return;
         longjmp(g_slice_jmp, 1);
     }
 }
@@ -631,6 +633,54 @@ void isaac_threads_run_pending(CpuState *restrict cpu) {
     g_thr_running = 0;
 }
 
+/* Weak reference so standalone test links that omit host_shims_forward.c
+ * still link cleanly, while full builds and inline test stubs override it. */
+#pragma weak imp_kernel32__Sleep
+
+/* One iteration of 0x00a7da80, including the guest frame at each virtual
+ * call. Only the normal trailing Sleep has no guest frames left to unwind.
+ * A wait or idle lock lap inside either method still jumps to the slice guard. */
+static void slice_audio_watcher(CpuState *sub) {
+    const uint32_t self = sub->ECX, sp = sub->ESP;
+    isaac_w32(sp - 4u, sub->EBP);
+    isaac_w32(sp - 8u, sub->ESI);
+    isaac_w32(sp - 12u, sub->EDI);
+    sub->EBP = sp - 4u;
+    sub->ESI = self;
+    sub->EDI = isaac_r32(0x00b182d8u);
+    sub->ESP = sp - 16u;
+    isaac_w32(sub->ESP, 0x00a7da9du);
+    sub->CF = sub->OF = sub->SF = 0;
+    sub->ZF = sub->PF = 1;  /* test byte ptr [esi+4], 4 fell through */
+    sub->EAX = isaac_r32(isaac_r32(self) + 0x20u);
+    isaac_guest_call(sub->EAX, sub);
+    if (!(sub->EAX & 0xffu)) {
+        /* The first virtual method may have replaced the vtable. */
+        sub->EAX = isaac_r32(self);
+        sub->ECX = self;
+        sub->ESP = sp - 16u;
+        isaac_w32(sub->ESP, 0x00a7daa8u);
+        sub->CF = sub->OF = sub->SF = 0;
+        sub->ZF = sub->PF = 1;
+        isaac_guest_call(isaac_r32(sub->EAX + 0x3cu), sub);
+    }
+    /* Use the real shim so deterministic runs also advance QPC by 5 ms.
+     * It records wake_ms after the callbacks and counts this yield once. */
+    sub->ESP = sp - 20u;
+    isaac_w32(sub->ESP, 0x00a7daacu);
+    isaac_w32(sub->ESP + 4u, 5u);
+    g_tail_sleep = 1;
+    if (imp_kernel32__Sleep) {
+        imp_kernel32__Sleep(sub);
+    } else {
+        isaac_threads_sleep(5u);
+        isaac_threads_yield();
+        sub->EAX = 0u;
+        sub->ESP += 8u;
+    }
+    g_tail_sleep = 0;
+}
+
 /* One slice of job i: enter its loop function on a scratch stack under a
  * setjmp; it either yields (longjmp back here) or returns (retired). */
 static void slice_job(unsigned i, CpuState *restrict cpu) {
@@ -664,9 +714,16 @@ static void slice_job(unsigned i, CpuState *restrict cpu) {
             isaac_log("[isaac][thr] job #%u 0x%08x(0x%08x) runs as one slice per frame "
                       "(yields at Sleep / Wait / an idle lock lap)", i, g_thr[i].entry, g_thr[i].entry_arg);
         ++g_thr[i].slices;
-        if (setjmp(g_slice_jmp) == 0) {
+        if (g_thr[i].entry == 0x00a7da80u && sub.ECX && isaac_is_guest_range(sub.ECX, 5u)) {
+            if (isaac_r8(sub.ECX + 4u) & 4u)
+                g_thr[i].retired = 1;
+            else if (setjmp(g_slice_jmp) == 0)
+                slice_audio_watcher(&sub);
+        } else if (setjmp(g_slice_jmp) == 0) {
             isaac_guest_call(g_thr[i].entry, &sub);
             g_thr[i].retired = 1;
+        }
+        if (g_thr[i].retired) {
             /* what the trampoline would have done after fn returned: the
              * Thread struct's done flag, which its destructor tests */
             if (g_thr[i].tobj && isaac_is_guest_va(g_thr[i].tobj + 0x20u))
@@ -685,15 +742,26 @@ static void slice_job(unsigned i, CpuState *restrict cpu) {
     }
 }
 
+#ifdef ISAAC_WEB
+/* A presented frame supplies its post-render sample. Calls from the render
+ * skip path have no sample and read the clock at slice entry as before. */
+static double g_present_time = -1.0;
+void isaac_threads_slice_at(CpuState *restrict cpu, double now) {
+    extern void isaac_threads_slice(CpuState *restrict cpu);
+    g_present_time = now;
+    isaac_threads_slice(cpu);
+    g_present_time = -1.0;
+}
+#endif
+
 /* One slice of every live job. Called once per presented frame by the
  * SwapBuffers shim; never re-entered (a job cannot present a frame). */
 void isaac_threads_slice(CpuState *restrict cpu) {
     if (!slice_mode() || g_slicing || !cpu) return;
     ++g_slice_frames;
-#ifdef ISAAC_WEB
-    double now = emscripten_get_now();
-#else
     double now = 0.0;                         /* wake times are only set in interactive mode */
+#ifdef ISAAC_WEB
+    now = g_present_time >= 0.0 ? g_present_time : emscripten_get_now();
 #endif
     for (unsigned i = 0; i < g_thr_n; ++i) {
         if (g_thr[i].retired) continue;

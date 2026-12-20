@@ -1,6 +1,6 @@
 // Compile the real generated dispatcher against controlled lifted bodies. No
 // private PE or host implementations are needed. Each scenario starts a fresh
-// process; observations come from public entrypoints and the dispatch report.
+// process. Only the collision probe inspects the generated cache directly.
 // Parent command: node --test tests/recomp-dispatch.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,6 +33,7 @@ function runFixture(t) {
     const generator = join(temporary, 'generator');
     mkdirSync(generator);
     for (const file of ['mkdispatch.py', 'pe.py', 'split_giants.py']) copyFileSync(join(lift, file), join(generator, file));
+    copyFileSync(join(lift, 'recomp_rt.h'), join(temporary, 'recomp_rt.h'));
     writeFileSync(join(temporary, 'fixture.py'), fixtureProbe);
     writeFileSync(join(temporary, 'lifted_decls.h'), fixtureHeader);
     writeFileSync(join(temporary, 'lifted_fixture.c'), fixtureBodies);
@@ -56,6 +57,12 @@ double dispatch_fixture_now(void);
 #define __EMSCRIPTEN__ 1
 #endif
 #include "dispatch_tbl.c"
+int fixture_way(uint32_t va, recomp_fn fn) {
+  const fcache_set *c = &g_fcache[fcache_slot(va)];
+  for (int w = 0; w < 2; ++w)
+    if (c->va[w] == va && c->fn[w] == fn) return w;
+  return -1;
+}
 `);
     const result = spawnSync(python, ['-B', join(temporary, 'fixture.py'), lift, process.execPath], {
       cwd: root, encoding: 'utf8', timeout: 240000,
@@ -175,7 +182,7 @@ body_path.write_text(body_path.read_text().replace('/* SPLIT_FIXTURE_BODY */', s
 
 run([sys.executable, '-B', temporary / 'generator' / 'mkdispatch.py', '--dir', temporary])
 sources = [temporary / 'dispatch_fixture.c', temporary / 'lifted_fixture.c']
-flags = ['-std=c11', '-O2', '-I', str(temporary)]
+flags = ['-std=c11', '-O2', '-Werror', '-DRECOMP_CALL_IC=1', '-I', str(temporary)]
 if compiler is not None:
     binary = temporary / ('dispatch_fixture.exe' if os.name == 'nt' else 'dispatch_fixture')
     run([compiler, *flags, *sources, '-o', binary])
@@ -193,7 +200,7 @@ runs = {}
 for name in ('cache', 'lookup', 'heartbeat', 'watch', 'time', 'lazy-enabled', 'lazy-off', 'negative',
              'wrapped-cache', 'wrapped-heartbeat', 'wrapped-watch', 'wrapped-time',
              'split-cache', 'split-heartbeat', 'split-watch', 'split-time',
-             'ic-fast', 'ic-diag'):
+             'ic-fast', 'ic-diag', 'fcache-promote', 'local-ic', 'local-diag', 'popcount'):
     result = run([*command, name], timeout=30)
     runs[name] = dict(states=[json.loads(line) for line in result.stdout.splitlines() if line.strip()],
                       stderr=result.stderr)
@@ -204,7 +211,7 @@ const fixtureHeader = String.raw`
 #ifndef LIFTED_DECLS_H
 #define LIFTED_DECLS_H
 #include <stdint.h>
-typedef struct {
+typedef struct CpuState {
   uint32_t EIP, nested, used;
   uint32_t EAX, EBX, ESP, return_eip;
   uint32_t events[64];
@@ -214,6 +221,7 @@ void sub_0040101f(CpuState *restrict cpu);
 void sub_00401020(CpuState *restrict cpu);
 void sub_00411004(CpuState *restrict cpu);
 void sub_00421008(CpuState *restrict cpu);
+void sub_00481001(CpuState *restrict cpu);
 void sub_004010f0(CpuState *restrict cpu);
 void sub_00401200(CpuState *restrict cpu);
 void sub_004013f0(CpuState *restrict cpu);
@@ -227,6 +235,7 @@ const fixtureBodies = String.raw`
 #include <stdlib.h>
 #include <string.h>
 #include "dispatch_tbl.h"
+#include "recomp_rt.h"
 
 #define A 0x00401000u
 #define B 0x00411004u
@@ -246,10 +255,36 @@ const fixtureBodies = String.raw`
 #define SPLIT_LEFT 0x00401420u
 #define SPLIT_RIGHT 0x00401440u
 #define SPLIT_RET 0x00401460u
-#define RECOMP_VA(va) ((void)(va))
+#define COLLIDE 0x00481001u
+#define SHIM 0x1b000010u
 
 uint32_t isaac_dispatch_calls(void);
 void isaac_dispatch_report(void);
+int fixture_way(uint32_t va, recomp_fn fn);
+static uint32_t host_calls, target_evals, shim_calls;
+void recomp_call_indirect_ic(CpuState *restrict cpu, uint32_t va, uint32_t *slot, recomp_ic_fn *fn) {
+  ++host_calls;
+  if (va == SHIM) { ++shim_calls; return; }
+  if (!isaac_lifted_dispatch_ic(va, cpu, slot, fn) && va != 0 && va != ABSENT) abort();
+}
+void (recomp_call_indirect)(CpuState *cpu, uint32_t va) {
+  recomp_call_indirect_ic(cpu, va, NULL, NULL);
+}
+static void hot_site(CpuState *cpu, uint32_t va) {
+  recomp_call_indirect(cpu, (++target_evals, va));
+}
+static void local_step(CpuState *cpu, uint32_t va) {
+  hot_site(cpu, va);
+  printf("[%u,%u,%u,%u,%u,%u]\n", host_calls, target_evals, isaac_dispatch_calls(),
+         cpu->EIP, g_reentry_eip, shim_calls);
+}
+static void collision(CpuState *cpu, uint32_t va) {
+  uint32_t slot = 0u;
+  recomp_fn fn = NULL;
+  if (!isaac_lifted_dispatch_ic(va, cpu, &slot, &fn)) abort();
+  printf("[%u,%u,%d,%d,%u]\n", slot, cpu->EIP, fixture_way(A, sub_00401000),
+         fixture_way(COLLIDE, sub_00481001), isaac_dispatch_calls());
+}
 uint32_t recomp_jmp_pending;
 void recomp_run_pending(CpuState *restrict cpu) {
   (void)cpu;
@@ -293,6 +328,7 @@ void sub_0040101f(CpuState *restrict cpu) { record(cpu, 4); }
 void sub_00401020(CpuState *restrict cpu) { record(cpu, 5); }
 void sub_00411004(CpuState *restrict cpu) { record(cpu, 2); clock_ms += 7.0; }
 void sub_00421008(CpuState *restrict cpu) { record(cpu, 3); clock_ms += 11.0; }
+void sub_00481001(CpuState *restrict cpu) { record(cpu, 81); }
 
 /* A renamed original follows an unrelated thunk, as in the real lifted TUs.
  * Its internal declaration is deliberately not in lifted_decls.h. */
@@ -321,7 +357,7 @@ void sub_00401200(CpuState *restrict cpu) {
   sub_00401200__lifted(cpu);
 }
 
-static void recomp_unreachable(CpuState *cpu, uint32_t address) {
+void recomp_unreachable(CpuState *cpu, uint32_t address) {
   (void)cpu;
   (void)address;
   abort();
@@ -493,6 +529,29 @@ int main(int argc, char **argv) {
     take_split("split-return-left", 'r', SPLIT_LEFT, &cpu);
     take_split("split-dispatch-right", 'd', SPLIT_RIGHT, &cpu);
     take_split("split-return-ret", 'r', SPLIT_RET, &cpu);
+  } else if (!strcmp(kind, "fcache-promote")) {
+    if (!isaac_lifted_dispatch(B, &cpu)) abort(); /* enable fast mode */
+    collision(&cpu, A);
+    collision(&cpu, COLLIDE);
+    collision(&cpu, A);
+    collision(&cpu, COLLIDE);
+  } else if (!strcmp(kind, "local-ic") || !strcmp(kind, "local-diag")) {
+    if (!strcmp(kind, "local-diag")) mode("ISAAC_DISPATCH_CENSUS", "1");
+    /* After A,B,A, C should evict B. Block/shim/missing calls never fill. */
+    uint32_t sequence[] = {0, A, B, A, B, A, B, A, C, A, B, BLOCK_LEFT, BLOCK_LEFT,
+                           SHIM, SHIM, ABSENT, 0, B};
+    for (unsigned i = 0; i < sizeof(sequence) / sizeof(sequence[0]); ++i)
+      local_step(&cpu, sequence[i]);
+    /* Parenthesized cold sites continue to bypass the macro. */
+    (recomp_call_indirect)(&cpu, B);
+    printf("[%u,%u,%u,%u]\n", host_calls, target_evals, isaac_dispatch_calls(), cpu.EIP);
+  } else if (!strcmp(kind, "popcount")) {
+    volatile uint32_t values[] = {0u, 1u, 0x55u, 0xffu, 0x100u, 0x1ffu, 0x80000000u, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+      uint32_t x = values[i];
+      printf("[%u,%u,%u,%u]\n", recomp_popcount8(x), recomp_popcount16(x),
+             recomp_popcount32(x), recomp_popcount64(((uint64_t)x << 32) | x));
+    }
   } else if (!strcmp(kind, "ic-fast") || !strcmp(kind, "ic-diag")) {
     typedef void (*ic_fn_t)(CpuState *restrict);
     uint32_t ic_va = 0u;
@@ -564,6 +623,41 @@ function checkReport(run, census, entries, extra = {}) {
 test('generated dispatch preserves bodies, census, re-entry and diagnostic modes', async (t) => {
   const cases = runFixture(t);
   if (!cases) return;
+
+  await t.test('a colliding unaligned entry promotes both the full VA and its callable', () => {
+    const other = 0x481001;
+    assert.deepEqual(cases['fcache-promote'].states, [
+      [A, 10, 0, -1, 2], [other, 81, 1, 0, 3], [A, 10, 0, 1, 4], [other, 81, 1, 0, 5],
+    ]);
+  });
+
+  await t.test('one hot site alternates without host calls and evicts the least recent target', () => {
+    // [host calls, target evaluations, dispatch count, EIP, re-entry VA, shim calls]
+    const expected = [
+      [1, 1, 0, 0xdecafbad, 0, 0],
+      [2, 2, 1, 10, 0, 0], [3, 3, 2, 2, 0, 0],
+      [3, 4, 2, 10, 0, 0], [3, 5, 2, 2, 0, 0], [3, 6, 2, 10, 0, 0],
+      [3, 7, 2, 2, 0, 0], [3, 8, 2, 10, 0, 0],
+      [4, 9, 3, 3, 0, 0], [4, 10, 3, 10, 0, 0], [5, 11, 4, 2, 0, 0],
+      [6, 12, 5, 107, 0, 0], [7, 13, 6, 107, 0, 0],
+      [8, 14, 6, 107, 0, 1], [9, 15, 6, 107, 0, 2],
+      [10, 16, 7, 107, 0, 2], [11, 17, 7, 107, 0, 2], [11, 18, 7, 2, 0, 2],
+      [12, 18, 8, 2],
+    ];
+    assert.deepEqual(cases['local-ic'].states, expected);
+    const diag = cases['local-diag'];
+    const counts = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12, 12, 13, 13, 14, 15];
+    assert.deepEqual(diag.states, expected.map(([, evals, , ...state], i) =>
+      [i + 1, evals, counts[i], ...state]));
+    checkReport(diag, [15, 3, 0, 0, 0], [[A, 5], [B, 6], [C, 1]]);
+  });
+
+  await t.test('popcount uses the requested operand width for wide inputs', () => {
+    assert.deepEqual(cases.popcount.states, [
+      [0, 0, 0, 0], [1, 1, 1, 2], [4, 4, 4, 8], [8, 8, 8, 16],
+      [0, 1, 1, 2], [8, 9, 9, 18], [0, 0, 1, 2], [8, 16, 32, 64],
+    ]);
+  });
 
   await t.test('colliding cache targets evict and refill without corrupting nested dispatch', () => {
     const events = [];

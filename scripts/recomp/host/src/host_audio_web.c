@@ -77,6 +77,21 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
     A.master = A.master || null;
     A.buffers = A.buffers || new Map();
     A.sources = A.sources || new Map();
+    A.streaming = new Set();
+    /* A.buffers owns just the current immutable upload per AL id. Compare
+     * content only on same-shape SFX reuploads, never on stream refills.
+     * The scratch pointer is reused and is not a buffer version. */
+    A.staticCandidate = function (id, channels, frames, freq) {
+      var ab = A.buffers.get(id);
+      return ab && !A.streaming.has(id) && ab.numberOfChannels === channels &&
+        ab.length === frames && ab.sampleRate === freq ? ab : null;
+    };
+    A.sameChannel = function (ab, c, samples) {
+      var old = ab.getChannelData(c);
+      for (var i = 0; i < old.length; i++)
+        if (!Object.is(old[i], samples[i])) return false;
+      return true;
+    };
     A.trace = !!trace;
     A.maxLead = max_lead > 0 ? max_lead : 3.0;
     A.played = 0; A.scheduled = 0; A.trimmed = 0; A.deferred = 0; A.resumed = 0;
@@ -91,10 +106,10 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       A.master = A.ctx.createGain();
       A.master.connect(A.ctx.destination);
       A.ctx.addEventListener("statechange", function () {
-        A.log("context " + A.ctx.state);
+        if (A.trace) A.log("context " + A.ctx.state);
         if (A.ctx.state === "running") A.resumeAll();
       });
-      A.log("context ready: " + A.ctx.sampleRate + " Hz, " + A.ctx.state);
+      if (A.trace) A.log("context ready: " + A.ctx.sampleRate + " Hz, " + A.ctx.state);
       if (typeof Module.isaacAudioReady === "function") { try { Module.isaacAudioReady(A); } catch (e) {} }
       return true;
     };
@@ -118,8 +133,18 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
     };
     /* schedule one queue entry at the chain's end (or now, whichever is later) */
     A.schedule = function (s, e, offset) {
-      if (!e.ab) { e.done = true; return; }
+      if (!e.ab) { e.pendingOffset = 0; e.done = true; return; }
+      /* The guest can unqueue the old head or replay from a different head
+       * while suspended. Keep the requested position on this entry only. */
+      e.pendingOffset = offset > 0 && offset < e.ab.duration ? offset : 0;
       if (A.ctx.state !== "running") { A.deferred++; return; }     /* pending until the context runs */
+      /* If the context just transitioned to running before statechange fired
+       * resumeAll(), drain any earlier deferred chunks in strict FIFO order. */
+      for (var pi = 0; pi < s.entries.length; pi++) {
+        var pe = s.entries[pi];
+        if (pe === e) break;
+        if (!pe.node && !pe.done) A.schedule(s, pe, pe.pendingOffset);
+      }
       var now = A.ctx.currentTime;
       var at = s.next > now ? s.next : now;
       if (at - now > A.maxLead) { A.trim(s, now); at = s.next > now ? s.next : now; }
@@ -130,14 +155,16 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       node.onended = function () {
         node.onended = null;
         try { node.disconnect(); } catch (x) {}
-        if (e.node === node) e.node = null;
+        if (e.node === node) { e.node = null; e.done = true; }
       };
-      var off = offset > 0 && offset < e.ab.duration ? offset : 0;
-      node.start(at, off);
+      var off = e.pendingOffset;
+      try { node.start(at, off); }
+      catch (x) { node.onended = null; try { node.disconnect(); } catch (y) {} return; }
+      e.pendingOffset = 0;
       e.node = node; e.at = at; e.dur = (e.ab.duration - off) / s.rate;
       s.next = at + e.dur;
       A.scheduled++;
-      A.log("src " + s.id + " buffer " + e.id + " scheduled at " + at.toFixed(3) + " for " + e.dur.toFixed(3) + " s (chain end " + s.next.toFixed(3) + ", " + s.entries.length + " entries)");
+      if (A.trace) A.log("src " + s.id + " buffer " + e.id + " scheduled at " + at.toFixed(3) + " for " + e.dur.toFixed(3) + " s (chain end " + s.next.toFixed(3) + ", " + s.entries.length + " entries)");
     };
     /* drop every scheduled node that has not started yet: the chain re-anchors
      * at the end of the chunk playing right now (or at `now` if none is) */
@@ -148,7 +175,7 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
         if (!e.node) continue;
         if (e.at > now) {
           var tn = e.node;
-          e.node = null; e.done = true; n++;
+          e.node = null; e.done = true; e.pendingOffset = 0; n++;
           tn.onended = null;
           try { tn.stop(); } catch (x) {}
           try { tn.disconnect(); } catch (x) {}
@@ -156,7 +183,7 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       }
       s.next = end;
       A.trimmed += n;
-      A.log("src " + s.id + " chain " + n + " node(s) ahead of the clock trimmed, re-anchored at " + end.toFixed(3));
+      if (A.trace) A.log("src " + s.id + " chain " + n + " node(s) ahead of the clock trimmed, re-anchored at " + end.toFixed(3));
     };
     /* silence a source: every live node, the chain's clock */
     A.silence = function (s) {
@@ -170,6 +197,7 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       }
       for (var i = 0; i < s.entries.length; i++) {
         var e = s.entries[i];
+        e.pendingOffset = 0;
         if (e.node) {
           var en = e.node; e.node = null; n++;
           en.onended = null;
@@ -188,10 +216,10 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
         var n = 0;
         for (var i = 0; i < s.entries.length; i++) {
           var e = s.entries[i];
-          if (!e.node && !e.done) { A.schedule(s, e, 0); n++; }
+          if (!e.node && !e.done) { A.schedule(s, e, e.pendingOffset); n++; }
         }
         A.resumed += n;
-        if (n) A.log("src " + s.id + " resumed: " + n + " pending chunk(s) scheduled");
+        if (A.trace && n) A.log("src " + s.id + " resumed: " + n + " pending chunk(s) scheduled");
       });
     };
   } catch (e) { /* audio must never trap into the guest */ }
@@ -205,6 +233,20 @@ EM_JS(void, isaac_audio_js_buffer, (uint32_t id, const uint8_t *pcm, uint32_t by
     var frame = channels * (bits >> 3);
     var frames = frame ? Math.floor(bytes / frame) : 0;
     if (!frames || !freq) return;
+    var prior = A.staticCandidate(id, channels, frames, freq);
+    if (prior) {
+      var same = true;
+      for (var c = 0; same && c < channels; c++) {
+        var old = prior.getChannelData(c);
+        for (var i = 0; i < frames; i++) {
+          var p = pcm + (i * channels + c) * (bits >> 3);
+          var sample = bits === 16 ? ((HEAPU8[p] | (HEAPU8[p + 1] << 8)) << 16 >> 16) / 32768
+                                   : (HEAPU8[p] - 128) / 128;
+          if (!Object.is(old[i], sample)) { same = false; break; }
+        }
+      }
+      if (same) return;
+    }
     var ab = A.ctx.createBuffer(channels, frames, freq);
     for (var c = 0; c < channels; c++) {
       var out = ab.getChannelData(c);
@@ -237,16 +279,25 @@ EM_JS(void, isaac_audio_js_buffer_f32, (uint32_t id, const float *ch0, const flo
   try {
     var A = Module.isaacAudio;
     if (!A || !A.ensureContext() || !frames || !freq) return;
+    /* C normally reuses the same planar scratch. Invalidate both channel
+     * views on memory growth, even when the offsets have not changed. */
+    if (!A.f32 || A.f32.buffer !== HEAPU8.buffer || A.f32.length !== (HEAPU8.byteLength >>> 2)) {
+      A.f32 = typeof HEAPF32 !== "undefined" && HEAPF32.buffer === HEAPU8.buffer
+        ? HEAPF32 : new Float32Array(HEAPU8.buffer, 0, HEAPU8.byteLength >>> 2);
+      A.ch0 = A.ch1 = null;
+    }
+    if (!A.ch0 || A.ch0.byteOffset !== ch0 || A.ch0.length !== frames)
+      A.ch0 = A.f32.subarray(ch0 >>> 2, (ch0 >>> 2) + frames);
+    if (channels > 1 && ch1 && (!A.ch1 || A.ch1.byteOffset !== ch1 || A.ch1.length !== frames))
+      A.ch1 = A.f32.subarray(ch1 >>> 2, (ch1 >>> 2) + frames);
+    var s0 = A.ch0, s1 = channels > 1 && ch1 ? A.ch1 : null;
+    var prior = A.staticCandidate(id, channels, frames, freq);
+    if (prior && A.sameChannel(prior, 0, s0) &&
+        (channels === 1 || (s1 && A.sameChannel(prior, 1, s1)))) return;
     var ab = A.ctx.createBuffer(channels, frames, freq);
-    var f32 = (typeof HEAPF32 !== "undefined") ? HEAPF32
-      : new Float32Array(HEAPU8.buffer, 0, HEAPU8.byteLength >>> 2);
-    var p0 = ch0 >>> 2;
-    var s0 = f32.subarray(p0, p0 + frames);
     if (ab.copyToChannel) ab.copyToChannel(s0, 0);
     else ab.getChannelData(0).set(s0);
-    if (channels > 1 && ch1) {
-      var p1 = ch1 >>> 2;
-      var s1 = f32.subarray(p1, p1 + frames);
+    if (s1) {
       if (ab.copyToChannel) ab.copyToChannel(s1, 1);
       else ab.getChannelData(1).set(s1);
     }
@@ -261,7 +312,8 @@ EM_JS(void, isaac_audio_js_queue, (uint32_t src, uint32_t buffer), {
     if (!A || !A.ctx) return;
     var s = A.source(src);
     s.kind = "stream";
-    var e = { id: buffer, ab: A.buffers.get(buffer) || null, node: null, at: 0, dur: 0, done: false };
+    A.streaming.add(buffer);
+    var e = { id: buffer, ab: A.buffers.get(buffer) || null, node: null, at: 0, dur: 0, pendingOffset: 0, done: false };
     s.entries.push(e);
     if (s.playing) A.schedule(s, e, 0);
   } catch (e) {}
@@ -274,6 +326,7 @@ EM_JS(void, isaac_audio_js_unqueue, (uint32_t src, uint32_t n), {
     var A = Module.isaacAudio;
     var s = A && A.sources.get(src);
     if (!s) return;
+    for (var i = 0; i < n && i < s.entries.length; i++) s.entries[i].pendingOffset = 0;
     s.entries.splice(0, n);
   } catch (e) {}
 });
@@ -302,7 +355,7 @@ EM_JS(void, isaac_audio_js_play, (uint32_t src, uint32_t buffer, float gain, flo
         if (i >= head) { A.schedule(s, e, i === head ? offset_sec : 0); n++; }
       }
       A.played++;
-      A.log("src " + src + " play stream from entry " + head + " of " + s.entries.length + " (" + n + " scheduled, gain " + gain.toFixed(3) + ", rate " + s.rate + ", " + A.ctx.state + ")");
+      if (A.trace) A.log("src " + src + " play stream from entry " + head + " of " + s.entries.length + " (" + n + " scheduled, gain " + gain.toFixed(3) + ", rate " + s.rate + ", " + A.ctx.state + ")");
       return;
     }
     s.kind = "static";
@@ -319,7 +372,7 @@ EM_JS(void, isaac_audio_js_play, (uint32_t src, uint32_t buffer, float gain, flo
     catch (x) { A.staticEnded.call(node); return; }
     s.node = node;
     A.played++;
-    A.log("src " + src + " play static buffer " + buffer + " (" + ab.duration.toFixed(3) + " s, gain " + gain.toFixed(3) + (looping ? ", looping" : "") + ", " + A.ctx.state + ")");
+    if (A.trace) A.log("src " + src + " play static buffer " + buffer + " (" + ab.duration.toFixed(3) + " s, gain " + gain.toFixed(3) + (looping ? ", looping" : "") + ", " + A.ctx.state + ")");
   } catch (e) {}
 });
 
@@ -329,7 +382,7 @@ EM_JS(void, isaac_audio_js_stop, (uint32_t src), {
     var s = A && A.sources.get(src);
     if (!s) return;
     var n = A.silence(s);
-    if (n) A.log("src " + src + " stop: " + n + " node(s) stopped");
+    if (A.trace && n) A.log("src " + src + " stop: " + n + " node(s) stopped");
   } catch (e) {}
 });
 
@@ -342,7 +395,7 @@ EM_JS(void, isaac_audio_js_clear, (uint32_t src), {
     var n = A.silence(s);
     s.entries = [];
     s.kind = "static";
-    if (n) A.log("src " + src + " cleared: " + n + " node(s) stopped");
+    if (A.trace && n) A.log("src " + src + " cleared: " + n + " node(s) stopped");
   } catch (e) {}
 });
 
@@ -358,7 +411,7 @@ EM_JS(void, isaac_audio_js_delete, (uint32_t src), {
     s.entries = [];
     try { s.gain.disconnect(); } catch (e) {}
     A.sources.delete(src);
-    if (n) A.log("src " + src + " deleted: " + n + " node(s) stopped");
+    if (A.trace && n) A.log("src " + src + " deleted: " + n + " node(s) stopped");
   } catch (e) {}
 });
 
@@ -383,7 +436,10 @@ EM_JS(void, isaac_audio_js_pitch, (uint32_t src, float pitch), {
 });
 
 EM_JS(void, isaac_audio_js_drop, (uint32_t id), {
-  try { if (Module.isaacAudio) Module.isaacAudio.buffers.delete(id); } catch (e) {}
+  try {
+    var A = Module.isaacAudio;
+    if (A) { A.buffers.delete(id); A.streaming.delete(id); }
+  } catch (e) {}
 });
 
 EM_JS(int, isaac_audio_js_state, (void), {
