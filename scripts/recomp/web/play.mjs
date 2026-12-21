@@ -26,7 +26,7 @@ import { createModsMenu, openModDb, listMods, setModEnabled, MODS_DB } from './m
 import { createPackStore, createPackDownloader, createModUpdater, effectiveLowRamTier } from './mods.mjs';
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
-import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
+import { createTouchControls, sticksTagShown, sticksTagLines } from './touch_controls.mjs';
 import { normalizeCoopCode, coopInviteUrl, resolveSignalUrl, createVirtualPadRegistry, createCoopHost, startCoopGuest, ALL_UNLOCKED_MASK, isCharUnlocked, buildUnlockMask } from './coop.mjs';
 import { createCoopMenu } from './coop_menu.mjs';
 await (async () => {
@@ -1892,17 +1892,22 @@ const modsTag = createMenuTag({
 const modsBrowsable = () => !!(params.get('catalogue') || (typeof window !== 'undefined' && window.isaacModCatalogue));
 const openModBrowser = () => { modsTag.setShown(false); modsMenu.open('browse'); };
 
-// ---- mobile locked-stick tag (issue #29) ---------------------------------------------
+// ---- mobile stick-mode tag (issues #29, #55) -----------------------------------------
 sticksTag = createMenuTag({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'sticks-tag', at: [334, 150],
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   readAsset: readPageAsset,
-  lines: () => (touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()
-    ? ['LOCK STICKS: ON', 'TAP TO UNLOCK'] : ['LOCK STICKS: OFF', 'TAP TO LOCK']),
+  lines: () => sticksTagLines(
+    touchControls && typeof touchControls.getStickMode === 'function'
+      ? touchControls.getStickMode()
+      : (touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked() ? 'locked' : 'floating'),
+  ),
 });
-function toggleTouchSticksLocked() {
-  if (!touchControls || typeof touchControls.toggleSticksLocked !== 'function') return false;
-  const next = touchControls.toggleSticksLocked();
+function cycleTouchStickMode() {
+  if (!touchControls) return 'floating';
+  const next = typeof touchControls.cycleStickMode === 'function'
+    ? touchControls.cycleStickMode()
+    : (typeof touchControls.toggleSticksLocked === 'function' ? (touchControls.toggleSticksLocked() ? 'locked' : 'floating') : 'floating');
   if (sticksTag && typeof sticksTag.play === 'function') sticksTag.play('select');
   refreshPageTags();
   return next;
@@ -2102,7 +2107,7 @@ function pageMenuTap(gx, gy, cx, cy) {
     return true;
   }
   if (readMenuId() === MODS_SCREEN && modsTag.hit(gx, gy)) { openModBrowser(); return true; }
-  if (sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); return true; }
+  if (sticksTag && sticksTag.hit(gx, gy)) { cycleTouchStickMode(); return true; }
   return false;
 }
 window.isaacModsMenu = modsMenu;                          // the drivers look at it too
@@ -2128,7 +2133,7 @@ window.addEventListener('pointerdown', (ev) => {
     if (typeof at === 'number' && at >= 0) { editMenu.tapRow(at); ev.preventDefault(); }
     return;
   }
-  if (!modsMenu.isOpen() && sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); ev.preventDefault(); return; }
+  if (!modsMenu.isOpen() && sticksTag && sticksTag.hit(gx, gy)) { cycleTouchStickMode(); ev.preventDefault(); return; }
   if (modsMenu.isOpen() || readMenuId() !== MODS_SCREEN || !modsBrowsable()) return;
   if (modsTag.hit(gx, gy)) { openModBrowser(); ev.preventDefault(); }
 }, true);
@@ -2426,14 +2431,18 @@ touchControls = createTouchControls({
   onMenuSwipe: (cx, cy, key) => modsMenu.inBrowser() && modsMenu.swipeClient(cx, cy, key),
   textEntry: () => (modsMenu.isOpen() && modsMenu.browsing()) || coopOpen(),
   onLockChange: () => refreshPageTags(),
+  onStickModeChange: () => refreshPageTags(),
   onEnableChange: () => refreshPageTags(),
   assetsUrl: `${ROOT}/instance/page-assets`,
   readAsset: readPageAsset,
 });
 window.isaacTouchSticks = {
+  mode: () => (touchControls && typeof touchControls.getStickMode === 'function' ? touchControls.getStickMode() : 'floating'),
+  setMode: (m) => (touchControls && typeof touchControls.setStickMode === 'function' ? touchControls.setStickMode(m) : 'floating'),
+  cycle: () => cycleTouchStickMode(),
   locked: () => !!(touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()),
   setLocked: (on) => (touchControls && typeof touchControls.setSticksLocked === 'function' ? touchControls.setSticksLocked(on) : false),
-  toggle: () => toggleTouchSticksLocked(),
+  toggle: () => cycleTouchStickMode(),
   state: () => (touchControls && typeof touchControls.stickState === 'function' ? touchControls.stickState() : null),
 };
 window.isaacTouchKeyboard = {

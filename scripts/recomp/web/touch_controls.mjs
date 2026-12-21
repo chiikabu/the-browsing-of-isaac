@@ -3,11 +3,13 @@
 //
 //   - Sticks: the left half moves in eight directions, the right half fires in
 //     the game's four, each holding steady (touch_input.mjs
-//     createStickDirection). A stick appears where the thumb lands and follows
-//     a thumb that runs past its rim, so turning round is never far; in
-//     landscape it fades when the thumb lifts, in portrait it goes back to its
-//     rest under the picture. A thumb that lands again near the fire stick soon
-//     after picks it back up, so a burst of taps keeps aiming.
+//     createStickDirection). Three modes: floating (base follows a thumb past
+//     its rim; fire relands near its previous spot), locked (fixed home rings
+//     with zero drift, issue #29), and adaptive (snaps to the exact initial
+//     touch coordinate, stays anchored with zero drift while dragging, and
+//     resets on lift so the next tap spawns wherever comfortable, issue #55).
+//     In landscape floating/adaptive sticks fade when the thumb lifts; in
+//     portrait dimmed rings rest in the deck under the picture.
 //   - The game's own HUD is the button set: tap the minimap for the big map
 //     (hold to peek), the paper pause mark beside it pauses, the trinket and
 //     pocket corners swap or use on a tap and drop on a hold. Under the room,
@@ -35,6 +37,7 @@ import {
 } from './touch_game.mjs';
 
 export const LOCK_STICKS_KEY = 'isaac-touch-lock-sticks';
+export const STICK_MODES = Object.freeze(['floating', 'locked', 'adaptive']);
 const STICK_RADIUS = 52;        // css px from the base to a full push
 const TAP_SLOP = 14;            // css px a tap may wander before it is a drag
 const HOLD_MS = 450;            // a press this long is a hold (drop, map peek)
@@ -43,14 +46,48 @@ const FINGER = 40;              // css px: rows closer than this are chosen, the
 const RELAND_MS = 1200;         // a stick lifted this recently is picked back up near its base
 const PAD_REPEAT = [380, 130];  // ms before a held pad direction repeats, then between repeats
 
-// Persisted preference for fixed-position vs floating touch joysticks (issue #29).
-export function readLockedPref(search = '', storage = null) {
+export function normalizeStickMode(value) {
+  if (value === true) return 'locked';
+  if (value === false) return 'floating';
+  if (typeof value !== 'string') return null;
+  const v = value.trim().toLowerCase();
+  if (v === '1' || v === 'locked' || v === 'on') return 'locked';
+  if (v === '0' || v === 'floating' || v === 'off') return 'floating';
+  if (v === '2' || v === 'adaptive') return 'adaptive';
+  return null;
+}
+
+export function nextStickMode(mode) {
+  const cur = normalizeStickMode(mode) || 'floating';
+  return STICK_MODES[(STICK_MODES.indexOf(cur) + 1) % STICK_MODES.length];
+}
+
+export function sticksTagLines(mode) {
+  switch (normalizeStickMode(mode) || 'floating') {
+    case 'locked': return ['STICKS: LOCKED', 'TAP FOR ADAPTIVE'];
+    case 'adaptive': return ['STICKS: ADAPTIVE', 'TAP FOR FLOATING'];
+    default: return ['STICKS: FLOATING', 'TAP FOR LOCKED'];
+  }
+}
+
+// Persisted preference for touch joystick mode: floating | locked | adaptive (issues #29, #55).
+export function readStickModePref(search = '', storage = null) {
   try {
-    const q = new URLSearchParams(search || '').get('locksticks');
-    if (q === '1') return true;
-    if (q === '0') return false;
+    const qs = new URLSearchParams(search || '');
+    const fromMode = normalizeStickMode(qs.get('stickmode'));
+    if (fromMode) return fromMode;
+    const fromLock = normalizeStickMode(qs.get('locksticks'));
+    if (fromLock) return fromLock;
   } catch { /* bad query */ }
-  try { return !!(storage && storage.getItem(LOCK_STICKS_KEY) === '1'); } catch { return false; }
+  try {
+    const stored = storage && storage.getItem(LOCK_STICKS_KEY);
+    return normalizeStickMode(stored) || 'floating';
+  } catch { return 'floating'; }
+}
+
+// Backwards-compatible helper (issue #29): true only in fixed-position locked mode.
+export function readLockedPref(search = '', storage = null) {
+  return readStickModePref(search, storage) === 'locked';
 }
 
 // Resting / locked centre of the move or fire stick in viewport css px.
@@ -81,23 +118,25 @@ export function computeStickHome(side, {
   };
 }
 
-// Which stick a new touch claims. Locked mode keeps each half strictly bound to its own
-// fixed stick so a second touch on the left never steals the right shooting stick.
-export function pickStick({ cx, width, locked, moveBusy, fireBusy }) {
+// Which stick a new touch claims. Locked and adaptive modes keep each half strictly bound
+// to its own stick so a second touch on the left never steals the right shooting stick.
+export function pickStick({ cx, width, locked, mode, moveBusy, fireBusy }) {
+  const strict = mode !== undefined ? mode !== 'floating' : !!locked;
   const preferred = cx < width / 2 ? 'move' : 'fire';
-  if (locked) return preferred === 'move' ? (moveBusy ? null : 'move') : (fireBusy ? null : 'fire');
+  if (strict) return preferred === 'move' ? (moveBusy ? null : 'move') : (fireBusy ? null : 'fire');
   if (preferred === 'move') return !moveBusy ? 'move' : (!fireBusy ? 'fire' : null);
   return !fireBusy ? 'fire' : (!moveBusy ? 'move' : null);
 }
 
-// Compute the updated base and knob vector for a thumb at (cx, cy). In locked mode
-// the base never moves (no thumb drift); in floating mode a thumb past the rim pulls
+// Compute the updated base and knob vector for a thumb at (cx, cy). In locked and adaptive
+// modes the base never moves (zero thumb drift); in floating mode a thumb past the rim pulls
 // the base behind it within `bounds`.
-export function stepStick({ bx, by, cx, cy, radius = STICK_RADIUS, locked = false, bounds = null }) {
+export function stepStick({ bx, by, cx, cy, radius = STICK_RADIUS, locked = false, mode, bounds = null }) {
+  const anchored = mode !== undefined ? mode !== 'floating' : !!locked;
   let nbx = bx, nby = by;
   let dx = cx - nbx, dy = cy - nby;
   let length = Math.hypot(dx, dy);
-  if (!locked && length > radius) {
+  if (!anchored && length > radius) {
     const pull = (length - radius) / length;
     nbx += dx * pull;
     nby += dy * pull;
@@ -113,7 +152,7 @@ export function stepStick({ bx, by, cx, cy, radius = STICK_RADIUS, locked = fals
   return { bx: nbx, by: nby, dx, dy, nx: dx / radius, ny: dy / radius };
 }
 
-// When the mobile LOCK STICKS tag is shown: on Pause mid-run or on Main Menu Options.
+// When the mobile stick-mode tag is shown: on Pause mid-run or on Main Menu Options.
 export const sticksTagShown = ({ enabled, ready, modalOpen, running, paused, screen, still }) =>
   !!enabled && !!ready && !modalOpen && ((!!running && !!paused) || (!running && screen === MENU.OPTIONS && !!still));
 
@@ -235,12 +274,15 @@ export function nearestRow(rows, gy, reach) {
 // the row already chosen.
 export const rowTapConfirms = (target, cursor, pitchCss) => target === cursor || pitchCss >= FINGER;
 
-export function createTouchControls({ readState, readFrame, emit, emitMouse, emitKbd, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onEnableChange }) {
+export function createTouchControls({ readState, readFrame, emit, emitMouse, emitKbd, onGesture, guest, assetsUrl, readAsset, onMenuTap, onMenuSwipe, textEntry, onLockChange, onStickModeChange, onEnableChange }) {
   const preference = new URLSearchParams(location.search).get('touch');
   if (preference === '0') {
     return {
       destroy() {},
       isEnabled: () => false,
+      getStickMode: () => 'floating',
+      setStickMode() { return 'floating'; },
+      cycleStickMode() { return 'floating'; },
       isSticksLocked: () => false,
       setSticksLocked() { return false; },
       toggleSticksLocked() { return false; },
@@ -266,13 +308,18 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     listeners.push(() => target.removeEventListener(event, handler, options));
   };
 
-  let sticksLocked = readLockedPref(location.search, typeof localStorage !== 'undefined' ? localStorage : null);
+  let stickMode = readStickModePref(location.search, typeof localStorage !== 'undefined' ? localStorage : null);
   const root = document.createElement('section');
   root.id = 'touch-controls';
   root.dataset.touchUi = '';
   root.setAttribute('aria-label', 'Touch controls');
   root.hidden = true;
-  root.classList.toggle('is-locked', sticksLocked);
+  const syncStickModeClasses = () => {
+    root.dataset.stickMode = stickMode;
+    root.classList.toggle('is-locked', stickMode === 'locked');
+    root.classList.toggle('is-adaptive', stickMode === 'adaptive');
+  };
+  syncStickModeClasses();
   root.innerHTML = `
     <div class="touch-stick" data-stick="move" aria-hidden="true"><span class="touch-stick-base"></span><span class="touch-stick-knob"></span></div>
     <div class="touch-stick" data-stick="fire" aria-hidden="true"><span class="touch-stick-base"></span><span class="touch-stick-knob"></span></div>
@@ -724,11 +771,14 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   }
 
   // ---- sticks -------------------------------------------------------------------
-  // In floating mode a stick's base goes under the thumb that lands on its half; the
-  // knob follows to the rim, and a thumb past the rim drags the base behind it. In
-  // locked mode (issue #29) both sticks stay fixed at their home positions in both
-  // landscape and portrait so thumb drift never hits the screen edge.
-  const resting = () => mode === 'game' && !keyboard.isMouseMode() && (portrait() || sticksLocked);
+  // - floating: base goes under the thumb, and a thumb past the rim drags the base
+  //   behind it; fire relands near its previous spot on quick re-taps.
+  // - locked (issue #29): both sticks stay fixed at their home positions in both
+  //   landscape and portrait with zero base drift.
+  // - adaptive (issue #55): each touch snaps the stick centre to that exact touch
+  //   coordinate, locks the ring there for the entire drag (zero drift), and resets
+  //   on lift so the next touch spawns at a new comfortable position.
+  const resting = () => mode === 'game' && !keyboard.isMouseMode() && (portrait() || stickMode === 'locked');
   function safeInsets() {
     if (cachedInsets) return cachedInsets;
     try {
@@ -771,12 +821,13 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   }
   const clampBase = (x, y) => { const b = baseBounds(); return [Math.max(b.x0, Math.min(b.x1, x)), Math.max(b.y0, Math.min(b.y1, y))]; };
   function moveStick(stick, cx, cy) {
+    const anchored = stickMode !== 'floating';
     const res = stepStick({
       bx: stick.bx, by: stick.by, cx, cy,
-      radius: STICK_RADIUS, locked: sticksLocked,
-      bounds: sticksLocked ? null : baseBounds(),
+      radius: STICK_RADIUS, locked: anchored, mode: stickMode,
+      bounds: anchored ? null : baseBounds(),
     });
-    if (!sticksLocked && (res.bx !== stick.bx || res.by !== stick.by)) placeStick(stick, res.bx, res.by);
+    if (!anchored && (res.bx !== stick.bx || res.by !== stick.by)) placeStick(stick, res.bx, res.by);
     stick.x = res.nx; stick.y = res.ny;
     setKnob(stick, res.dx, res.dy);
     const keys = stick.dir.keys(stick.x, stick.y);
@@ -787,12 +838,13 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     input.setKeys(stick === sticks.fire ? 'touch:fire' : 'touch:move', keys);
   }
   function restStick(stick) {
-    if (resting()) { const home = stickHome(stick); placeStick(stick, home.x, home.y); setKnob(stick, 0, 0); }
+    if (resting()) { const home = stickHome(stick); placeStick(stick, home.x, home.y); }
+    setKnob(stick, 0, 0);
     showStick(stick, false);
   }
   function releaseStick(stick) {
     stick.pointer = null; stick.x = stick.y = 0;
-    stick.last = { x: stick.bx, y: stick.by, at: performance.now() };
+    stick.last = stickMode === 'floating' ? { x: stick.bx, y: stick.by, at: performance.now() } : null;
     stick.dir.reset();
     input.release(stick === sticks.fire ? 'touch:fire' : 'touch:move');
     restStick(stick);
@@ -805,16 +857,17 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     return Math.hypot(cx - last.x, cy - last.y) <= STICK_RADIUS * 1.25 ? last : null;
   }
   const restSticks = () => { for (const stick of Object.values(sticks)) if (stick.pointer === null) restStick(stick); };
-  function setSticksLocked(on) {
-    const next = !!on;
-    if (next === sticksLocked) return sticksLocked;
-    sticksLocked = next;
-    try { localStorage.setItem(LOCK_STICKS_KEY, sticksLocked ? '1' : '0'); } catch { /* no storage */ }
-    root.classList.toggle('is-locked', sticksLocked);
+  function setStickMode(nextMode) {
+    const next = normalizeStickMode(nextMode);
+    if (!next || next === stickMode) return stickMode;
+    stickMode = next;
+    const stored = stickMode === 'locked' ? '1' : stickMode === 'adaptive' ? 'adaptive' : '0';
+    try { localStorage.setItem(LOCK_STICKS_KEY, stored); } catch { /* no storage */ }
+    syncStickModeClasses();
     for (const stick of Object.values(sticks)) {
       stick.last = null;
       if (stick.pointer !== null) {
-        if (sticksLocked) {
+        if (stickMode === 'locked') {
           const home = stickHome(stick);
           placeStick(stick, home.x, home.y);
         }
@@ -822,10 +875,16 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
         restStick(stick);
       }
     }
-    if (onLockChange) { try { onLockChange(sticksLocked); } catch { /* callback */ } }
+    if (onStickModeChange) { try { onStickModeChange(stickMode); } catch { /* callback */ } }
+    if (onLockChange) { try { onLockChange(stickMode === 'locked'); } catch { /* callback */ } }
     markDirty();
-    return sticksLocked;
+    return stickMode;
   }
+  function setSticksLocked(on) {
+    setStickMode(on ? 'locked' : 'floating');
+    return stickMode === 'locked';
+  }
+  const cycleStickMode = () => setStickMode(nextStickMode(stickMode));
 
   // ---- menus ---------------------------------------------------------------------
   // A tap names a target; the cursor is walked to it one key at a time, each
@@ -1241,7 +1300,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       return;
     }
     const item = barHit(cx, cy);
-    const onLockedStick = sticksLocked && !state.cinematic && Object.values(sticks).some((st) => {
+    const onLockedStick = stickMode === 'locked' && !state.cinematic && Object.values(sticks).some((st) => {
       const h = stickHome(st);
       return Math.hypot(cx - h.x, cy - h.y) <= STICK_RADIUS * 1.15;
     });
@@ -1272,7 +1331,7 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
       return;
     }
     // Landscape locked sticks: taps well clear of both fixed sticks click the stage directly.
-    if (sticksLocked && onStage && !state.cinematic) {
+    if (stickMode === 'locked' && onStage && !state.cinematic) {
       const nearLocked = Object.values(sticks).some((st) => {
         const h = stickHome(st);
         return Math.hypot(cx - h.x, cy - h.y) <= STICK_RADIUS * 1.65;
@@ -1291,16 +1350,20 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
     // Portrait keeps the picture clear: sticks live in the deck under it.
     if (portrait() && cy < box.y + box.h) { pointers.delete(pointer.id); return; }
     const side = pickStick({
-      cx, width: innerWidth, locked: sticksLocked,
+      cx, width: innerWidth, locked: stickMode === 'locked', mode: stickMode,
       moveBusy: sticks.move.pointer !== null, fireBusy: sticks.fire.pointer !== null,
     });
     if (!side) { pointers.delete(pointer.id); return; }
     const stick = sticks[side];
     stick.pointer = pointer.id;
     pointer.stick = stick;
-    if (sticksLocked) {
+    if (stickMode === 'locked') {
       const home = stickHome(stick);
       placeStick(stick, home.x, home.y);
+    } else if (stickMode === 'adaptive') {
+      // Adaptive (issue #55): snap the joystick centre directly to the exact initial
+      // touch coordinate and keep it locked there until the thumb lifts.
+      placeStick(stick, cx, cy);
     } else {
       // The base goes under the thumb, upright too (the resting stick is where to
       // look, not a point to steer from: a thumb landing beside it used to send
@@ -1508,11 +1571,16 @@ export function createTouchControls({ readState, readFrame, emit, emitMouse, emi
   if (enabled) startLoop();
   return {
     isEnabled: () => enabled,
-    isSticksLocked: () => sticksLocked,
+    getStickMode: () => stickMode,
+    setStickMode,
+    cycleStickMode,
+    isSticksLocked: () => stickMode === 'locked',
     setSticksLocked,
-    toggleSticksLocked: () => setSticksLocked(!sticksLocked),
+    toggleSticksLocked: () => setSticksLocked(stickMode !== 'locked'),
     stickState: () => ({
-      locked: sticksLocked,
+      stickMode,
+      locked: stickMode === 'locked',
+      adaptive: stickMode === 'adaptive',
       enabled,
       mode,
       move: { bx: sticks.move.bx, by: sticks.move.by, x: sticks.move.x, y: sticks.move.y, held: sticks.move.pointer !== null, shown: sticks.move.el.classList.contains('is-shown'), home: stickHome(sticks.move) },

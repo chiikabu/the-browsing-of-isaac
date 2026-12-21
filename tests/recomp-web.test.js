@@ -2224,3 +2224,65 @@ test('R44 visibility suspends optional intervals and menu-only pad polling suppo
   ctx.syncPadPolling(-1);
   assert.equal(timers.size, 2);
 });
+
+test('Issue #55: play.mjs sticksTag cycles floating -> locked -> adaptive and play.html styles adaptive center anchor', async () => {
+  const { sticksTagShown, sticksTagLines, nextStickMode } = await import('../scripts/recomp/web/touch_controls.mjs');
+  const play = playSourceForVm();
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  assert.ok(html.includes('#touch-controls.is-adaptive .touch-stick-base::after'), 'play.html styles adaptive center anchor dot');
+  assert.ok(play.includes('onStickModeChange: () => refreshPageTags()'), 'play.mjs wires onStickModeChange to refreshPageTags');
+  assert.ok(play.includes('mode: () =>') && play.includes('setMode: (m) =>') && play.includes('cycle: () => cycleTouchStickMode()'), 'window.isaacTouchSticks exposes mode/setMode/cycle');
+
+  let mode = 'floating', shown = false, tagLinesFn = null;
+  const sounds = [], seenLines = [];
+  const ctx = {
+    $: () => ({ open: false }),
+    ROOT: '',
+    moduleRef: null,
+    readPageAsset: null,
+    sticksTag: null,
+    lastStill: true,
+    readMenuId: () => 10,
+    touchLayer: () => true,
+    readTouchState: () => ({ ready: true, running: false, paused: false }),
+    modsMenu: { isOpen: () => false },
+    editMenu: { isOpen: () => false },
+    coopOpen: () => false,
+    sticksTagShown,
+    sticksTagLines,
+    touchControls: {
+      isEnabled: () => true,
+      getStickMode: () => mode,
+      isSticksLocked: () => mode === 'locked',
+      cycleStickMode: () => { mode = nextStickMode(mode); return mode; },
+    },
+    createMenuTag: (opts) => {
+      tagLinesFn = opts.lines;
+      return {
+        setShown(v) { shown = !!v; if (shown) seenLines.push(tagLinesFn()); },
+        play(role) { sounds.push(role); },
+        hit: () => false,
+      };
+    },
+  };
+  const start = play.indexOf('sticksTag = createMenuTag({');
+  const end = play.indexOf('// ---- the game\'s debug console:', start);
+  new Script(play.slice(start, end)).runInNewContext(ctx);
+
+  ctx.refreshPageTags(10, true);
+  assert.equal(shown, true);
+  assert.deepEqual(tagLinesFn(), ['STICKS: FLOATING', 'TAP FOR LOCKED']);
+  assert.equal(ctx.cycleTouchStickMode(), 'locked');
+  assert.deepEqual(tagLinesFn(), ['STICKS: LOCKED', 'TAP FOR ADAPTIVE']);
+  assert.equal(ctx.cycleTouchStickMode(), 'adaptive');
+  assert.deepEqual(tagLinesFn(), ['STICKS: ADAPTIVE', 'TAP FOR FLOATING']);
+  assert.equal(ctx.cycleTouchStickMode(), 'floating');
+  assert.deepEqual(tagLinesFn(), ['STICKS: FLOATING', 'TAP FOR LOCKED']);
+  assert.deepEqual(sounds, ['select', 'select', 'select']);
+  assert.deepEqual(seenLines, [
+    ['STICKS: FLOATING', 'TAP FOR LOCKED'],
+    ['STICKS: LOCKED', 'TAP FOR ADAPTIVE'],
+    ['STICKS: ADAPTIVE', 'TAP FOR FLOATING'],
+    ['STICKS: FLOATING', 'TAP FOR LOCKED'],
+  ]);
+});

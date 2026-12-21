@@ -53,8 +53,13 @@ frames by `touch_input.mjs`.
 
 - Movement is eight-way and firing four-way (the game only shoots in four
   directions), each with a little hysteresis so a thumb resting between two
-  directions doesn't flicker between them. A stick lifted and touched again
-  near the same spot within a second keeps its base, so repeated taps aim at once.
+  directions doesn't flicker between them. Three stick modes are selectable from
+  the Pause / Main Menu Options paper tag (and via `?stickmode=floating|locked|adaptive`
+  or `?locksticks=0|1|adaptive`): **floating** (base follows a thumb past its rim;
+  fire relands near its last spot within a second), **locked** (fixed home positions
+  with zero drift), and **adaptive** (initial touch snaps the centre to the exact
+  touch coordinate, stays anchored with zero drift while dragging, and resets on
+  lift).
 - The item bar's art and the menus' BACK note are extracted from the game's
   archives at build time (`build_hud` in `scripts/recomp/assets/page_assets.py`).
 - Tapping a menu row moves the game's own cursor there one step at a time. Rows

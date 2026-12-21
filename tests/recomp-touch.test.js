@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createTouchInput, stickKeys, twinAction } from '../scripts/recomp/web/touch_input.mjs';
 import {
   touchMode, overlayShown, barDrawKey, backShown, nearestRow, rowTapConfirms,
-  LOCK_STICKS_KEY, readLockedPref, computeStickHome, pickStick, stepStick, sticksTagShown,
+  LOCK_STICKS_KEY, STICK_MODES, normalizeStickMode, nextStickMode, sticksTagLines,
+  readStickModePref, readLockedPref, computeStickHome, pickStick, stepStick, sticksTagShown,
   BACK_SCREENS, characterMenuAction, easterEggsRowAt, computeBackRect,
 } from '../scripts/recomp/web/touch_controls.mjs';
 import { MENU } from '../scripts/recomp/web/touch_game.mjs';
@@ -980,6 +981,305 @@ test('issue #49: createTouchControls routes Character Select [E]/[Q]/[Tab] taps 
 
     tc.destroy();
   } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});
+
+test('issue #55: stick mode helpers normalize, cycle, format tag lines, and read URL/storage preferences safely', () => {
+  assert.deepEqual(STICK_MODES, ['floating', 'locked', 'adaptive']);
+  assert.equal(normalizeStickMode('floating'), 'floating');
+  assert.equal(normalizeStickMode('0'), 'floating');
+  assert.equal(normalizeStickMode('off'), 'floating');
+  assert.equal(normalizeStickMode(false), 'floating');
+  assert.equal(normalizeStickMode('locked'), 'locked');
+  assert.equal(normalizeStickMode('1'), 'locked');
+  assert.equal(normalizeStickMode('on'), 'locked');
+  assert.equal(normalizeStickMode(true), 'locked');
+  assert.equal(normalizeStickMode('adaptive'), 'adaptive');
+  assert.equal(normalizeStickMode('2'), 'adaptive');
+  assert.equal(normalizeStickMode(' ADAPTIVE '), 'adaptive');
+  assert.equal(normalizeStickMode('bogus'), null);
+  assert.equal(normalizeStickMode(null), null);
+
+  assert.equal(nextStickMode('floating'), 'locked');
+  assert.equal(nextStickMode('locked'), 'adaptive');
+  assert.equal(nextStickMode('adaptive'), 'floating');
+
+  const store = (val) => ({ getItem: (k) => (k === LOCK_STICKS_KEY ? val : null) });
+  assert.equal(readStickModePref('', store(null)), 'floating');
+  assert.equal(readStickModePref('', store('0')), 'floating');
+  assert.equal(readStickModePref('', store('1')), 'locked');
+  assert.equal(readStickModePref('', store('adaptive')), 'adaptive');
+  assert.equal(readStickModePref('?stickmode=adaptive', store('1')), 'adaptive', '?stickmode=adaptive overrides stored locked');
+  assert.equal(readStickModePref('?stickmode=floating', store('adaptive')), 'floating', '?stickmode=floating overrides stored adaptive');
+  assert.equal(readStickModePref('?stickmode=locked', store('0')), 'locked');
+  assert.equal(readStickModePref('?locksticks=adaptive', store('0')), 'adaptive', '?locksticks=adaptive supported');
+  assert.equal(readStickModePref('?locksticks=1', store('adaptive')), 'locked', '?locksticks=1 overrides stored adaptive');
+  assert.equal(readStickModePref('?stickmode=adaptive&locksticks=1', store('0')), 'adaptive', '?stickmode takes precedence over ?locksticks');
+  assert.equal(readLockedPref('', store('adaptive')), false, 'readLockedPref stays false in adaptive mode');
+  const throwing = { getItem() { throw new Error('blocked'); } };
+  assert.equal(readStickModePref('', throwing), 'floating', 'storage errors degrade safely');
+
+  // Every mode's paper tag lines fit inside TAG_ROOM
+  const chars = new Map();
+  for (const mode of STICK_MODES) {
+    const lines = sticksTagLines(mode);
+    assert.equal(lines.length, 2);
+    for (const line of lines) for (const ch of line) chars.set(ch.codePointAt(0), { yo: 4, h: 16 });
+  }
+  const font = { chars };
+  const measure = (t) => t.length * 10;
+  for (const mode of STICK_MODES) {
+    const lines = sticksTagLines(mode);
+    const layout = tagLayout(lines, measure, font);
+    assert.ok(layout.wide * layout.zoom <= TAG_ROOM[0] + 1e-9, `${mode} tag lines fit width`);
+    assert.ok(layout.tall * layout.zoom <= TAG_ROOM[1] + 1e-9, `${mode} tag lines fit height`);
+  }
+  assert.deepEqual(sticksTagLines('floating'), ['STICKS: FLOATING', 'TAP FOR LOCKED']);
+  assert.deepEqual(sticksTagLines('locked'), ['STICKS: LOCKED', 'TAP FOR ADAPTIVE']);
+  assert.deepEqual(sticksTagLines('adaptive'), ['STICKS: ADAPTIVE', 'TAP FOR FLOATING']);
+});
+
+test('issue #55: stepStick and pickStick lock centre with zero drift and prevent cross-half stealing in adaptive mode', () => {
+  const bounds = { x0: 60, x1: 780, y0: 60, y1: 330 };
+  // Adaptive drag far past rim keeps spawned base strictly fixed
+  const farRight = stepStick({ bx: 210, by: 270, cx: 650, cy: 270, radius: 52, mode: 'adaptive', bounds });
+  assert.equal(farRight.bx, 210);
+  assert.equal(farRight.by, 270);
+  assert.equal(Math.round(farRight.dx), 52);
+  assert.equal(farRight.nx, 1);
+
+  // Pulling thumb slightly back while still right of anchor keeps aiming right (no accidental reversal!)
+  const partialBack = stepStick({ bx: 210, by: 270, cx: 260, cy: 270, radius: 52, mode: 'adaptive', bounds });
+  assert.equal(partialBack.bx, 210);
+  assert.ok(partialBack.nx > 0.9, `still moving right without accidental reversal (${partialBack.nx})`);
+
+  // Crossing back past spawned anchor cleanly reverses left
+  const reverse = stepStick({ bx: 210, by: 270, cx: 140, cy: 270, radius: 52, mode: 'adaptive', bounds });
+  assert.equal(reverse.bx, 210);
+  assert.equal(reverse.nx, -1);
+
+  // Adaptive pickStick strictly separates left (move) and right (fire) halves
+  assert.equal(pickStick({ cx: 150, width: 800, mode: 'adaptive', moveBusy: false, fireBusy: false }), 'move');
+  assert.equal(pickStick({ cx: 200, width: 800, mode: 'adaptive', moveBusy: true, fireBusy: false }), null, 'second left touch does not steal fire stick in adaptive mode');
+  assert.equal(pickStick({ cx: 680, width: 800, mode: 'adaptive', moveBusy: false, fireBusy: true }), null, 'second right touch does not steal move stick in adaptive mode');
+  assert.equal(pickStick({ cx: 200, width: 800, mode: 'floating', moveBusy: true, fireBusy: false }), 'fire', 'floating mode retains fallback');
+});
+
+test('issue #55: createTouchControls adaptive mode snaps to exact touch, anchors drag, resets on lift, persists, and preserves quick stage taps', async () => {
+  const { createTouchControls } = await import('../scripts/recomp/web/touch_controls.mjs');
+  const makeClassList = () => {
+    const s = new Set();
+    return {
+      add: (...a) => a.forEach((x) => s.add(x)),
+      remove: (...a) => a.forEach((x) => s.delete(x)),
+      contains: (x) => s.has(x),
+      toggle: (x, f) => { const on = f === undefined ? !s.has(x) : !!f; if (on) s.add(x); else s.delete(x); return on; },
+    };
+  };
+  const makeCtx = () => ({ imageSmoothingEnabled: false, clearRect() {}, drawImage() {}, fillRect() {} });
+  const makeEl = (tag) => ({
+    tagName: tag.toUpperCase(), id: '', className: '', dataset: {}, style: {}, hidden: false,
+    width: 0, height: 0, value: '', classList: makeClassList(), _listeners: new Map(),
+    setAttribute() {}, remove() {}, append() {}, focus() {}, blur() {},
+    setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture: () => false,
+    addEventListener(k, fn) { if (!this._listeners.has(k)) this._listeners.set(k, []); this._listeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = this._listeners.get(k); if (l) this._listeners.set(k, l.filter((x) => x !== fn)); },
+    dispatch(k, ev) { for (const fn of this._listeners.get(k) || []) fn(ev); },
+    getContext: () => makeCtx(),
+    querySelector(sel) {
+      if (sel === '.touch-bar') return barEl;
+      if (sel === '.touch-keys') return keysEl;
+      if (sel === '.touch-back') return backEl;
+      if (sel === '.touch-pad') return padEl;
+      if (sel === '.touch-stick-knob') return makeEl('span');
+      return makeEl('div');
+    },
+    querySelectorAll() { return [moveEl, fireEl]; },
+    set innerHTML(_v) {},
+    contains() { return false; },
+  });
+  const barEl = makeEl('canvas'), keysEl = makeEl('input'), backEl = makeEl('canvas'), padEl = makeEl('div');
+  const moveEl = makeEl('div'); moveEl.dataset.stick = 'move';
+  const fireEl = makeEl('div'); fireEl.dataset.stick = 'fire';
+  let rootEl = null;
+  const mainEl = makeEl('main');
+  mainEl.append = (el) => { rootEl = el; };
+  const stageEl = makeEl('div');
+  // Galaxy Fold 5 unfolded landscape-like viewport (1088x906, 16:9 stage centered vertically)
+  let stageRect = { left: 0, top: 147, width: 1088, height: 612 };
+  stageEl.getBoundingClientRect = () => stageRect;
+  const docEl = makeEl('html');
+
+  const storeMap = new Map();
+  const prev = {
+    window: globalThis.window, document: globalThis.document, location: globalThis.location,
+    localStorage: globalThis.localStorage,
+    requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
+    getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver,
+    history: globalThis.history,
+  };
+  let frame = 10;
+  const held = new Set();
+  const mouseEvents = [];
+  const modeChanges = [], lockChanges = [];
+  globalThis.innerWidth = 1088; globalThis.innerHeight = 906;
+  globalThis.getComputedStyle = () => ({ paddingLeft: '0', paddingRight: '0', paddingBottom: '0' });
+  globalThis.ResizeObserver = undefined;
+  globalThis.location = { search: '?touch=1' };
+  globalThis.history = { pushState() {} };
+  globalThis.localStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.document = {
+    hidden: false, activeElement: null, documentElement: docEl,
+    querySelector: (s) => (s === 'main' ? mainEl : null),
+    getElementById: (id) => (id === 'stage' ? stageEl : null),
+    createElement: (t) => makeEl(t),
+    addEventListener() {}, removeEventListener() {},
+  };
+  globalThis.window = {
+    isaacFrame: frame,
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {}, removeEventListener() {},
+  };
+
+  const ptr = (type, id, x, y) => {
+    rootEl.dispatch(type, { button: 0, pointerId: id, clientX: x, clientY: y, pointerType: 'touch', target: rootEl, preventDefault() {}, stopPropagation() {} });
+  };
+
+  let tc = null;
+  try {
+    tc = createTouchControls({
+      readFrame: () => frame,
+      readState: () => ({ ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: 0, twins: false, better: false, frame: ++frame, blocked: false }),
+      emit: (k, down) => { if (down) held.add(k); else held.delete(k); },
+      emitMouse: (gx, gy, btn, down) => mouseEvents.push({ gx: Math.round(gx), gy: Math.round(gy), btn, down }),
+      onStickModeChange: (m) => modeChanges.push(m),
+      onLockChange: (l) => lockChanges.push(l),
+      guest: () => null,
+      readAsset: async () => null,
+    });
+
+    // Cycle floating -> locked -> adaptive -> floating -> locked -> adaptive
+    assert.equal(tc.getStickMode(), 'floating');
+    assert.equal(tc.cycleStickMode(), 'locked');
+    assert.equal(storeMap.get(LOCK_STICKS_KEY), '1');
+    assert.equal(rootEl.classList.contains('is-locked'), true);
+    assert.equal(rootEl.classList.contains('is-adaptive'), false);
+    assert.equal(tc.stickState().move.shown, true, 'locked mode shows resting sticks in landscape');
+
+    assert.equal(tc.cycleStickMode(), 'adaptive');
+    assert.equal(storeMap.get(LOCK_STICKS_KEY), 'adaptive');
+    assert.equal(rootEl.dataset.stickMode, 'adaptive');
+    assert.equal(rootEl.classList.contains('is-locked'), false);
+    assert.equal(rootEl.classList.contains('is-adaptive'), true);
+    assert.equal(tc.isSticksLocked(), false);
+    assert.equal(tc.stickState().stickMode, 'adaptive');
+    assert.equal(tc.stickState().adaptive, true);
+    assert.equal(tc.stickState().move.shown, false, 'adaptive sticks stay hidden in landscape until touched');
+    assert.deepEqual(modeChanges, ['locked', 'adaptive']);
+    assert.deepEqual(lockChanges, [true, false]);
+
+    // 1. Initial touch near left edge (x=28, y=790): snaps to EXACT touch coordinate (no clampBase shift, no unintended movement!)
+    ptr('pointerdown', 1, 28, 790);
+    let st = tc.stickState();
+    assert.equal(st.move.bx, 28, 'adaptive move centre snaps to exact touch X even near screen edge');
+    assert.equal(st.move.by, 790, 'adaptive move centre snaps to exact touch Y');
+    assert.equal(st.move.shown, true);
+    assert.equal(st.move.held, true);
+    assert.deepEqual([...held], [], 'zero movement emitted on initial touchdown');
+
+    // 2. Drag far right (x=340): base stays strictly anchored at (28, 790) with zero drift
+    ptr('pointermove', 1, 340, 790);
+    st = tc.stickState();
+    assert.equal(st.move.bx, 28, 'base never drifts while dragging far past rim');
+    assert.equal(st.move.by, 790);
+    assert.ok(held.has('d'), 'dragging right emits d');
+
+    // 3. Slide back to x=120 (still right of anchor 28): MUST keep moving right (no chasing-center reversal!)
+    ptr('pointermove', 1, 120, 790);
+    st = tc.stickState();
+    assert.equal(st.move.bx, 28);
+    assert.ok(held.has('d') && !held.has('a'), 'pulling back without crossing anchor never reverses direction');
+
+    // 4. Slide across anchor to x=5 (left of 28 by 23px > move deadzone 13px): reverses left cleanly
+    ptr('pointermove', 1, 5, 790);
+    assert.ok(held.has('a') && !held.has('d'), 'crossing anchor immediately reverses left');
+
+    // 5. Release resets and hides stick in landscape
+    ptr('pointerup', 1, 5, 790);
+    st = tc.stickState();
+    assert.equal(st.move.held, false);
+    assert.equal(st.move.shown, false, 'adaptive stick fades out on lift in landscape');
+    assert.deepEqual([...held], [], 'keys released on lift');
+
+    // 6. Fire stick immediate re-tap within old reland radius (40px away) spawns at NEW exact touch coordinate (no relandBase reuse!)
+    ptr('pointerdown', 2, 820, 620);
+    ptr('pointermove', 2, 820, 500);
+    assert.equal(tc.stickState().fire.bx, 820);
+    assert.equal(tc.stickState().fire.by, 620);
+    assert.ok(held.has('up'), 'fire stick aims up');
+    ptr('pointerup', 2, 820, 500);
+
+    ptr('pointerdown', 3, 855, 635); // within 40px of previous (820, 620), immediately after lift
+    st = tc.stickState();
+    assert.equal(st.fire.bx, 855, 'adaptive fire stick resets on lift and snaps to new X (no relandBase)');
+    assert.equal(st.fire.by, 635, 'adaptive fire stick snaps to new Y');
+    assert.deepEqual([...held], [], 'new adaptive fire touch starts neutral until dragged');
+    ptr('pointermove', 3, 855, 760);
+    assert.equal(tc.stickState().fire.bx, 855, 'respawned adaptive fire stick stays anchored during drag');
+    assert.equal(tc.stickState().fire.by, 635);
+    assert.ok(held.has('down'), 'respawned adaptive fire stick fires down from its new anchor');
+    ptr('pointerup', 3, 855, 760);
+    assert.deepEqual([...held], [], 'respawned fire keys release cleanly');
+
+    // 7. Quick tap on open stage in adaptive mode still forwards a mouse tap without stick keys
+    mouseEvents.length = 0;
+    ptr('pointerdown', 4, 544, 453); // center of 1088x612 stage at top=147 -> game (240, 135)
+    ptr('pointerup', 4, 544, 453);
+    assert.deepEqual([...held], []);
+    assert.equal(mouseEvents.length, 1);
+    assert.deepEqual(mouseEvents[0], { gx: 240, gy: 135, btn: 0, down: true });
+
+    // 8. Portrait adaptive mode: dimmed resting stick in deck, touch snaps to exact deck coordinate with zero drift, resets to home on lift
+    globalThis.innerWidth = 906; globalThis.innerHeight = 1088;
+    stageRect = { left: 0, top: 44, width: 906, height: 509.625 };
+    tc.destroy();
+    tc = createTouchControls({
+      readFrame: () => frame,
+      readState: () => ({ ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: 0, twins: false, better: false, frame: ++frame, blocked: false }),
+      emit: (k, down) => { if (down) held.add(k); else held.delete(k); },
+      guest: () => null,
+      readAsset: async () => null,
+    });
+    assert.equal(tc.getStickMode(), 'adaptive', 'adaptive mode restored from localStorage on recreate');
+    st = tc.stickState();
+    assert.equal(st.move.shown, true, 'portrait adaptive shows resting stick in deck');
+    ptr('pointerdown', 10, 140, 820);
+    assert.equal(tc.stickState().move.bx, 140, 'portrait adaptive snaps to exact touch X in deck');
+    assert.equal(tc.stickState().move.by, 820, 'portrait adaptive snaps to exact touch Y in deck');
+    ptr('pointermove', 10, 390, 960);
+    assert.equal(tc.stickState().move.bx, 140, 'portrait adaptive drag has zero drift');
+    assert.equal(tc.stickState().move.by, 820);
+    assert.ok(held.has('d') && held.has('s'));
+    ptr('pointerup', 10, 390, 960);
+    assert.equal(tc.stickState().move.bx, tc.stickState().move.home.x, 'portrait adaptive returns resting ring to deck home on lift');
+    assert.equal(tc.stickState().move.by, tc.stickState().move.home.y);
+    assert.deepEqual([...held], []);
+
+    tc.destroy();
+    tc = null;
+  } finally {
+    if (tc) tc.destroy();
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete globalThis[k];
       else globalThis[k] = v;

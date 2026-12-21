@@ -103,8 +103,10 @@
     background: rgba(255, 255, 255, .26); box-shadow: 0 0 0 1px rgba(0, 0, 0, .22); transform: translate(-50%, -50%);
     transition: transform .12s ease-out; }
   .touch-stick.is-held .touch-stick-knob { transition: none; }
-  #touch-controls.is-locked .touch-stick-base { border-color: rgba(255, 255, 255, .3); }
-  #touch-controls.is-locked .touch-stick-base::after { content: ""; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px;
+  #touch-controls.is-locked .touch-stick-base,
+  #touch-controls.is-adaptive .touch-stick-base { border-color: rgba(255, 255, 255, .3); }
+  #touch-controls.is-locked .touch-stick-base::after,
+  #touch-controls.is-adaptive .touch-stick-base::after { content: ""; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px;
     margin: -4px 0 0 -4px; border-radius: 50%; background: rgba(255, 255, 255, .28); }
   /* Upright, the menus get one pad under the picture: the same ring, a little brighter. */
   .touch-pad.is-shown { opacity: .7; }

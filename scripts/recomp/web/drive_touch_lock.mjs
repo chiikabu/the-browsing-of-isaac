@@ -1,5 +1,6 @@
 // drive_touch_lock.mjs -- headless Playwright verification for:
 //   - Issue #29: Locked vs floating touch joysticks (landscape + portrait + reload persistence)
+//   - Issue #55: Adaptive touch joysticks (snap to initial touch, locked drag with zero drift, reset on lift, reload + URL persistence)
 //   - Perf fix: Desktop touch_controls idle-rAF check (0 ticks when touch disabled)
 //   - Issue #31: Clear saved run IndexedDB recovery (deletes gamestate*/rerunstate*, keeps persistentgamedata*)
 //
@@ -41,6 +42,8 @@ const HARNESS_HTML = `<!doctype html>
   .touch-stick.is-held { opacity: 1; }
   .touch-stick-base { position: absolute; left: -52px; top: -52px; width: 104px; height: 104px; border: 2px solid rgba(255,255,255,.22); border-radius: 50%; }
   .touch-stick-knob { position: absolute; left: 0; top: 0; width: 44px; height: 44px; border-radius: 50%; background: rgba(255,255,255,.26); transform: translate(-50%,-50%); }
+  #touch-controls.is-locked .touch-stick-base, #touch-controls.is-adaptive .touch-stick-base { border-color: rgba(255,255,255,.3); }
+  #touch-controls.is-locked .touch-stick-base::after, #touch-controls.is-adaptive .touch-stick-base::after { content: ""; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: rgba(255,255,255,.28); }
   @media (orientation: portrait) {
     html.isaac-touch-ready main { align-items: flex-start; padding-top: 4dvh; }
   }
@@ -240,7 +243,103 @@ try {
     window.__dispatchPtr('pointerup', 12, fx, fy - 180);
   }, { hy: home.y, fx: fHome.x, fy: fHome.y });
 
-  // 3. Portrait phone (390x844) locked mode
+  // 3. Issue #55: Adaptive mode (landscape Fold 5-style viewport + reload persistence + immediate reset/respawn + portrait)
+  await page.setViewportSize({ width: 1088, height: 906 });
+  await page.waitForTimeout(100);
+  const cycled = await page.evaluate(() => window.__tc.cycleStickMode());
+  const adaptiveStored = await page.evaluate(() => localStorage.getItem(window.__LOCK_KEY));
+  check(cycled === 'adaptive' && adaptiveStored === 'adaptive',
+    'issue #55 cycleStickMode switches locked -> adaptive and persists in localStorage',
+    `mode=${cycled} stored=${adaptiveStored}`);
+
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForTimeout(100);
+  const adaptReload = await page.evaluate(() => ({
+    st: window.__tc.stickState(),
+    cls: document.getElementById('touch-controls').className,
+    dm: document.getElementById('touch-controls').dataset.stickMode,
+  }));
+  check(adaptReload.st.stickMode === 'adaptive' && adaptReload.st.adaptive === true && adaptReload.st.locked === false
+    && adaptReload.st.move.shown === false && adaptReload.st.fire.shown === false && adaptReload.dm === 'adaptive' && adaptReload.cls.includes('is-adaptive'),
+    'issue #55 adaptive mode persists across reload and stays hidden until touched in landscape',
+    JSON.stringify({ dm: adaptReload.dm, cls: adaptReload.cls, shown: [adaptReload.st.move.shown, adaptReload.st.fire.shown] }));
+
+  // Touch near left edge (x=30, y=760): snaps to exact coordinate with zero initial movement, zero drift dragging far right, no accidental reversal on partial pullback, clean reversal crossing anchor
+  await page.evaluate(() => window.__dispatchPtr('pointerdown', 40, 30, 760));
+  const adaptDown = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptDown.st.move.bx === 30 && adaptDown.st.move.by === 760 && adaptDown.st.move.shown === true && adaptDown.keys.length === 0,
+    'issue #55 adaptive initial touch snaps to exact coordinate with zero drift or unintended movement',
+    JSON.stringify({ bx: adaptDown.st.move.bx, by: adaptDown.st.move.by, keys: adaptDown.keys }));
+
+  await page.evaluate(() => {
+    window.__dispatchPtr('pointermove', 40, 380, 760);
+    window.__dispatchPtr('pointerdown', 41, 140, 700); // second left-half touch must NOT steal fire stick
+  });
+  const adaptFar = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptFar.st.move.bx === 30 && adaptFar.st.move.by === 760 && adaptFar.st.fire.held === false && adaptFar.keys.includes('d'),
+    'issue #55 adaptive drag stays anchored with zero drift and never steals opposite stick',
+    JSON.stringify({ bx: adaptFar.st.move.bx, by: adaptFar.st.move.by, fireHeld: adaptFar.st.fire.held, keys: adaptFar.keys }));
+
+  // Pull back partially (still right of anchor 30 at x=120): must stay moving right (no chasing reversal)
+  await page.evaluate(() => window.__dispatchPtr('pointermove', 40, 120, 760));
+  const adaptPullback = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptPullback.st.move.bx === 30 && adaptPullback.keys.includes('d') && !adaptPullback.keys.includes('a'),
+    'issue #55 adaptive partial pullback keeps direction without accidental reversal',
+    JSON.stringify({ bx: adaptPullback.st.move.bx, keys: adaptPullback.keys }));
+
+  // Cross anchor to x=8 + simultaneously use adaptive fire stick at (820, 680) dragged up
+  await page.evaluate(() => {
+    window.__dispatchPtr('pointermove', 40, 8, 760);
+    window.__dispatchPtr('pointerdown', 42, 820, 680);
+    window.__dispatchPtr('pointermove', 42, 820, 420);
+  });
+  const adaptDual = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptDual.st.move.bx === 30 && adaptDual.st.fire.bx === 820 && adaptDual.st.fire.by === 680
+    && adaptDual.keys.includes('a') && adaptDual.keys.includes('up'),
+    'issue #55 dual adaptive sticks anchor independently and reverse cleanly across anchor',
+    JSON.stringify({ move: [adaptDual.st.move.bx, adaptDual.st.move.by], fire: [adaptDual.st.fire.bx, adaptDual.st.fire.by], keys: adaptDual.keys }));
+
+  // Lift both -> fades out and resets; immediate new fire touch within old reland radius spawns at NEW exact touch point
+  await page.evaluate(() => {
+    window.__dispatchPtr('pointerup', 40, 8, 760);
+    window.__dispatchPtr('pointerup', 42, 820, 420);
+  });
+  const adaptReset = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptReset.st.move.shown === false && adaptReset.st.fire.shown === false && adaptReset.keys.length === 0,
+    'issue #55 lifting adaptive sticks fades and resets keys');
+
+  await page.evaluate(() => window.__dispatchPtr('pointerdown', 43, 852, 695));
+  const adaptRespawn = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptRespawn.st.fire.bx === 852 && adaptRespawn.st.fire.by === 695 && adaptRespawn.keys.length === 0,
+    'issue #55 next tap immediately spawns adaptive stick at new comfortable position',
+    JSON.stringify({ fire: [adaptRespawn.st.fire.bx, adaptRespawn.st.fire.by], keys: adaptRespawn.keys }));
+  await page.evaluate(() => window.__dispatchPtr('pointerup', 43, 852, 695));
+
+  // Portrait adaptive (390x844): snaps to exact deck touch, zero drift, resets to deck home on lift
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  await page.evaluate(() => {
+    window.__dispatchPtr('pointerdown', 44, 92, 650);
+    window.__dispatchPtr('pointermove', 44, 340, 790);
+  });
+  const adaptPort = await page.evaluate(() => ({ st: window.__tc.stickState(), keys: window.__heldKeys() }));
+  check(adaptPort.st.move.bx === 92 && adaptPort.st.move.by === 650 && adaptPort.keys.includes('d') && adaptPort.keys.includes('s'),
+    'issue #55 portrait adaptive stick snaps to exact deck touch with zero drift',
+    JSON.stringify({ bx: adaptPort.st.move.bx, by: adaptPort.st.move.by, keys: adaptPort.keys }));
+  await page.evaluate(() => window.__dispatchPtr('pointerup', 44, 340, 790));
+
+  // URL override ?stickmode=adaptive works even when localStorage holds locked ('1')
+  await page.evaluate(() => window.__tc.setSticksLocked(true));
+  await page.goto(`${baseUrl}/harness.html?touch=1&stickmode=adaptive`, { waitUntil: 'load' });
+  await page.waitForTimeout(100);
+  const urlOverride = await page.evaluate(() => window.__tc.getStickMode());
+  check(urlOverride === 'adaptive', 'issue #55 ?stickmode=adaptive overrides stored locked preference', `mode=${urlOverride}`);
+
+  // Restore locked mode for section 3b portrait locked test
+  await page.goto(`${baseUrl}/harness.html?touch=1`, { waitUntil: 'load' });
+  await page.waitForTimeout(100);
+
+  // 3b. Portrait phone (390x844) locked mode
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(100);
   const port = await page.evaluate(() => window.__tc.stickState());
